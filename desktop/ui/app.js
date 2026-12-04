@@ -1,0 +1,2004 @@
+"use strict";
+
+(() => {
+  const { invoke } = window.__TAURI__.core;
+  const { listen } = window.__TAURI__.event;
+
+  const el = (id) => document.getElementById(id);
+  const DEFAULT_TAGS = ["Музыка", "Подкасты", "Lo-Fi", "Игры", "Новинки"];
+
+  const THEMES = {
+    "nothing-os": { bg: "#000000", surface: "#0E0E10", panel: "#18181B", text: "#F4F4F5", muted: "#A1A1AA", primary: "#FF2A32", primary_glow: "rgba(255, 42, 50, 0.35)", accent: "#F4F4F5", border: "#2F2F36", success: "#22C55E", warning: "#F59E0B", error: "#EF4444", btn_fg: "#FFFFFF" },
+    "tokyo-night": { bg: "#1A1B26", surface: "#1F2335", panel: "#292E42", text: "#C0CAF5", muted: "#7AA2F7", primary: "#7AA2F7", primary_glow: "rgba(122, 162, 247, 0.35)", accent: "#BB9AF7", border: "#3B4261", success: "#9ECE6A", warning: "#E0AF68", error: "#F7768E", btn_fg: "#15161E" },
+    "crimson-black": { bg: "#080506", surface: "#14090C", panel: "#231015", text: "#F8EDEB", muted: "#FDA4AF", primary: "#EF233C", primary_glow: "rgba(239, 35, 60, 0.35)", accent: "#FF5A6E", border: "#5C141A", success: "#4ADE80", warning: "#FBBF24", error: "#FF4D5E", btn_fg: "#FFFFFF" },
+    "material-3": { bg: "#141218", surface: "#1D1B20", panel: "#2B2930", text: "#E6E0E9", muted: "#CCC2DC", primary: "#D0BCFF", primary_glow: "rgba(208, 188, 255, 0.32)", accent: "#EFB8C8", border: "#49454F", success: "#A8DAB5", warning: "#FDE293", error: "#F2B8B5", btn_fg: "#381E72" },
+    "material-3-light": { bg: "#FEF7FF", surface: "#F3EDF7", panel: "#E6E0E9", text: "#1D1B20", muted: "#625B71", primary: "#6750A4", primary_glow: "rgba(103, 80, 164, 0.25)", accent: "#7D5260", border: "#CAC4D0", success: "#146C2E", warning: "#9A5B00", error: "#B3261E", btn_fg: "#FFFFFF" },
+    "catppuccin-mocha": { bg: "#1E1E2E", surface: "#181825", panel: "#313244", text: "#CDD6F4", muted: "#A6ADC8", primary: "#CBA6F7", primary_glow: "rgba(203, 166, 247, 0.32)", accent: "#89B4FA", border: "#45475A", success: "#A6E3A1", warning: "#F9E2AF", error: "#F38BA8", btn_fg: "#11111B" },
+    "dracula": { bg: "#282A36", surface: "#21222C", panel: "#343746", text: "#F8F8F2", muted: "#B6B8D6", primary: "#BD93F9", primary_glow: "rgba(189, 147, 249, 0.32)", accent: "#FF79C6", border: "#44475A", success: "#50FA7B", warning: "#F1FA8C", error: "#FF5555", btn_fg: "#1E1F29" },
+    "nord": { bg: "#2E3440", surface: "#3B4252", panel: "#434C5E", text: "#ECEFF4", muted: "#D8DEE9", primary: "#88C0D0", primary_glow: "rgba(136, 192, 208, 0.32)", accent: "#81A1C1", border: "#4C566A", success: "#A3BE8C", warning: "#EBCB8B", error: "#BF616A", btn_fg: "#2E3440" },
+    "gruvbox": { bg: "#1D2021", surface: "#282828", panel: "#3C3836", text: "#EBDBB2", muted: "#BDAE93", primary: "#FE8019", primary_glow: "rgba(254, 128, 25, 0.32)", accent: "#FABD2F", border: "#504945", success: "#B8BB26", warning: "#FABD2F", error: "#FB4934", btn_fg: "#1D2021" },
+    "matrix-cyber": { bg: "#030804", surface: "#09130B", panel: "#112214", text: "#D7F9DF", muted: "#69F0AE", primary: "#00E676", primary_glow: "rgba(0, 230, 118, 0.32)", accent: "#00FFA3", border: "#1B5E20", success: "#00E676", warning: "#FFD54F", error: "#FF5252", btn_fg: "#030804" },
+  };
+
+  const VIDEO_QUALS = [
+    ["360p", "360p"], ["640x480", "640×480"], ["720p", "720p"],
+    ["1080p", "1080p"], ["1440p", "2K"], ["2160p", "4K"], ["max", "Макс MP4"],
+  ];
+  const MUSIC_QUALS = [
+    ["audio_mp3", "MP3"], ["audio_flac", "FLAC"], ["audio_m4a", "M4A"], ["audio_opus", "OPUS"],
+  ];
+  const EQ_BANDS_HZ = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+  const EQ_PRESETS = {
+    normal: { label: "Обычный", bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    bass: { label: "Bass Boost", bands: [7, 6, 4.5, 2, 0, 0, 1, 2, 2.5, 2] },
+    rock: { label: "Рок", bands: [4.5, 3, 1.5, -1, -1.5, 0.5, 2.5, 4, 5, 4.5] },
+    pop: { label: "Поп", bands: [-1.5, 1.5, 3.5, 4, 2, -1, -1.5, 1, 2.5, 3] },
+    electronic: { label: "Электроника", bands: [5.5, 4.5, 2, 0, -2, 1.5, 0.5, 3.5, 5, 5.5] },
+    vocal: { label: "Вокал", bands: [-3, -2, 0, 2.5, 4.5, 5, 4, 2, 0, -1] },
+  };
+
+  const FALLBACK_AVATAR =
+    "data:image/svg+xml;utf8," +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#18181b"/><circle cx="32" cy="32" r="14" fill="#ff2a32" opacity="0.25"/><path d="M27 22v20l15-10z" fill="#f4f4f5"/></svg>'
+    );
+
+  let state = null;
+  let lastVersion = 0;
+  let lastToastId = 0;
+  let refreshTimer = null;
+  let previewTimer = null;
+
+  // UI View state
+  let activeVideoTab = "download"; // "download" | "discover" | "library"
+  let activeVideoMode = "youtube"; // "youtube" | "authors" | "subscriptions"
+  let channelTab = "latest";
+  let historyOpen = false;
+
+  let activeMusicTab = "search"; // "search" | "library" | "queue"
+  let activeMusicSource = "music_all"; // "music_all" | "music_tracks" | "music_artists" | "music_albums"
+  let musicArtistTab = "popular"; // "popular" | "latest" | "albums"
+  let activeLibFilter = "all"; // "all" | "favorites" | "playlists"
+  let openPlaylistId = null;
+
+  // Format prompt & source probe state
+  let selVideo = new Set(["max"]);
+  let selMusic = new Set();
+  let selAudio = "__use_settings__";
+  let selPlaylist = new Set();
+  let promptSubs = false;
+  let promptSponsor = true;
+  let currentPromptId = 0;
+  let currentPlaylistKey = "";
+  let currentAudioKey = "";
+  let currentProbeId = 0;
+  let selectedProbeIdx = 0;
+
+  // Music Mini-Player + Web Audio EQ state
+  let musicQueue = []; // array of track objects
+  let musicIdx = -1;
+  let musicShuffle = false;
+  let musicRepeat = "off"; // "off" | "all" | "one"
+  let musicSeekDragging = false;
+  let eqPreset = "normal";
+  let eqBands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  let audioCtx = null;
+  let audioFilters = [];
+  let audioGraphReady = false;
+  let currentEditTrackPath = null;
+  let currentPlPickTrackPath = null;
+
+  // Online/Local Video Player state
+  let loadedVideoSrc = "";
+  let waitingDashAudio = false;
+  let videoSubsCues = [];
+  let videoSeekDragging = false;
+
+  const esc = (s) =>
+    String(s ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+
+  function fmtTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "0:00";
+    const t = Math.floor(sec);
+    const h = Math.floor(t / 3600);
+    const m = Math.floor((t % 3600) / 60);
+    const s = t % 60;
+    const p = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${p(m)}:${p(s)}` : `${m}:${p(s)}`;
+  }
+
+  function fmtBytes(bytes) {
+    if (!bytes) return "";
+    if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} МБ`;
+    return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+  }
+
+  function showToast(msg, severity = "info") {
+    if (!msg) return;
+    const c = el("toast-container");
+    const n = document.createElement("div");
+    n.className = `toast ${severity}`;
+    n.textContent = msg;
+    c.appendChild(n);
+    setTimeout(() => n.remove(), 3400);
+  }
+
+  function applyTheme(themeId) {
+    const pal = THEMES[themeId] || THEMES["nothing-os"];
+    const root = document.documentElement;
+    for (const [k, v] of Object.entries(pal)) {
+      root.style.setProperty(`--${k.replaceAll("_", "-")}`, v);
+    }
+  }
+
+  async function call(cmd, args = {}) {
+    try {
+      const res = await invoke(cmd, args);
+      if (res && typeof res === "object" && "config" in res) {
+        applyState(res);
+      }
+      return res;
+    } catch (e) {
+      showToast(String(e), "error");
+      return null;
+    }
+  }
+
+  async function refreshState() {
+    try {
+      const s = await invoke("get_state");
+      applyState(s);
+    } catch (_) {}
+  }
+
+  function scheduleRefresh() {
+    if (refreshTimer) return;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      refreshState();
+    }, 65);
+  }
+
+  // ── Top Section & Sub-tab Switching ────────────────────────────────────
+
+  function updateSectionUi(section) {
+    const isMusic = section === "music";
+    el("section-btn-video").classList.toggle("active", !isMusic);
+    el("section-btn-music").classList.toggle("active", isMusic);
+    el("workspace-video").classList.toggle("active", !isMusic);
+    el("workspace-music").classList.toggle("active", isMusic);
+  }
+
+  function switchVideoTab(tab) {
+    activeVideoTab = tab;
+    document.querySelectorAll("[data-video-tab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.videoTab === tab);
+    });
+    el("video-tab-download").classList.toggle("active", tab === "download");
+    el("video-tab-discover").classList.toggle("active", tab === "discover");
+    el("video-tab-library").classList.toggle("active", tab === "library");
+  }
+
+  function switchVideoDiscoverMode(mode) {
+    activeVideoMode = mode;
+    document.querySelectorAll("[data-vmode]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.vmode === mode);
+    });
+    el("btn-check-subs-top").classList.toggle("hidden", mode !== "subscriptions");
+    renderVideoDiscover();
+  }
+
+  function switchMusicTab(tab) {
+    activeMusicTab = tab;
+    document.querySelectorAll("[data-music-tab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.musicTab === tab);
+    });
+    el("music-tab-search").classList.toggle("active", tab === "search");
+    el("music-tab-library").classList.toggle("active", tab === "library");
+    el("music-tab-queue").classList.toggle("active", tab === "queue");
+  }
+
+  function switchMusicSource(src) {
+    activeMusicSource = src;
+    document.querySelectorAll("[data-msource]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.msource === src);
+    });
+  }
+
+  // ── Web Audio 10-Band EQ & Music Mini-Player ───────────────────────────
+
+  function ensureAudioGraph() {
+    if (audioGraphReady) return;
+    const audioEl = el("music-audio-el");
+    if (!audioEl) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AC();
+      const src = audioCtx.createMediaElementSource(audioEl);
+      audioFilters = EQ_BANDS_HZ.map((freq, idx) => {
+        const f = audioCtx.createBiquadFilter();
+        f.type = idx === 0 ? "lowshelf" : idx === EQ_BANDS_HZ.length - 1 ? "highshelf" : "peaking";
+        f.frequency.value = freq;
+        f.Q.value = 1.2;
+        f.gain.value = Number(eqBands[idx] || 0);
+        return f;
+      });
+      let node = src;
+      for (const f of audioFilters) {
+        node.connect(f);
+        node = f;
+      }
+      node.connect(audioCtx.destination);
+      audioGraphReady = true;
+    } catch (_) {}
+  }
+
+  function applyEqGains() {
+    audioFilters.forEach((f, idx) => {
+      f.gain.value = Number(eqBands[idx] || 0);
+    });
+  }
+
+  function renderEqModal() {
+    el("eq-presets-row").innerHTML = Object.entries(EQ_PRESETS)
+      .map(
+        ([k, p]) =>
+          `<button class="format-chip ${eqPreset === k ? "selected" : ""}" data-eq-preset="${k}" type="button">${esc(p.label)}</button>`
+      )
+      .join("");
+    el("eq-sliders-grid").innerHTML = EQ_BANDS_HZ.map((hz, i) => {
+      const lbl = hz >= 1000 ? `${hz / 1000}k` : `${hz}`;
+      const val = Number(eqBands[i] || 0).toFixed(1);
+      return `
+        <div class="eq-band-col">
+          <span class="eq-band-val">${val > 0 ? "+" + val : val}</span>
+          <input class="eq-slider-vert" type="range" min="-12" max="12" step="0.5" value="${eqBands[i] || 0}" data-eq-idx="${i}" />
+          <span class="eq-band-lbl">${lbl}</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  async function playMusicTrackAt(idx, customQueue = null) {
+    if (customQueue) {
+      musicQueue = customQueue;
+    }
+    if (idx < 0 || idx >= musicQueue.length) return;
+    musicIdx = idx;
+    const tr = musicQueue[idx];
+
+    el("music-miniplayer").classList.remove("hidden");
+    el("mp-cover").src = tr.cover_url || tr.thumbnail_url || FALLBACK_AVATAR;
+    el("mp-title").textContent = tr.title || "Без названия";
+    el("mp-artist").textContent = `${tr.artist || "—"} ${tr.source ? "· " + tr.source.toUpperCase() : ""}`;
+    updateMiniFavIcon();
+
+    ensureAudioGraph();
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+
+    const aud = el("music-audio-el");
+    aud.pause();
+
+    let srcUrl = tr.stream_url;
+    if (!srcUrl || !tr.is_local) {
+      el("mp-artist").textContent = "Подключение аудиопотока...";
+      try {
+        const res = await invoke("resolve_music_play_url", { track: tr });
+        srcUrl = res.stream_url;
+        el("mp-artist").textContent = `${tr.artist || "—"} · ${String(res.resolved_source || tr.source).toUpperCase()}`;
+      } catch (e) {
+        el("mp-artist").textContent = `Ошибка: ${e}`;
+        showToast(String(e), "error");
+        return;
+      }
+    }
+
+    aud.src = srcUrl;
+    aud.volume = Number(el("mp-vol").value || 0.9);
+    aud.playbackRate = Number(el("mp-speed").value || 1);
+    aud.play().catch((e) => showToast(`Ошибка воспроизведения: ${e}`, "error"));
+    renderMusicSearch(state);
+    renderMusicLibrary(state);
+  }
+
+  function updateMiniFavIcon() {
+    const tr = musicQueue[musicIdx];
+    const isFav = Boolean(
+      tr && tr.path && state && state.config && (state.config.music_favorites || []).includes(tr.path)
+    );
+    const btn = el("mp-fav");
+    btn.textContent = isFav ? "★" : "☆";
+    btn.classList.toggle("active", isFav);
+    btn.disabled = !(tr && tr.path);
+  }
+
+  function playNextMusic(auto = false) {
+    if (!musicQueue.length) return;
+    if (musicRepeat === "one" && auto) {
+      playMusicTrackAt(musicIdx);
+      return;
+    }
+    if (musicShuffle) {
+      const next = Math.floor(Math.random() * musicQueue.length);
+      playMusicTrackAt(next);
+      return;
+    }
+    if (musicIdx + 1 < musicQueue.length) {
+      playMusicTrackAt(musicIdx + 1);
+    } else if (musicRepeat === "all" || !auto) {
+      playMusicTrackAt(0);
+    }
+  }
+
+  function playPrevMusic() {
+    if (!musicQueue.length) return;
+    const aud = el("music-audio-el");
+    if (aud.currentTime > 3) {
+      aud.currentTime = 0;
+      return;
+    }
+    const prev = musicIdx - 1 >= 0 ? musicIdx - 1 : musicQueue.length - 1;
+    playMusicTrackAt(prev);
+  }
+
+  // ── Render Functions ───────────────────────────────────────────────────
+
+  function applyState(s) {
+    if (!s) return;
+    state = s;
+    const firstLoad = lastVersion === 0;
+    lastVersion = s.version;
+
+    const cfg = s.config || {};
+    applyTheme(cfg.theme || "nothing-os");
+    if (firstLoad && cfg.eq_bands && cfg.eq_bands.length === 10) {
+      eqBands = [...cfg.eq_bands];
+      eqPreset = cfg.eq_preset || "normal";
+      el("mp-vol").value = String(cfg.music_volume ?? 0.9);
+    }
+    el("app-version-pill").textContent = `v${s.app_version} · Rust`;
+    el("ota-current-ver").textContent = `Текущая версия: v${s.app_version}`;
+    updateSectionUi(cfg.active_section || "video");
+
+    // Top switcher summaries
+    const vAud = cfg.video_audio === "original" ? "Оригинал" : cfg.video_audio;
+    const vQual = ((cfg.video_formats && cfg.video_formats[0]) || "max");
+    const vQualLbl = (VIDEO_QUALS.find(([q]) => q === vQual) || [vQual, vQual])[1];
+    el("video-info-line").textContent = `${vQualLbl} .mp4 · Озвучка: ${vAud}${cfg.download_subtitles ? " · Субтитры" : ""}${cfg.sponsorblock_enabled ? " · SponsorBlock" : ""}`;
+    el("video-dir-line").textContent = s.resolved_video_dir || "";
+    el("video-badge-count").textContent = `${(s.video_library || []).length} видео`;
+
+    const fmtMap = { audio_mp3: "MP3", audio_flac: "FLAC", audio_m4a: "M4A", audio_opus: "OPUS" };
+    el("music-info-line").textContent = `Формат: ${fmtMap[cfg.default_music_format] || "MP3"} · YT Music, SoundCloud, Spotify`;
+    el("music-dir-line").textContent = s.resolved_music_dir || "";
+    el("music-badge-count").textContent = `${(s.music_library || []).length} треков`;
+
+    // Header pills
+    el("pill-proxy").textContent = `Прокси: ${cfg.proxy || "auto"}`;
+    const cLabel = cfg.cookies_file ? "Cookies: файл" : cfg.cookies_browser !== "none" ? `Cookies: ${cfg.cookies_browser}` : "Cookies: без";
+    el("pill-cookies").textContent = cLabel;
+    el("pill-js").textContent = s.dependencies && s.dependencies.js_runtime ? `JS: ${s.dependencies.js_runtime}` : "JS: нет";
+
+    const dep = el("dep-banner");
+    if (s.dependencies && !s.dependencies.ok) {
+      dep.textContent = "Не найдены yt-dlp или ffmpeg — проверьте папку %LOCALAPPDATA%\\YT Downloader\\bin или перезапустите приложение.";
+      dep.classList.remove("hidden");
+    } else {
+      dep.classList.add("hidden");
+    }
+
+    // Preview strip
+    const ps = el("preview-strip");
+    const pt = el("preview-text");
+    if (s.preview && s.preview.loading) {
+      ps.dataset.state = "loading";
+      pt.textContent = "Проверяем доступные форматы и дорожки...";
+    } else if (s.preview && s.preview.metadata) {
+      const m = s.preview.metadata;
+      ps.dataset.state = "loaded";
+      pt.textContent = `${m.title}${m.duration_str ? " (" + m.duration_str + ")" : ""}${m.max_height ? " · до " + m.max_height + "p" : ""}${m.has_ru_audio ? " · RU озвучка есть" : ""}`;
+    } else if (s.preview && s.preview.error) {
+      ps.dataset.state = "error";
+      pt.textContent = s.preview.error;
+    } else {
+      ps.dataset.state = "idle";
+      pt.textContent = "Вставьте ссылку — проверим доступные форматы (360p–4K) и озвучки";
+    }
+
+    // Overall progress
+    el("progress-card").classList.toggle("active", Boolean(s.downloading));
+    el("progress-status").textContent = (s.downloading ? "● " : "") + (s.overall_label || "Готов к загрузке");
+    el("progress-pct").textContent = `${Math.round(s.overall_percent || 0)}%`;
+    el("progress-fill").style.width = `${Math.max(0, Math.min(100, s.overall_percent || 0))}%`;
+    el("btn-cancel").classList.toggle("hidden", !s.downloading);
+    el("btn-mcancel").classList.toggle("hidden", !s.downloading);
+
+    // Queue badge in Music
+    const activeMQ = (s.queue || []).filter((q) => q.status === "pending" || q.status === "downloading").length;
+    el("music-queue-badge").textContent = String(activeMQ);
+    el("music-queue-badge").classList.toggle("hidden", activeMQ === 0);
+
+    // Subs count badge
+    const subNewTotal = Object.values((s.subscriptions && s.subscriptions.new_counts) || {}).reduce((a, b) => a + b, 0);
+    const subCount = (cfg.subscribed_channels || []).length;
+    el("subs-count-badge").textContent = subNewTotal > 0 ? `+${subNewTotal}` : String(subCount);
+    el("subs-count-badge").classList.toggle("hidden", subCount === 0);
+    el("subs-tab-badge").textContent = `+${subNewTotal}`;
+    el("subs-tab-badge").classList.toggle("hidden", subNewTotal === 0);
+
+    renderQueues(s);
+    renderLogs(s);
+    renderQuickTags(s);
+    renderVideoDiscover();
+    renderVideoLibrary(s);
+    renderMusicSearch(s);
+    renderMusicLibrary(s);
+    renderMusicProbeModal(s);
+    renderPrompt(s);
+    renderOnlinePlayer(s);
+    renderUpdatesStatus(s);
+    updateMiniFavIcon();
+
+    if (s.toast && s.toast.id !== lastToastId) {
+      lastToastId = s.toast.id;
+      showToast(s.toast.message, s.toast.severity);
+    }
+  }
+
+  function renderQueueHtml(items, emptyText) {
+    if (!items.length) return `<div class="empty-state">${emptyText}</div>`;
+    return items
+      .map((q) => {
+        const pct = Math.max(0, Math.min(100, Math.round(q.percent || 0)));
+        const cls = q.status === "done" ? "done" : q.status === "error" ? "error" : q.status === "cancelled" ? "cancelled" : q.status === "downloading" ? "downloading" : "";
+        return `
+          <div class="queue-item">
+            <div class="queue-item-top">
+              <div class="queue-item-left">
+                <span class="q-badge">${esc(q.source_label)} · ${esc(q.quality.replace("audio_", "").toUpperCase())}</span>
+                <span class="q-title" title="${esc(q.title || q.url)}">${esc(q.title || q.url)}</span>
+              </div>
+              <span class="q-status ${cls}">${esc(q.stage_label || q.status)}</span>
+            </div>
+            <div class="q-mini-bar"><div class="q-mini-bar-fill ${cls}" style="width:${pct}%"></div></div>
+            ${q.error ? `<div class="hint-line" style="color:var(--error)">${esc(q.error)}</div>` : ""}
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderQueues(s) {
+    const all = s.queue || [];
+    const vids = all.filter((q) => q.section !== "music");
+    const mus = all.filter((q) => q.section === "music");
+    el("queue-title").textContent = `Очередь (${vids.length})`;
+    el("queue-list").innerHTML = renderQueueHtml(vids, "Очередь видео пуста.");
+    el("mqueue-title").textContent = `Очередь музыки (${mus.length})`;
+    el("music-queue-list").innerHTML = renderQueueHtml(mus, "Очередь музыки пуста.");
+  }
+
+  function renderLogs(s) {
+    const html = (s.logs || [])
+      .map((l) => `<div class="log-line ${esc(l.level)}"><span class="log-time">${esc(l.time)}</span><span class="log-msg">${esc(l.text)}</span></div>`)
+      .join("");
+    for (const id of ["log-view", "music-log-view"]) {
+      const box = el(id);
+      const atBot = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+      box.innerHTML = html;
+      if (atBot) box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  function renderQuickTags(s) {
+    const presets = (s.config && s.config.custom_search_presets) || DEFAULT_TAGS;
+    const html =
+      presets.map((t) => `<button class="quick-tag" type="button" data-qtag="${esc(t)}"># ${esc(t)}</button>`).join("") +
+      `<button class="quick-tag quick-tag-edit" type="button" data-open-tags="1">⚙ Настроить теги</button>`;
+    el("quick-tags-strip").innerHTML = html;
+    el("music-quick-tags").innerHTML = html;
+
+    el("tags-editor-list").innerHTML = presets.length
+      ? presets.map((t) => `<span class="history-chip"><span>${esc(t)}</span><button class="history-chip-del" type="button" data-del-tag="${esc(t)}">✕</button></span>`).join("")
+      : `<span class="muted-note">Тегов пока нет — добавьте свой или нажмите «Сбросить».</span>`;
+  }
+
+  // ── Video Discover / Authors / Subscriptions / Video Library ────────────
+
+  function renderVideoDiscover() {
+    if (!state) return;
+    const ch = state.channel || {};
+    const search = state.search || {};
+
+    el("channel-profile-view").classList.toggle("hidden", !ch.open);
+    el("subscriptions-view").classList.toggle("hidden", ch.open || activeVideoMode !== "subscriptions");
+    el("search-results-view").classList.toggle("hidden", ch.open || activeVideoMode === "subscriptions");
+
+    if (ch.open) {
+      if (ch.loading) {
+        el("channel-profile-view").innerHTML = `<div class="empty-state">Загрузка канала...</div>`;
+        return;
+      }
+      const p = ch.profile;
+      if (!p) {
+        el("channel-profile-view").innerHTML = `<button id="btn-ch-back" class="btn btn-secondary btn-mini" type="button">← Назад</button><div class="empty-state">${esc(ch.error || "Ошибка")}</div>`;
+        return;
+      }
+      const isSub = (state.config.subscribed_channels || []).some((c) => c.channel_id === p.channel_id);
+      const vids = channelTab === "popular" ? ch.popular_videos || [] : p.latest_videos || [];
+      el("channel-profile-view").innerHTML = `
+        <div class="channel-header-actions">
+          <button id="btn-ch-back" class="btn btn-secondary btn-mini" type="button">← Назад</button>
+          <div class="spacer"></div>
+          <button id="btn-ch-sub" class="btn ${isSub ? "btn-secondary" : "btn-primary"} btn-mini" type="button">${isSub ? "✓ В подписках" : "+ Подписаться"}</button>
+        </div>
+        <div class="channel-banner-box">
+          ${p.banner_url ? `<img class="channel-banner-img" src="${esc(p.banner_url)}" alt="">` : ""}
+          <div class="channel-header-body">
+            <img class="channel-avatar-lg" src="${esc(p.avatar_url || FALLBACK_AVATAR)}" alt="">
+            <div class="channel-header-meta">
+              <div class="channel-title-lg">${esc(p.title)} ${p.is_verified ? "✓" : ""}</div>
+              <div class="channel-stats-line">${esc([p.handle, p.subscriber_count_text].filter(Boolean).join(" · "))}</div>
+              ${p.description ? `<div class="channel-desc-text">${esc(p.description)}</div>` : ""}
+            </div>
+          </div>
+        </div>
+        <div class="channel-tabs">
+          <button class="mode-chip ${channelTab === "latest" ? "active" : ""}" data-ch-tab="latest" type="button">Новое</button>
+          <button class="mode-chip ${channelTab === "popular" ? "active" : ""}" data-ch-tab="popular" type="button">Популярное</button>
+        </div>
+        <div class="results-grid">${vids.map(renderVideoCard).join("")}</div>
+      `;
+      return;
+    }
+
+    if (activeVideoMode === "subscriptions") {
+      const subs = state.config.subscribed_channels || [];
+      if (!subs.length) {
+        el("subscriptions-view").innerHTML = `<div class="empty-state">У вас пока нет подписок. Откройте любого автора через поиск и нажмите «+ Подписаться».</div>`;
+        return;
+      }
+      const newMap = (state.subscriptions && state.subscriptions.new_counts) || {};
+      el("subscriptions-view").innerHTML = `
+        ${state.subscriptions.last_summary ? `<div class="hint-line">${esc(state.subscriptions.last_summary)} (${esc(state.subscriptions.last_checked || "")})</div>` : ""}
+        <div class="subs-channels-bar">
+          ${subs
+            .map(
+              (c) => `
+              <div class="subs-pill">
+                <img class="subs-pill-avatar" src="${esc(c.avatar_url || FALLBACK_AVATAR)}" alt="">
+                <button class="subs-pill-name" type="button" data-open-sub="${esc(c.channel_id)}">${esc(c.title)} ${newMap[c.channel_id] ? "(+" + newMap[c.channel_id] + ")" : ""}</button>
+                <button class="subs-pill-toggle ${c.auto_download ? "on" : ""}" type="button" data-sub-autodl="${esc(c.channel_id)}">${c.auto_download ? "Авто-1080p: ВКЛ" : "Авто-1080p"}</button>
+              </div>
+            `
+            )
+            .join("")}
+        </div>
+      `;
+      return;
+    }
+
+    if (search.loading && (search.mode === "youtube" || search.mode === "authors")) {
+      el("search-results-view").innerHTML = `<div class="empty-state">Ищем на YouTube...</div>`;
+      return;
+    }
+    if (search.error && (search.mode === "youtube" || search.mode === "authors")) {
+      el("search-results-view").innerHTML = `<div class="empty-state" style="color:var(--warning)">${esc(search.error)}</div>`;
+      return;
+    }
+
+    const chans = (search.mode === "youtube" || search.mode === "authors") ? search.channels || [] : [];
+    const vids = (search.mode === "youtube") ? search.videos || [] : [];
+    if (!chans.length && !vids.length) {
+      return;
+    }
+    el("search-results-view").innerHTML = `
+      ${chans.length ? `<div class="authors-strip">${chans.map((c, i) => `
+        <div class="author-card" data-open-chan="${i}">
+          <img class="author-avatar" src="${esc(c.avatar_url || FALLBACK_AVATAR)}" alt="">
+          <div class="author-info">
+            <div class="author-title">${esc(c.title)} ${c.is_verified ? "✓" : ""}</div>
+            <div class="author-sub">${esc([c.handle, c.subscriber_count_text].filter(Boolean).join(" · "))}</div>
+          </div>
+        </div>`).join("")}</div>` : ""}
+      ${vids.length ? `<div class="results-grid">${vids.map(renderVideoCard).join("")}</div>` : ""}
+    `;
+  }
+
+  function renderVideoCard(v) {
+    const meta = [v.artist, v.published_ago, v.view_count_text].filter(Boolean).join(" · ");
+    return `
+      <div class="media-card">
+        <div class="media-thumb-wrap" data-vplay="${esc(v.url)}" data-vtitle="${esc(v.title)}" data-vartist="${esc(v.artist)}" data-vthumb="${esc(v.thumbnail_url || "")}">
+          <img class="media-thumb" src="${esc(v.thumbnail_url || FALLBACK_AVATAR)}" alt="">
+          ${v.duration_label ? `<span class="media-dur">${esc(v.duration_label)}</span>` : ""}
+        </div>
+        <div class="media-info">
+          <div class="media-title" title="${esc(v.title)}">${esc(v.title)}</div>
+          <div class="media-meta" title="${esc(meta)}">${esc(meta)}</div>
+          <div class="media-actions">
+            <button class="btn btn-accent-outline btn-mini" type="button" data-vplay="${esc(v.url)}" data-vtitle="${esc(v.title)}" data-vartist="${esc(v.artist)}" data-vthumb="${esc(v.thumbnail_url || "")}">▶ Смотреть</button>
+            <button class="btn btn-primary btn-mini" type="button" data-vdl="${esc(v.url)}">⬇ Скачать</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderVideoLibrary(s) {
+    const filter = (el("video-lib-filter").value || "").trim().toLowerCase();
+    const list = (s.video_library || []).filter((v) =>
+      !filter || v.title.toLowerCase().includes(filter) || v.artist.toLowerCase().includes(filter)
+    );
+    if (!list.length) {
+      el("video-library-grid").innerHTML = `<div class="empty-state">Скачанных видео пока нет.</div>`;
+      return;
+    }
+    el("video-library-grid").innerHTML = list
+      .map(
+        (v) => `
+        <div class="media-card">
+          <div class="media-thumb-wrap" data-vlocal="${esc(v.path)}" data-vtitle="${esc(v.title)}" data-vartist="${esc(v.artist)}" data-vsubs="${esc(JSON.stringify(v.subtitle_paths || []))}">
+            <img class="media-thumb" src="${FALLBACK_AVATAR}" alt="">
+            <span class="media-dur">${esc(v.format)}</span>
+          </div>
+          <div class="media-info">
+            <div class="media-title" title="${esc(v.title)}">${esc(v.title)}</div>
+            <div class="media-meta">${esc(v.artist)} · ${fmtBytes(v.size_bytes)}</div>
+            <div class="media-actions">
+              <button class="btn btn-accent-outline btn-mini" type="button" data-vlocal="${esc(v.path)}" data-vtitle="${esc(v.title)}" data-vartist="${esc(v.artist)}" data-vsubs="${esc(JSON.stringify(v.subtitle_paths || []))}">▶ Открыть</button>
+              <button class="q-icon-btn" type="button" data-del-lib="${esc(v.path)}" title="Удалить">🗑</button>
+            </div>
+          </div>
+        </div>
+      `
+      )
+      .join("");
+  }
+
+  // ── Music Search (YT Music + SoundCloud + Spotify) & Artist / Probe ────
+
+  function renderMusicTrackCard(t, idx, scope) {
+    const activeTrack = musicQueue[musicIdx];
+    const badgeCls = t.source === "soundcloud" ? "soundcloud" : t.source === "spotify" ? "spotify" : "ytmusic";
+    const badgeLbl = t.source === "soundcloud" ? "SoundCloud" : t.source === "spotify" ? "Spotify" : "YT Music";
+    const isPlaying = activeTrack && activeTrack.id === t.id && !activeTrack.is_local;
+    const metaParts = [t.artist, t.view_count_text || (t.published_ago && t.published_ago !== "YT Music" ? t.published_ago : "")].filter(Boolean);
+    return `
+      <div class="media-card ${isPlaying ? "playing-now" : ""}">
+        <div class="media-thumb-wrap square" data-mplay="${idx}" data-mscope="${scope}">
+          <img class="media-thumb" src="${esc(t.thumbnail_url || FALLBACK_AVATAR)}" alt="">
+          ${t.duration_label ? `<span class="media-dur">${esc(t.duration_label)}</span>` : ""}
+        </div>
+        <div class="media-info">
+          <div class="media-title" title="${esc(t.title)}">${esc(t.title)}</div>
+          <div class="media-meta"><span class="src-badge ${badgeCls}">${badgeLbl}</span> ${esc(metaParts.join(" · "))}</div>
+          <div class="media-actions">
+            <button class="btn btn-accent-outline btn-mini" type="button" data-mplay="${idx}" data-mscope="${scope}">▶ Слушать</button>
+            <button class="btn btn-primary btn-mini" type="button" data-mdl="${idx}" data-mscope="${scope}">⬇ Скачать</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderMusicAlbumCard(alb, idx, scope) {
+    return `
+      <div class="music-album-card" data-open-malbum="${idx}" data-malbum-scope="${scope}">
+        <img class="music-album-cover" src="${esc(alb.thumbnail_url || FALLBACK_AVATAR)}" alt="">
+        <div class="music-album-title" title="${esc(alb.title)}">${esc(alb.title)}</div>
+        <div class="music-album-sub">${esc([alb.is_single_or_ep ? "EP / Сингл" : "Альбом", alb.year_text].filter(Boolean).join(" · "))}</div>
+      </div>
+    `;
+  }
+
+  function renderMusicArtistProfileView(s) {
+    const ma = s.music_artist || {};
+    const host = el("music-artist-view");
+    window.__musicTrackScopes = window.__musicTrackScopes || {};
+    window.__musicAlbumScopes = window.__musicAlbumScopes || {};
+
+    if (ma.selected_album || ma.album_loading) {
+      const alb = ma.selected_album;
+      const sum = (alb && alb.summary) || {};
+      const tracks = (alb && alb.tracks) || [];
+      window.__musicTrackScopes.album = tracks;
+      const fmtMap = { audio_mp3: "MP3", audio_flac: "FLAC", audio_m4a: "M4A", audio_opus: "OPUS" };
+      const defFmtLbl = fmtMap[s.config?.default_music_format] || "MP3";
+      host.innerHTML = `
+        <div class="channel-header-actions">
+          <button id="btn-ma-album-back" class="btn btn-secondary btn-mini" type="button">← Назад</button>
+          <div class="spacer"></div>
+          ${tracks.length ? `<button id="btn-ma-play-all" data-play-scope="album" class="btn btn-accent-outline btn-mini" type="button">▶ Слушать всё</button>` : ""}
+          ${tracks.length ? `<button id="btn-malbum-dl-all" class="btn btn-success btn-mini" type="button">⬇ Скачать альбом (${defFmtLbl})</button>` : ""}
+        </div>
+        <div class="spotify-banner">
+          <img src="${esc(sum.thumbnail_url || FALLBACK_AVATAR)}" alt="">
+          <div style="flex:1;min-width:0">
+            <div class="card-badge">${esc(sum.is_single_or_ep ? "EP / СИНГЛ" : "АЛЬБОМ")}</div>
+            <div class="info-primary">${esc(sum.title || "Релиз")}</div>
+            <div class="info-secondary">${esc([sum.artist, sum.year_text, sum.track_count_text].filter(Boolean).join(" · "))}</div>
+          </div>
+        </div>
+        ${ma.album_loading ? `<div class="empty-state">Загружаем треклист релиза...</div>` : ma.album_error ? `<div class="empty-state" style="color:var(--warning)">${esc(ma.album_error)}</div>` : `<div class="results-grid">${tracks.map((t, i) => renderMusicTrackCard(t, i, "album")).join("")}</div>`}
+      `;
+      return;
+    }
+
+    if (ma.loading) {
+      host.innerHTML = `<button id="btn-ma-back" class="btn btn-secondary btn-mini" type="button">← К поиску</button><div class="empty-state">Загружаем статистику и релизы артиста...</div>`;
+      return;
+    }
+    const p = ma.profile;
+    if (!p) {
+      host.innerHTML = `<button id="btn-ma-back" class="btn btn-secondary btn-mini" type="button">← К поиску</button><div class="empty-state" style="color:var(--warning)">${esc(ma.error || "Не удалось открыть профиль")}</div>`;
+      return;
+    }
+
+    const sum = p.summary || {};
+    const activeTracks = musicArtistTab === "latest" ? (p.latest_tracks || []) : (p.popular_tracks || []);
+    window.__musicTrackScopes.artist = activeTracks;
+    window.__musicAlbumScopes.artistLatest = p.latest_releases || [];
+    window.__musicAlbumScopes.artistAlbums = p.albums || [];
+    const statsPills = [sum.monthly_listeners_text, sum.subscriber_count_text, p.deezer_fans_text].filter(Boolean);
+
+    host.innerHTML = `
+      <div class="channel-header-actions">
+        <button id="btn-ma-back" class="btn btn-secondary btn-mini" type="button">← К поиску</button>
+        <div class="spacer"></div>
+        ${activeTracks.length && musicArtistTab !== "albums" ? `<button id="btn-ma-play-all" data-play-scope="artist" class="btn btn-primary btn-mini" type="button">▶ Воспроизвести всё</button>` : ""}
+      </div>
+      <div class="channel-banner-box">
+        ${sum.banner_url ? `<img class="channel-banner-img" src="${esc(sum.banner_url)}" alt="">` : ""}
+        <div class="channel-header-body">
+          <img class="channel-avatar-lg" src="${esc(sum.avatar_url || FALLBACK_AVATAR)}" alt="">
+          <div class="channel-header-meta">
+            <div class="channel-title-lg">${esc(sum.name)} ${sum.spotify_url ? `<span class="src-badge spotify">Spotify</span>` : `<span class="src-badge ytmusic">YT Music</span>`}</div>
+            ${statsPills.length ? `<div class="artist-stats-chips">${statsPills.map((st) => `<span class="stat-pill">${esc(st)}</span>`).join("")}</div>` : ""}
+            ${p.description ? `<div class="channel-desc-text" style="margin-top:6px">${esc(p.description)}</div>` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="channel-tabs">
+        <button class="mode-chip ${musicArtistTab === "popular" ? "active" : ""}" data-ma-tab="popular" type="button">Популярное</button>
+        <button class="mode-chip ${musicArtistTab === "latest" ? "active" : ""}" data-ma-tab="latest" type="button">Новое</button>
+        <button class="mode-chip ${musicArtistTab === "albums" ? "active" : ""}" data-ma-tab="albums" type="button">Альбомы (${(p.albums || []).length})</button>
+      </div>
+      ${musicArtistTab === "albums"
+        ? ((p.albums || []).length ? `<div class="music-albums-grid">${p.albums.map((a, i) => renderMusicAlbumCard(a, i, "artistAlbums")).join("")}</div>` : `<div class="empty-state">Альбомы не найдены</div>`)
+        : `${musicArtistTab === "latest" && (p.latest_releases || []).length ? `<div class="music-section-head">Свежие релизы</div><div class="music-albums-carousel">${p.latest_releases.map((a, i) => renderMusicAlbumCard(a, i, "artistLatest")).join("")}</div>` : ""}
+           <div class="results-grid">${activeTracks.length ? activeTracks.map((t, i) => renderMusicTrackCard(t, i, "artist")).join("") : `<div class="empty-state">Треки не найдены</div>`}</div>`
+      }
+    `;
+  }
+
+  function renderMusicSearch(s) {
+    const ma = s.music_artist || {};
+    el("music-artist-view").classList.toggle("hidden", !ma.open);
+    el("music-search-view").classList.toggle("hidden", Boolean(ma.open));
+    if (ma.open) {
+      renderMusicArtistProfileView(s);
+      return;
+    }
+
+    const search = s.search || {};
+    const banner = el("spotify-collection-banner");
+    const isMusicMode = ["ytmusic", "soundcloud", "spotify", "music_all", "music_tracks", "music_artists", "music_albums"].includes(search.mode);
+
+    if (search.spotify_collection && isMusicMode) {
+      const col = search.spotify_collection;
+      banner.classList.remove("hidden");
+      banner.innerHTML = `
+        <img src="${esc(col.cover_url || FALLBACK_AVATAR)}" alt="">
+        <div style="flex:1;min-width:0">
+          <div class="card-badge" style="color:#1ed760">SPOTIFY ${col.kind === "album" ? "АЛЬБОМ" : "ПЛЕЙЛИСТ"}</div>
+          <div class="info-primary">${esc(col.title)}</div>
+          <div class="info-secondary">${esc(col.subtitle)} · Треков: ${(col.tracks || []).length}</div>
+        </div>
+        <button id="btn-sp-download-all" class="btn btn-success btn-mini" type="button">⬇ Скачать все треки</button>
+      `;
+    } else {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+    }
+
+    if (!isMusicMode) return;
+    if (search.loading) {
+      el("music-artists-section").classList.add("hidden");
+      el("music-albums-section").classList.add("hidden");
+      el("music-search-results").innerHTML = `<div class="empty-state">Ищем артистов, альбомы и треки...</div>`;
+      return;
+    }
+    if (search.error) {
+      el("music-artists-section").classList.add("hidden");
+      el("music-albums-section").classList.add("hidden");
+      el("music-search-results").innerHTML = `<div class="empty-state" style="color:var(--warning)">${esc(search.error)}</div>`;
+      return;
+    }
+
+    const artists = search.music_artists || [];
+    const albums = search.music_albums || [];
+    const items = search.videos || [];
+    window.__musicTrackScopes = window.__musicTrackScopes || {};
+    window.__musicAlbumScopes = window.__musicAlbumScopes || {};
+    window.__musicTrackScopes.search = items;
+    window.__musicAlbumScopes.search = albums;
+
+    const artSec = el("music-artists-section");
+    if (artists.length) {
+      artSec.classList.remove("hidden");
+      artSec.innerHTML = `
+        <div class="music-section-head">Исполнители</div>
+        <div class="music-artists-grid">
+          ${artists.map((a, idx) => {
+            const stats = [a.monthly_listeners_text, a.subscriber_count_text].filter(Boolean).join(" · ") || a.subtitle || "Исполнитель";
+            return `
+              <div class="music-artist-card" data-open-martist="${idx}">
+                <div class="music-artist-banner">
+                  ${a.banner_url ? `<img src="${esc(a.banner_url)}" alt="">` : ""}
+                  <span class="music-artist-badge">${a.source === "spotify" ? "Spotify" : "Исполнитель"}</span>
+                </div>
+                <div class="music-artist-body">
+                  <img class="music-artist-avatar" src="${esc(a.avatar_url || FALLBACK_AVATAR)}" alt="">
+                  <div class="author-info">
+                    <div class="author-title">${esc(a.name)}</div>
+                    <div class="author-sub">${esc(stats)}</div>
+                  </div>
+                  <span class="btn btn-secondary btn-mini">Открыть ›</span>
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `;
+    } else {
+      artSec.classList.add("hidden");
+      artSec.innerHTML = "";
+    }
+
+    const albSec = el("music-albums-section");
+    if (albums.length) {
+      albSec.classList.remove("hidden");
+      const useGrid = search.mode === "music_albums" || (!artists.length && !items.length);
+      albSec.innerHTML = `
+        <div class="music-section-head">Альбомы и релизы</div>
+        <div class="${useGrid ? "music-albums-grid" : "music-albums-carousel"}">
+          ${albums.map((alb, idx) => renderMusicAlbumCard(alb, idx, "search")).join("")}
+        </div>
+      `;
+    } else {
+      albSec.classList.add("hidden");
+      albSec.innerHTML = "";
+    }
+
+    if (!items.length && !artists.length && !albums.length) {
+      el("music-search-results").innerHTML = `<div class="empty-state">Ничего не найдено. Попробуйте другой запрос.</div>`;
+      return;
+    }
+
+    el("music-search-results").innerHTML = items.map((t, idx) => renderMusicTrackCard(t, idx, "search")).join("");
+  }
+
+  function renderMusicProbeModal(s) {
+    const mp = s.music_probe || {};
+    const bd = el("music-probe-backdrop");
+    bd.classList.toggle("hidden", !mp.open);
+    bd.setAttribute("aria-hidden", mp.open ? "false" : "true");
+    if (!mp.open) return;
+
+    const fmtMap = { audio_mp3: "MP3", audio_flac: "FLAC", audio_m4a: "M4A", audio_opus: "OPUS" };
+    if (mp.probe_id !== currentProbeId) {
+      currentProbeId = mp.probe_id;
+      selectedProbeIdx = 0;
+      const defFmt = (s.config && s.config.default_music_format) || "audio_mp3";
+      el("probe-fmt-select").value = defFmt;
+      el("probe-fmt-select").classList.add("hidden");
+      el("probe-fmt-summary").textContent = `${fmtMap[defFmt] || "MP3"} (из Настроек)`;
+      el("probe-use-sp-meta").checked = true;
+    }
+
+    const anc = mp.anchor || {};
+    el("probe-anchor-summary").innerHTML = `
+      <img src="${esc(anc.thumbnail_url || FALLBACK_AVATAR)}" alt="">
+      <div style="flex:1;min-width:0">
+        <div class="info-primary">${esc(anc.title || "")}</div>
+        <div class="info-secondary">${esc([anc.artist, anc.duration_label].filter(Boolean).join(" · "))}</div>
+      </div>
+    `;
+
+    const cands = mp.candidates || [];
+    if (mp.loading) {
+      el("probe-status-text").textContent = "Проверяем доступность трека на YT Music, SoundCloud и обложку...";
+      el("probe-candidates-list").innerHTML = `<div class="empty-state">Ищем доступные версии...</div>`;
+    } else if (!cands.length) {
+      el("probe-status-text").textContent = "Подходящие открытые источники не найдены";
+      el("probe-candidates-list").innerHTML = `<div class="empty-state">Попробуйте перепроверить или другой запрос</div>`;
+    } else {
+      el("probe-status-text").textContent = `Доступные источники (${cands.length})`;
+      if (selectedProbeIdx >= cands.length) selectedProbeIdx = 0;
+      el("probe-candidates-list").innerHTML = cands.map((c, idx) => {
+        const tr = c.entry || {};
+        const isYtm = c.platform === "ytmusic";
+        const isSel = idx === selectedProbeIdx;
+        const subParts = [tr.artist, c.quality_badge].filter(Boolean).join(" · ");
+        return `
+          <div class="probe-cand-card ${isSel ? "selected" : ""}" data-pick-cand="${idx}">
+            <div class="probe-cand-radio"></div>
+            <div style="flex:1;min-width:0">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span class="src-badge ${isYtm ? "ytmusic" : "soundcloud"}">${isYtm ? "YT Music" : "SoundCloud"}</span>
+                ${tr.duration_label ? `<span class="muted-note">${esc(tr.duration_label)}</span>` : ""}
+                ${tr.view_count_text ? `<span class="muted-note">· ${esc(tr.view_count_text)}</span>` : ""}
+              </div>
+              <div class="info-primary" style="margin-top:2px">${esc(tr.title)}</div>
+              <div class="info-secondary">${esc(subParts)}</div>
+            </div>
+            <button class="btn btn-accent-outline btn-mini" type="button" data-preview-cand="${idx}" title="Послушать">▶</button>
+          </div>
+        `;
+      }).join("");
+    }
+
+    const sp = mp.spotify_metadata;
+    el("probe-spotify-box").classList.toggle("hidden", !sp);
+    if (sp) {
+      el("probe-sp-sub").textContent = `${sp.artist || ""} — ${sp.title || ""}${sp.album ? " · " + sp.album : ""}`;
+    }
+
+    const picked = cands[selectedProbeIdx];
+    const fmtVal = el("probe-fmt-select").value || "audio_mp3";
+    const fmtLbl = fmtMap[fmtVal] || "MP3";
+    const srcShort = picked ? (picked.platform === "ytmusic" ? "YTM" : "SC") : "";
+    el("btn-probe-confirm").disabled = mp.loading || !picked;
+    el("btn-probe-confirm").textContent = srcShort ? `⬇ Скачать (${srcShort} · ${fmtLbl})` : `⬇ Скачать`;
+  }
+
+  function renderMusicLibrary(s) {
+    const allTracks = s.music_library || [];
+    const favSet = new Set((s.config && s.config.music_favorites) || []);
+    const pls = (s.config && s.config.music_playlists) || [];
+    const filter = (el("music-lib-filter").value || "").trim().toLowerCase();
+    const sortBy = el("music-lib-sort").value || "newest";
+
+    el("playlists-bar").classList.toggle("hidden", activeLibFilter !== "playlists" || Boolean(openPlaylistId));
+
+    if (activeLibFilter === "playlists" && !openPlaylistId) {
+      el("playlists-bar").innerHTML = pls.length
+        ? pls
+            .map(
+              (pl) => `
+              <div class="playlist-card">
+                <div style="min-width:0">
+                  <div class="info-primary">${esc(pl.name)}</div>
+                  <div class="info-secondary">Треков: ${(pl.track_paths || []).length}</div>
+                </div>
+                <div class="pane-actions">
+                  <button class="btn btn-secondary btn-mini" type="button" data-open-pl="${esc(pl.id)}">Открыть</button>
+                  <button class="q-icon-btn" type="button" data-del-pl="${esc(pl.id)}" title="Удалить">🗑</button>
+                </div>
+              </div>
+            `
+            )
+            .join("")
+        : `<div class="empty-state">Плейлистов пока нет. Нажмите «+ Плейлист».</div>`;
+      el("music-library-list").innerHTML = "";
+      return;
+    }
+
+    let list = [...allTracks];
+    if (activeLibFilter === "favorites") {
+      list = list.filter((t) => favSet.has(t.path));
+    } else if (activeLibFilter === "playlists" && openPlaylistId) {
+      const pl = pls.find((p) => p.id === openPlaylistId);
+      const set = new Set((pl && pl.track_paths) || []);
+      list = list.filter((t) => set.has(t.path));
+    }
+
+    if (filter) {
+      list = list.filter(
+        (t) =>
+          t.title.toLowerCase().includes(filter) ||
+          t.artist.toLowerCase().includes(filter) ||
+          t.album.toLowerCase().includes(filter)
+      );
+    }
+
+    list.sort((a, b) => {
+      if (sortBy === "title") return a.title.localeCompare(b.title);
+      if (sortBy === "artist") return a.artist.localeCompare(b.artist);
+      if (sortBy === "size") return b.size_bytes - a.size_bytes;
+      return b.modified_epoch - a.modified_epoch;
+    });
+
+    if (!list.length) {
+      el("music-library-list").innerHTML = `
+        <div class="empty-state">
+          ${openPlaylistId ? `<button id="btn-back-playlists" class="btn btn-secondary btn-mini" type="button">← К плейлистам</button><br/><br/>В этом плейлисте пока пусто.` : "Музыкальная медиатека пуста. Скачайте треки во вкладке «Поиск и Источники»."}
+        </div>`;
+      return;
+    }
+
+    const activeTrack = musicQueue[musicIdx];
+    const headerHtml = openPlaylistId
+      ? `<div style="grid-column:1/-1;display:flex;align-items:center;gap:10px"><button id="btn-back-playlists" class="btn btn-secondary btn-mini" type="button">← К плейлистам</button><strong>${esc((pls.find((p) => p.id === openPlaylistId) || {}).name || "")}</strong></div>`
+      : "";
+
+    el("music-library-list").innerHTML =
+      headerHtml +
+      list
+        .map((t, idx) => {
+          const isFav = favSet.has(t.path);
+          const isPlaying = activeTrack && activeTrack.path === t.path;
+          return `
+            <div class="media-card ${isPlaying ? "playing-now" : ""}">
+              <div class="media-thumb-wrap square" data-libplay="${idx}">
+                <img class="media-thumb" src="${esc(t.cover_url || FALLBACK_AVATAR)}" alt="">
+                ${t.duration_label ? `<span class="media-dur">${esc(t.duration_label)}</span>` : ""}
+              </div>
+              <div class="media-info">
+                <div class="media-title" title="${esc(t.title)}">${esc(t.title)}</div>
+                <div class="media-meta"><span class="src-badge local">${esc(t.format)}</span> ${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</div>
+                <div class="media-actions">
+                  <button class="btn btn-accent-outline btn-mini" type="button" data-libplay="${idx}">▶</button>
+                  <button class="q-icon-btn ${isFav ? "active" : ""}" type="button" data-libfav="${esc(t.path)}" title="Избранное">${isFav ? "★" : "☆"}</button>
+                  <button class="q-icon-btn" type="button" data-libpl="${esc(t.path)}" title="В плейлист">+≡</button>
+                  <button class="q-icon-btn" type="button" data-libedit="${esc(t.path)}" title="Редактировать теги">✎</button>
+                  <button class="q-icon-btn" type="button" data-del-lib="${esc(t.path)}" title="Удалить">🗑</button>
+                </div>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+    window.__visibleLibTracks = list;
+  }
+
+  // ── Format Prompt, Updates, Online Video Player ─────────────────────────
+
+  function renderPrompt(s) {
+    const p = s.prompt || {};
+    const bd = el("prompt-backdrop");
+    bd.classList.toggle("hidden", !p.open);
+    bd.setAttribute("aria-hidden", p.open ? "false" : "true");
+    if (!p.open) return;
+
+    if (p.prompt_id !== currentPromptId) {
+      currentPromptId = p.prompt_id;
+      currentPlaylistKey = "";
+      currentAudioKey = "";
+      selPlaylist.clear();
+      const defVid = (s.config && s.config.video_formats && s.config.video_formats.length) ? s.config.video_formats : ["max"];
+      selVideo = new Set(defVid);
+      selMusic = new Set();
+      promptSubs = Boolean(s.config.download_subtitles);
+      promptSponsor = s.config.sponsorblock_enabled !== false;
+      el("prompt-subtitles").checked = promptSubs;
+      el("prompt-sponsorblock").checked = promptSponsor;
+    }
+
+    el("prompt-summary").textContent = p.title || "";
+    const statusEl = el("prompt-probe-status");
+    statusEl.className = "prompt-probe-status";
+    if (p.loading_formats) {
+      statusEl.textContent = "Проверяем доступные форматы и озвучки...";
+    } else if (p.probe_error) {
+      statusEl.className = "prompt-probe-status error";
+      statusEl.textContent = `Не удалось проверить форматы: ${p.probe_error}`;
+    } else if (p.metadata) {
+      const m = p.metadata;
+      statusEl.textContent = `${m.channel || "—"} ${m.max_height ? "· до " + m.max_height + "p" : ""} ${m.has_ru_audio ? "· Русская озвучка найдена" : ""}`;
+    }
+
+    const m = p.metadata;
+    const availV = m && m.formats_probed ? m.available_video_qualities : VIDEO_QUALS.map((x) => x[0]);
+    const availM = m && m.formats_probed ? m.available_music_qualities : MUSIC_QUALS.map((x) => x[0]);
+
+    el("prompt-video-chips").innerHTML = VIDEO_QUALS.filter(([q]) => availV.includes(q))
+      .map(([q, lbl]) => {
+        const note = m && m.video_format_notes && m.video_format_notes[q] ? ` (${m.video_format_notes[q]})` : "";
+        return `<button class="format-chip ${selVideo.has(q) ? "selected" : ""}" data-pq="v:${q}" type="button">${lbl}${esc(note)}</button>`;
+      })
+      .join("") || `<span class="muted-note">Только аудио</span>`;
+
+    el("prompt-music-chips").innerHTML = MUSIC_QUALS.filter(([q]) => availM.includes(q))
+      .map(([q, lbl]) => `<button class="format-chip ${selMusic.has(q) ? "selected" : ""}" data-pq="m:${q}" type="button">${lbl}</button>`)
+      .join("");
+
+    const tracks = (m && m.available_audio_tracks) || [
+      { code: "original", label: "Оригинал" },
+      { code: "ru", label: "Русский (ru)" },
+    ];
+    el("prompt-audio-chips").innerHTML = tracks
+      .map((t) => `<button class="format-chip ${selAudio === t.code ? "selected" : ""}" data-paudio="${esc(t.code)}" type="button">${esc(t.label)}</button>`)
+      .join("");
+    const hideAudioTrackBox = Boolean(m && m.is_music) || selVideo.size === 0;
+    const audioBox = el("prompt-audio-chips").closest(".group-box");
+    if (audioBox) audioBox.classList.toggle("hidden", hideAudioTrackBox);
+
+    el("btn-prompt-play").classList.toggle("hidden", (p.urls || []).length !== 1 || p.is_playlist);
+    el("prompt-playlist-section").classList.toggle("hidden", !p.is_playlist);
+    if (p.is_playlist && p.playlist_loaded) {
+      el("btn-pl-all").classList.remove("hidden");
+      el("btn-pl-none").classList.remove("hidden");
+      el("playlist-list").classList.remove("hidden");
+      const entries = p.playlist_entries || [];
+      if (currentPlaylistKey !== String(entries.length)) {
+        currentPlaylistKey = String(entries.length);
+        entries.forEach((e) => selPlaylist.add(e.url));
+      }
+      el("playlist-status").textContent = `Выбрано ${selPlaylist.size} из ${entries.length}`;
+      el("playlist-list").innerHTML = entries
+        .map(
+          (e) => `<label class="pl-row"><input type="checkbox" data-pl-url="${esc(e.url)}" ${selPlaylist.has(e.url) ? "checked" : ""}/><span>${esc(e.title)}</span><span class="spacer"></span><span class="muted-note">${esc(e.duration_label || e.duration_str || "")}</span></label>`
+        )
+        .join("");
+    }
+  }
+
+  function renderUpdatesStatus(s) {
+    const up = s.updates || {};
+    const box = el("ota-status-box");
+    if (!up.checking && !up.updating_ytdlp && !up.info && !up.error && !up.ytdlp_message) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    let lines = [];
+    if (up.checking) lines.push("Проверка релиза на GitHub...");
+    if (up.updating_ytdlp) lines.push("Обновление встроенного yt-dlp.exe...");
+    if (up.ytdlp_message) lines.push(`yt-dlp: ${esc(up.ytdlp_message)}`);
+    if (up.error) lines.push(`<span style="color:var(--warning)">${esc(up.error)}</span>`);
+    if (up.info) {
+      const info = up.info;
+      lines.push(
+        info.is_newer_than_current
+          ? `<strong style="color:var(--success)">Доступна новая версия ${esc(info.tag_name)}</strong> (${esc(info.asset_name || "")})`
+          : `Установлена актуальная версия (${esc(info.tag_name)}).`
+      );
+      if (info.notes) lines.push(`<div class="ota-notes">${esc(info.notes)}</div>`);
+    }
+    box.innerHTML = lines.join("<br/>");
+  }
+
+  function parseSrtToCues(srtText) {
+    const blocks = srtText.replace(/\r/g, "").split(/\n\n+/);
+    const cues = [];
+    const toSec = (t) => {
+      const m = /(\d+):(\d+):(\d+)[,.](\d+)/.exec(t);
+      if (!m) return 0;
+      return +m[1] * 3600 + +m[2] * 60 + +m[3] + +m[4] / 1000;
+    };
+    for (const b of blocks) {
+      const lines = b.split("\n").filter(Boolean);
+      const timeIdx = lines.findIndex((l) => l.includes("-->"));
+      if (timeIdx < 0) continue;
+      const [s, e] = lines[timeIdx].split("-->");
+      cues.push({ start: toSec(s), end: toSec(e), text: lines.slice(timeIdx + 1).join("\n") });
+    }
+    return cues;
+  }
+
+  async function renderOnlinePlayer(s) {
+    const pl = s.player || {};
+    const bd = el("player-backdrop");
+    bd.classList.toggle("hidden", !pl.open);
+    if (!pl.open) {
+      if (loadedVideoSrc) {
+        loadedVideoSrc = "";
+        el("player-video").pause();
+        el("player-audio").pause();
+        el("player-video").removeAttribute("src");
+        el("player-audio").removeAttribute("src");
+      }
+      return;
+    }
+    el("player-title").textContent = pl.title || "Проигрыватель";
+    el("player-sub").textContent = [pl.artist, pl.height ? `${pl.height}p ${Math.round(pl.fps || 30)}fps` : ""].filter(Boolean).join(" · ");
+    el("player-loading").classList.toggle("hidden", !pl.loading);
+    el("player-error").classList.toggle("hidden", !pl.error);
+    if (pl.error) el("player-error").textContent = pl.error;
+
+    if (pl.stream_url && pl.stream_url !== loadedVideoSrc) {
+      el("music-audio-el")?.pause();
+      loadedVideoSrc = pl.stream_url;
+      videoSubsCues = [];
+      if (pl.subtitle_urls && pl.subtitle_urls.length) {
+        try {
+          const resp = await fetch(pl.subtitle_urls[0]);
+          if (resp.ok) videoSubsCues = parseSrtToCues(await resp.text());
+        } catch (_) {}
+      }
+      const v = el("player-video");
+      const a = el("player-audio");
+      v.src = pl.stream_url;
+      if (pl.audio_stream_url) {
+        waitingDashAudio = true;
+        v.muted = true;
+        a.src = pl.audio_stream_url;
+        v.play().then(() => a.play().catch(() => {})).catch(() => {});
+      } else {
+        waitingDashAudio = false;
+        v.muted = false;
+        a.removeAttribute("src");
+        v.play().catch(() => {});
+      }
+    }
+  }
+
+  function showSettingsModal() {
+    if (!state) return;
+    const cfg = state.config;
+    const audioOpts = [
+      ["original", "Оригинал (без автодубляжа)"],
+      ["ru", "Русский (ru)"],
+      ["en", "English (en)"],
+    ];
+    el("cfg-video-audio").innerHTML = audioOpts.map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
+    el("cfg-default-video-fmt").value = (cfg.video_formats && cfg.video_formats[0]) || "max";
+    el("cfg-video-audio").value = cfg.video_audio || "original";
+    el("cfg-video-dir").value = cfg.video_dir || "";
+    el("cfg-music-dir").value = cfg.music_dir || "";
+    el("cfg-download-subtitles").checked = Boolean(cfg.download_subtitles);
+    el("cfg-sponsorblock").checked = cfg.sponsorblock_enabled !== false;
+    el("cfg-default-music-fmt").value = cfg.default_music_format || "audio_mp3";
+    el("cfg-max-concurrent").value = String(cfg.max_concurrent || 1);
+    el("cfg-theme").innerHTML = (state.themes || [])
+      .map((t) => `<option value="${esc(t.id)}">${esc(t.label)}</option>`)
+      .join("");
+    el("cfg-theme").value = cfg.theme || "nothing-os";
+    el("cfg-proxy").value = cfg.proxy || "auto";
+    el("cfg-cookies-browser").value = cfg.cookies_browser || "none";
+    el("cfg-cookies-file").value = cfg.cookies_file || "";
+    el("cfg-auto-check-subs").checked = Boolean(cfg.auto_check_subscriptions);
+    el("cfg-sub-interval").value = String(cfg.auto_check_interval_hours || 12);
+    el("cfg-auto-dl-subs").checked = Boolean(cfg.auto_download_subscriptions);
+    el("cfg-path-hint").textContent = `Конфиг: ${state.config_path}`;
+    el("settings-backdrop").classList.remove("hidden");
+  }
+
+  // ── Event Wiring ───────────────────────────────────────────────────────
+
+  function initEvents() {
+    el("section-btn-video").addEventListener("click", () => call("set_active_section", { section: "video" }));
+    el("section-btn-music").addEventListener("click", () => call("set_active_section", { section: "music" }));
+
+    document.querySelectorAll("[data-video-tab]").forEach((b) =>
+      b.addEventListener("click", () => switchVideoTab(b.dataset.videoTab))
+    );
+    document.querySelectorAll("[data-vmode]").forEach((b) =>
+      b.addEventListener("click", () => switchVideoDiscoverMode(b.dataset.vmode))
+    );
+    document.querySelectorAll("[data-music-tab]").forEach((b) =>
+      b.addEventListener("click", () => switchMusicTab(b.dataset.musicTab))
+    );
+    document.querySelectorAll("[data-msource]").forEach((b) =>
+      b.addEventListener("click", () => switchMusicSource(b.dataset.msource))
+    );
+
+    el("btn-open-video-top").addEventListener("click", () => invoke("open_folder", { kind: "video" }));
+    el("btn-open-music-top").addEventListener("click", () => invoke("open_folder", { kind: "music" }));
+
+    el("url-input").addEventListener("input", () => {
+      const val = el("url-input").value;
+      el("btn-clear-url").classList.toggle("hidden", !val);
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(() => invoke("schedule_preview", { rawText: val }), 280);
+    });
+    el("url-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") call("open_download_prompt", { rawText: el("url-input").value });
+    });
+    el("btn-clear-url").addEventListener("click", () => {
+      el("url-input").value = "";
+      el("btn-clear-url").classList.add("hidden");
+      invoke("schedule_preview", { rawText: "" });
+    });
+    el("btn-paste").addEventListener("click", async () => {
+      try {
+        const txt = await invoke("paste_clipboard");
+        if (txt) {
+          el("url-input").value = txt;
+          el("btn-clear-url").classList.remove("hidden");
+          invoke("schedule_preview", { rawText: txt });
+        }
+      } catch (e) {
+        showToast(String(e), "warning");
+      }
+    });
+    el("btn-download").addEventListener("click", () =>
+      call("open_download_prompt", { rawText: el("url-input").value })
+    );
+    el("btn-cancel").addEventListener("click", () => call("cancel_all_downloads"));
+    el("btn-mcancel").addEventListener("click", () => call("cancel_all_downloads"));
+    el("btn-clear-queue").addEventListener("click", () => call("clear_finished"));
+    el("btn-mclear").addEventListener("click", () => call("clear_finished"));
+
+    // Search Video + history + clear
+    const renderHistory = () => {
+      const box = el("search-history-box");
+      const h = (state && state.config && state.config.recent_searches) || [];
+      if (!historyOpen || !h.length) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+      }
+      box.classList.remove("hidden");
+      box.innerHTML = `
+        <div class="history-head">
+          <span>Недавние запросы</span>
+          <button id="btn-clear-hist" class="q-icon-btn" type="button">Очистить всё</button>
+        </div>
+        <div class="history-chips">
+          ${h.map((q) => `<span class="history-chip"><button class="history-chip-text" data-hpick="${esc(q)}" type="button">${esc(q)}</button><button class="history-chip-del" data-hdel="${esc(q)}" type="button">✕</button></span>`).join("")}
+        </div>
+      `;
+    };
+    const runVideoSearch = () => {
+      const q = el("search-input").value.trim();
+      if (!q) return;
+      historyOpen = false;
+      renderHistory();
+      if (activeVideoMode === "subscriptions") switchVideoDiscoverMode("youtube");
+      call("search_media", { query: q, mode: activeVideoMode });
+    };
+    el("search-input").addEventListener("focus", () => { historyOpen = true; renderHistory(); });
+    el("search-input").addEventListener("input", () => {
+      el("btn-clear-search").classList.toggle("hidden", !el("search-input").value);
+    });
+    el("btn-clear-search").addEventListener("click", () => {
+      el("search-input").value = "";
+      el("btn-clear-search").classList.add("hidden");
+      el("search-input").focus();
+    });
+    el("search-history-box").addEventListener("click", async (e) => {
+      if (e.target.id === "btn-clear-hist") {
+        await invoke("clear_search_history");
+        historyOpen = false;
+        renderHistory();
+        return;
+      }
+      const p = e.target.closest("[data-hpick]");
+      if (p) {
+        el("search-input").value = p.dataset.hpick;
+        el("btn-clear-search").classList.remove("hidden");
+        runVideoSearch();
+        return;
+      }
+      const d = e.target.closest("[data-hdel]");
+      if (d) {
+        await invoke("remove_search_history", { query: d.dataset.hdel });
+        await refreshState();
+        renderHistory();
+      }
+    });
+    el("btn-search-submit").addEventListener("click", runVideoSearch);
+    el("search-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") runVideoSearch();
+    });
+    el("btn-check-subs-top").addEventListener("click", () => invoke("check_subscriptions_now"));
+
+    // Search Music (YT Music / SoundCloud / Spotify)
+    const runMusicSearch = () => {
+      const q = el("music-search-input").value.trim();
+      if (!q) return;
+      call("search_media", { query: q, mode: activeMusicSource });
+    };
+    el("music-search-input").addEventListener("input", () => {
+      el("btn-clear-msearch").classList.toggle("hidden", !el("music-search-input").value);
+    });
+    el("btn-clear-msearch").addEventListener("click", () => {
+      el("music-search-input").value = "";
+      el("btn-clear-msearch").classList.add("hidden");
+      el("music-search-input").focus();
+    });
+    el("btn-msearch-submit").addEventListener("click", runMusicSearch);
+    el("music-search-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") runMusicSearch();
+    });
+    el("btn-music-paste").addEventListener("click", async () => {
+      try {
+        const txt = await invoke("paste_clipboard");
+        if (txt) {
+          el("music-search-input").value = txt;
+          el("btn-clear-msearch").classList.remove("hidden");
+          runMusicSearch();
+        }
+      } catch (e) {
+        showToast(String(e), "warning");
+      }
+    });
+
+    // Quick tags click handler (both Video & Music sections)
+    document.addEventListener("click", (e) => {
+      const tagBtn = e.target.closest("[data-qtag]");
+      if (tagBtn) {
+        const tag = tagBtn.dataset.qtag;
+        if (state && state.config && state.config.active_section === "music") {
+          el("music-search-input").value = tag;
+          switchMusicTab("search");
+          call("search_media", { query: tag, mode: activeMusicSource });
+        } else {
+          el("search-input").value = tag;
+          switchVideoTab("discover");
+          if (activeVideoMode === "subscriptions") switchVideoDiscoverMode("youtube");
+          call("search_media", { query: tag, mode: activeVideoMode });
+        }
+        return;
+      }
+      if (e.target.closest("[data-open-tags]")) {
+        el("tags-backdrop").classList.remove("hidden");
+        return;
+      }
+      const delTag = e.target.closest("[data-del-tag]");
+      if (delTag && state) {
+        const cur = state.config.custom_search_presets || [];
+        call("save_custom_search_presets", { presets: cur.filter((x) => x !== delTag.dataset.delTag) });
+      }
+    });
+
+    el("btn-tag-add").addEventListener("click", async () => {
+      const val = el("tag-new-input").value.trim();
+      if (!val || !state) return;
+      await call("save_custom_search_presets", { presets: [...(state.config.custom_search_presets || []), val] });
+      el("tag-new-input").value = "";
+    });
+    el("btn-tags-reset").addEventListener("click", () => call("reset_custom_search_presets"));
+    el("tags-close-x").addEventListener("click", () => el("tags-backdrop").classList.add("hidden"));
+    el("btn-tags-close").addEventListener("click", () => el("tags-backdrop").classList.add("hidden"));
+
+    // Dynamic delegation for Video/Channel/Subs/Music cards
+    el("workspace-video").addEventListener("click", (e) => {
+      const chBtn = e.target.closest("[data-open-chan]");
+      if (chBtn && state && state.search) {
+        const c = state.search.channels[Number(chBtn.dataset.openChan)];
+        if (c) invoke("open_channel_profile", { channel: c });
+        return;
+      }
+      if (e.target.id === "btn-ch-back") return void invoke("close_channel_profile");
+      if (e.target.id === "btn-ch-sub" && state && state.channel && state.channel.profile) {
+        return void call("toggle_subscribe", { profile: state.channel.profile });
+      }
+      const chTabBtn = e.target.closest("[data-ch-tab]");
+      if (chTabBtn) {
+        channelTab = chTabBtn.dataset.chTab;
+        if (channelTab === "popular" && !(state.channel.popular_videos || []).length) {
+          invoke("load_channel_popular");
+        }
+        renderVideoDiscover();
+        return;
+      }
+      const subOpen = e.target.closest("[data-open-sub]");
+      if (subOpen) {
+        const c = (state.config.subscribed_channels || []).find((x) => x.channel_id === subOpen.dataset.openSub);
+        if (c) invoke("open_channel_profile", { channel: { ...c, description: "" } });
+        return;
+      }
+      const subAuto = e.target.closest("[data-sub-autodl]");
+      if (subAuto) return void call("toggle_channel_auto_download", { channelId: subAuto.dataset.subAutodl });
+
+      const vplay = e.target.closest("[data-vplay]");
+      if (vplay) {
+        return void invoke("open_online_player", {
+          url: vplay.dataset.vplay,
+          title: vplay.dataset.vtitle || "Видео",
+          artist: vplay.dataset.vartist || "",
+          thumbnailUrl: vplay.dataset.vthumb || null,
+          subtitleUrls: null,
+          isLocalFile: false,
+        });
+      }
+      const vlocal = e.target.closest("[data-vlocal]");
+      if (vlocal) {
+        let subs = [];
+        try { subs = JSON.parse(vlocal.dataset.vsubs || "[]"); } catch (_) {}
+        return void invoke("open_online_player", {
+          url: vlocal.dataset.vlocal,
+          title: vlocal.dataset.vtitle || "Видео",
+          artist: vlocal.dataset.vartist || "",
+          thumbnailUrl: null,
+          subtitleUrls: subs,
+          isLocalFile: true,
+        });
+      }
+      const vdl = e.target.closest("[data-vdl]");
+      if (vdl) return void call("open_download_prompt", { rawText: vdl.dataset.vdl });
+      const delLib = e.target.closest("[data-del-lib]");
+      if (delLib) return void call("delete_library_file", { path: delLib.dataset.delLib });
+    });
+
+    el("video-lib-filter").addEventListener("input", () => state && renderVideoLibrary(state));
+    el("btn-refresh-vlib").addEventListener("click", () => call("refresh_libraries"));
+
+    // Music Workspace clicks (Artists, Albums, Source Probe, Tracks, Library)
+    el("workspace-music").addEventListener("click", (e) => {
+      if (e.target.id === "btn-sp-download-all" && state && state.search && state.search.spotify_collection) {
+        return void call("enqueue_music_batch", {
+          tracks: state.search.spotify_collection.tracks,
+          format: state.config?.default_music_format || "audio_mp3",
+        });
+      }
+      if (e.target.id === "btn-ma-back") return void invoke("close_music_artist");
+      if (e.target.id === "btn-ma-album-back") return void invoke("close_music_album");
+      const maTabBtn = e.target.closest("[data-ma-tab]");
+      if (maTabBtn && state) {
+        musicArtistTab = maTabBtn.dataset.maTab;
+        renderMusicSearch(state);
+        return;
+      }
+      const playAllScope = e.target.closest("#btn-ma-play-all");
+      if (playAllScope) {
+        const list = (window.__musicTrackScopes && window.__musicTrackScopes[playAllScope.dataset.playScope]) || [];
+        if (list.length) return void playMusicTrackAt(0, list.map((t) => ({ ...t, is_local: false })));
+      }
+      if (e.target.id === "btn-malbum-dl-all") {
+        const list = (window.__musicTrackScopes && window.__musicTrackScopes.album) || [];
+        if (list.length) {
+          return void call("enqueue_music_batch", {
+            tracks: list,
+            format: state?.config?.default_music_format || "audio_mp3",
+          });
+        }
+      }
+      const openArt = e.target.closest("[data-open-martist]");
+      if (openArt && state && state.search) {
+        const a = (state.search.music_artists || [])[Number(openArt.dataset.openMartist)];
+        if (a) {
+          musicArtistTab = "popular";
+          invoke("open_music_artist", { artist: a });
+        }
+        return;
+      }
+      const openAlb = e.target.closest("[data-open-malbum]");
+      if (openAlb) {
+        const scope = openAlb.dataset.malbumScope || "search";
+        const alb = ((window.__musicAlbumScopes && window.__musicAlbumScopes[scope]) || [])[Number(openAlb.dataset.openMalbum)];
+        if (alb) invoke("open_music_album", { album: alb });
+        return;
+      }
+      const mdl = e.target.closest("[data-mdl]");
+      if (mdl) {
+        const scope = mdl.dataset.mscope || "search";
+        const tr = ((window.__musicTrackScopes && window.__musicTrackScopes[scope]) || [])[Number(mdl.dataset.mdl)];
+        if (tr) return void invoke("probe_music_sources", { track: tr });
+      }
+      const mplay = e.target.closest("[data-mplay]");
+      if (mplay) {
+        const scope = mplay.dataset.mscope || "search";
+        const list = (window.__musicTrackScopes && window.__musicTrackScopes[scope]) || (state?.search?.videos || []);
+        const q = list.map((t) => ({ ...t, is_local: false }));
+        return void playMusicTrackAt(Number(mplay.dataset.mplay), q);
+      }
+      const libplay = e.target.closest("[data-libplay]");
+      if (libplay && window.__visibleLibTracks) {
+        const q = window.__visibleLibTracks.map((t) => ({ ...t, is_local: true, source: "local" }));
+        return void playMusicTrackAt(Number(libplay.dataset.libplay), q);
+      }
+      const libfav = e.target.closest("[data-libfav]");
+      if (libfav) return void call("toggle_music_favorite", { path: libfav.dataset.libfav });
+      const delLib = e.target.closest("[data-del-lib]");
+      if (delLib) return void call("delete_library_file", { path: delLib.dataset.delLib });
+
+      const libedit = e.target.closest("[data-libedit]");
+      if (libedit && state) {
+        const tr = (state.music_library || []).find((x) => x.path === libedit.dataset.libedit);
+        if (tr) {
+          currentEditTrackPath = tr.path;
+          el("edit-track-title").value = tr.title || "";
+          el("edit-track-artist").value = tr.artist || "";
+          el("edit-track-album").value = tr.album || "";
+          el("edit-track-backdrop").classList.remove("hidden");
+        }
+        return;
+      }
+
+      const libpl = e.target.closest("[data-libpl]");
+      if (libpl && state) {
+        currentPlPickTrackPath = libpl.dataset.libpl;
+        renderPlaylistPicker();
+        el("pl-pick-backdrop").classList.remove("hidden");
+        return;
+      }
+      const openPl = e.target.closest("[data-open-pl]");
+      if (openPl) {
+        openPlaylistId = openPl.dataset.openPl;
+        renderMusicLibrary(state);
+        return;
+      }
+      const delPl = e.target.closest("[data-del-pl]");
+      if (delPl) return void call("delete_playlist", { playlistId: delPl.dataset.delPl });
+      if (e.target.id === "btn-back-playlists") {
+        openPlaylistId = null;
+        renderMusicLibrary(state);
+      }
+    });
+
+    document.querySelectorAll("[data-lfilter]").forEach((b) =>
+      b.addEventListener("click", () => {
+        activeLibFilter = b.dataset.lfilter;
+        openPlaylistId = null;
+        document.querySelectorAll("[data-lfilter]").forEach((x) => x.classList.toggle("active", x.dataset.lfilter === activeLibFilter));
+        state && renderMusicLibrary(state);
+      })
+    );
+    el("music-lib-filter").addEventListener("input", () => state && renderMusicLibrary(state));
+    el("music-lib-sort").addEventListener("change", () => state && renderMusicLibrary(state));
+    el("btn-refresh-mlib").addEventListener("click", () => call("refresh_libraries"));
+    el("btn-play-all-lib").addEventListener("click", () => {
+      if (window.__visibleLibTracks && window.__visibleLibTracks.length) {
+        playMusicTrackAt(0, window.__visibleLibTracks.map((t) => ({ ...t, is_local: true, source: "local" })));
+      }
+    });
+    el("btn-new-playlist").addEventListener("click", () => {
+      const name = prompt("Название нового плейлиста:");
+      if (name) call("create_playlist", { name });
+    });
+
+    // Edit track tags modal & Playlist picker
+    el("edit-track-close-x").addEventListener("click", () => el("edit-track-backdrop").classList.add("hidden"));
+    el("btn-edit-track-cancel").addEventListener("click", () => el("edit-track-backdrop").classList.add("hidden"));
+    el("btn-edit-track-save").addEventListener("click", async () => {
+      if (!currentEditTrackPath) return;
+      await call("edit_track_tags", {
+        path: currentEditTrackPath,
+        title: el("edit-track-title").value,
+        artist: el("edit-track-artist").value,
+        album: el("edit-track-album").value,
+      });
+      el("edit-track-backdrop").classList.add("hidden");
+    });
+
+    el("pl-pick-close-x").addEventListener("click", () => el("pl-pick-backdrop").classList.add("hidden"));
+    el("btn-pl-quick-create").addEventListener("click", async () => {
+      const name = el("pl-quick-create-input").value.trim();
+      if (!name) return;
+      const st = await call("create_playlist", { name });
+      el("pl-quick-create-input").value = "";
+      if (st && currentPlPickTrackPath) {
+        const pl = (st.config.music_playlists || []).find((p) => p.name === name);
+        if (pl) await call("toggle_track_in_playlist", { playlistId: pl.id, trackPath: currentPlPickTrackPath });
+      }
+      renderPlaylistPicker();
+    });
+
+    // Mini-Player Controls
+    const aud = el("music-audio-el");
+    el("mp-play").addEventListener("click", () => {
+      ensureAudioGraph();
+      if (aud.paused) aud.play().catch(() => {}); else aud.pause();
+    });
+    aud.addEventListener("play", () => { el("mp-play").textContent = "⏸"; });
+    aud.addEventListener("pause", () => { el("mp-play").textContent = "▶"; });
+    aud.addEventListener("ended", () => playNextMusic(true));
+    aud.addEventListener("timeupdate", () => {
+      if (musicSeekDragging || !aud.duration) return;
+      el("mp-cur-time").textContent = fmtTime(aud.currentTime);
+      el("mp-dur-time").textContent = fmtTime(aud.duration);
+      el("mp-seek").value = String(Math.round((aud.currentTime / aud.duration) * 1000));
+    });
+    el("mp-seek").addEventListener("input", () => {
+      musicSeekDragging = true;
+      if (aud.duration) el("mp-cur-time").textContent = fmtTime((el("mp-seek").value / 1000) * aud.duration);
+    });
+    el("mp-seek").addEventListener("change", () => {
+      musicSeekDragging = false;
+      if (aud.duration) aud.currentTime = (el("mp-seek").value / 1000) * aud.duration;
+    });
+    el("mp-prev").addEventListener("click", playPrevMusic);
+    el("mp-next").addEventListener("click", () => playNextMusic(false));
+    el("mp-shuffle").addEventListener("click", () => {
+      musicShuffle = !musicShuffle;
+      el("mp-shuffle").classList.toggle("active", musicShuffle);
+    });
+    el("mp-repeat").addEventListener("click", () => {
+      musicRepeat = musicRepeat === "off" ? "all" : musicRepeat === "all" ? "one" : "off";
+      el("mp-repeat").textContent = musicRepeat === "one" ? "🔂" : "🔁";
+      el("mp-repeat").classList.toggle("active", musicRepeat !== "off");
+    });
+    el("mp-fav").addEventListener("click", () => {
+      const tr = musicQueue[musicIdx];
+      if (tr && tr.path) call("toggle_music_favorite", { path: tr.path });
+    });
+    el("mp-vol").addEventListener("input", (e) => {
+      aud.volume = Number(e.target.value);
+      invoke("save_eq_state", { preset: eqPreset, bands: eqBands, volume: aud.volume });
+    });
+    el("mp-speed").addEventListener("change", (e) => { aud.playbackRate = Number(e.target.value); });
+
+    // EQ Modal
+    el("mp-eq-btn").addEventListener("click", () => {
+      ensureAudioGraph();
+      renderEqModal();
+      el("eq-backdrop").classList.remove("hidden");
+    });
+    el("eq-close-x").addEventListener("click", () => el("eq-backdrop").classList.add("hidden"));
+    el("btn-eq-done").addEventListener("click", () => el("eq-backdrop").classList.add("hidden"));
+    el("btn-eq-reset").addEventListener("click", () => {
+      eqPreset = "normal";
+      eqBands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      applyEqGains();
+      renderEqModal();
+      invoke("save_eq_state", { preset: eqPreset, bands: eqBands, volume: aud.volume });
+    });
+    el("eq-presets-row").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-eq-preset]");
+      if (!btn) return;
+      eqPreset = btn.dataset.eqPreset;
+      eqBands = [...EQ_PRESETS[eqPreset].bands];
+      applyEqGains();
+      renderEqModal();
+      invoke("save_eq_state", { preset: eqPreset, bands: eqBands, volume: aud.volume });
+    });
+    el("eq-sliders-grid").addEventListener("input", (e) => {
+      const sl = e.target.closest("[data-eq-idx]");
+      if (!sl) return;
+      eqPreset = "custom";
+      eqBands[Number(sl.dataset.eqIdx)] = Number(sl.value);
+      applyEqGains();
+      sl.previousElementSibling.textContent = Number(sl.value) > 0 ? `+${Number(sl.value).toFixed(1)}` : Number(sl.value).toFixed(1);
+    });
+    el("eq-sliders-grid").addEventListener("change", () => {
+      invoke("save_eq_state", { preset: eqPreset, bands: eqBands, volume: aud.volume });
+    });
+
+    // Format Prompt Modal
+    el("prompt-backdrop").addEventListener("click", (e) => {
+      const qBtn = e.target.closest("[data-pq]");
+      if (qBtn) {
+        const [kind, q] = qBtn.dataset.pq.split(":");
+        const set = kind === "v" ? selVideo : selMusic;
+        if (set.has(q)) set.delete(q); else set.add(q);
+        renderPrompt(state);
+        return;
+      }
+      const aBtn = e.target.closest("[data-paudio]");
+      if (aBtn) {
+        selAudio = aBtn.dataset.paudio;
+        renderPrompt(state);
+        return;
+      }
+      const chk = e.target.closest("[data-pl-url]");
+      if (chk) {
+        if (chk.checked) selPlaylist.add(chk.dataset.plUrl);
+        else selPlaylist.delete(chk.dataset.plUrl);
+      }
+    });
+    el("prompt-close-x").addEventListener("click", () => invoke("close_prompt"));
+    el("btn-prompt-cancel").addEventListener("click", () => invoke("close_prompt"));
+    el("btn-load-playlist").addEventListener("click", () => invoke("load_prompt_playlist"));
+    el("btn-pl-all").addEventListener("click", () => {
+      ((state && state.prompt && state.prompt.playlist_entries) || []).forEach((x) => selPlaylist.add(x.url));
+      renderPrompt(state);
+    });
+    el("btn-pl-none").addEventListener("click", () => {
+      selPlaylist.clear();
+      renderPrompt(state);
+    });
+    el("btn-prompt-play").addEventListener("click", () => {
+      const p = state && state.prompt;
+      if (p && p.urls && p.urls.length) {
+        invoke("close_prompt");
+        invoke("open_online_player", {
+          url: p.urls[0],
+          title: p.title,
+          artist: p.subtitle || "",
+          thumbnailUrl: p.metadata ? p.metadata.thumbnail_url : null,
+          subtitleUrls: null,
+          isLocalFile: false,
+        });
+      }
+    });
+    el("btn-prompt-confirm").addEventListener("click", () => {
+      const qualities = [...selVideo, ...selMusic];
+      const pl = state && state.prompt && state.prompt.playlist_loaded ? [...selPlaylist] : null;
+      call("confirm_download", {
+        qualities,
+        audio: selAudio,
+        downloadSubtitles: el("prompt-subtitles").checked,
+        sponsorblock: el("prompt-sponsorblock").checked,
+        selectedPlaylistUrls: pl,
+      });
+    });
+
+    // Settings Modal
+    el("btn-settings").addEventListener("click", showSettingsModal);
+    el("settings-close-x").addEventListener("click", () => el("settings-backdrop").classList.add("hidden"));
+    el("btn-settings-cancel").addEventListener("click", () => {
+      if (state) applyTheme(state.config.theme);
+      el("settings-backdrop").classList.add("hidden");
+    });
+    el("cfg-theme").addEventListener("change", (e) => applyTheme(e.target.value));
+    document.querySelectorAll(".tab-btn").forEach((b, idx) =>
+      b.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((x) => x.classList.toggle("active", x === b));
+        document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.dataset.panel === b.dataset.tab));
+        el("tab-indicator").style.transform = `translateX(${idx * 100}%)`;
+      })
+    );
+    el("btn-browse-video").addEventListener("click", async () => {
+      const p = await invoke("pick_folder", { initialDir: el("cfg-video-dir").value || null });
+      if (p) el("cfg-video-dir").value = p;
+    });
+    el("btn-browse-music").addEventListener("click", async () => {
+      const p = await invoke("pick_folder", { initialDir: el("cfg-music-dir").value || null });
+      if (p) el("cfg-music-dir").value = p;
+    });
+    el("btn-browse-cookies").addEventListener("click", async () => {
+      const p = await invoke("pick_cookies_file");
+      if (p) el("cfg-cookies-file").value = p;
+    });
+    el("btn-clear-cookies").addEventListener("click", () => { el("cfg-cookies-file").value = ""; });
+    el("btn-open-tags-settings").addEventListener("click", () => el("tags-backdrop").classList.remove("hidden"));
+    el("btn-check-subs-settings").addEventListener("click", () => invoke("check_subscriptions_now"));
+    el("btn-update-ytdlp").addEventListener("click", () => invoke("update_ytdlp_now"));
+    el("btn-check-updates").addEventListener("click", () => invoke("check_github_updates"));
+    // Pre-Download Music Source Picker Modal
+    el("probe-close-x").addEventListener("click", () => invoke("close_music_probe"));
+    el("btn-probe-cancel").addEventListener("click", () => invoke("close_music_probe"));
+    el("btn-probe-recheck").addEventListener("click", () => {
+      const anc = state && state.music_probe && state.music_probe.anchor;
+      if (anc) invoke("probe_music_sources", { track: anc });
+    });
+    el("btn-probe-toggle-fmt").addEventListener("click", () => {
+      el("probe-fmt-select").classList.toggle("hidden");
+    });
+    el("probe-fmt-select").addEventListener("change", () => {
+      const fmtMap = { audio_mp3: "MP3", audio_flac: "FLAC", audio_m4a: "M4A", audio_opus: "OPUS" };
+      el("probe-fmt-summary").textContent = fmtMap[el("probe-fmt-select").value] || "MP3";
+      state && renderMusicProbeModal(state);
+    });
+    el("probe-candidates-list").addEventListener("click", (e) => {
+      const prevBtn = e.target.closest("[data-preview-cand]");
+      if (prevBtn && state && state.music_probe) {
+        const cands = state.music_probe.candidates || [];
+        const list = cands.map((c) => ({ ...c.entry, is_local: false }));
+        playMusicTrackAt(Number(prevBtn.dataset.previewCand), list);
+        return;
+      }
+      const card = e.target.closest("[data-pick-cand]");
+      if (card && state) {
+        selectedProbeIdx = Number(card.dataset.pickCand);
+        renderMusicProbeModal(state);
+      }
+    });
+    el("btn-probe-confirm").addEventListener("click", () => {
+      const mp = state && state.music_probe;
+      const cand = mp && mp.candidates && mp.candidates[selectedProbeIdx];
+      if (!cand) return;
+      call("confirm_probed_music_download", {
+        entry: cand.entry,
+        format: el("probe-fmt-select").value,
+        useSpotifyMeta: el("probe-use-sp-meta").checked,
+        spotifyMeta: mp.spotify_metadata || null,
+      });
+    });
+
+    el("btn-settings-save").addEventListener("click", async () => {
+      await call("save_settings", {
+        payload: {
+          theme: el("cfg-theme").value,
+          default_video_format: el("cfg-default-video-fmt").value,
+          video_audio: el("cfg-video-audio").value,
+          video_dir: el("cfg-video-dir").value,
+          download_subtitles: el("cfg-download-subtitles").checked,
+          sponsorblock_enabled: el("cfg-sponsorblock").checked,
+          music_dir: el("cfg-music-dir").value,
+          default_music_format: el("cfg-default-music-fmt").value,
+          max_concurrent: Number(el("cfg-max-concurrent").value),
+          proxy: el("cfg-proxy").value,
+          cookies_browser: el("cfg-cookies-browser").value,
+          cookies_file: el("cfg-cookies-file").value,
+          auto_check_subscriptions: el("cfg-auto-check-subs").checked,
+          auto_check_interval_hours: Number(el("cfg-sub-interval").value),
+          auto_download_subscriptions: el("cfg-auto-dl-subs").checked,
+        },
+      });
+      el("settings-backdrop").classList.add("hidden");
+    });
+
+    // Video Player Sync + Subtitles
+    const pv = el("player-video");
+    const pa = el("player-audio");
+    el("player-close-x").addEventListener("click", () => invoke("close_online_player"));
+    el("btn-player-play").addEventListener("click", () => {
+      if (pv.paused) {
+        pv.play().catch(() => {});
+        if (waitingDashAudio) pa.play().catch(() => {});
+      } else {
+        pv.pause();
+        if (waitingDashAudio) pa.pause();
+      }
+    });
+    el("player-speed").addEventListener("change", (e) => {
+      const r = Number(e.target.value);
+      pv.playbackRate = r;
+      if (waitingDashAudio) pa.playbackRate = r;
+    });
+    el("btn-player-fs").addEventListener("click", () => {
+      if (!document.fullscreenElement) el("player-stage").requestFullscreen?.();
+      else document.exitFullscreen?.();
+    });
+    pv.addEventListener("waiting", () => { if (waitingDashAudio) pa.pause(); });
+    pv.addEventListener("playing", () => { if (waitingDashAudio) { pa.currentTime = pv.currentTime; pa.play().catch(() => {}); } });
+    pv.addEventListener("seeked", () => { if (waitingDashAudio) pa.currentTime = pv.currentTime; });
+    pv.addEventListener("ended", () => { if (waitingDashAudio) pa.pause(); });
+    pv.addEventListener("timeupdate", () => {
+      if (!videoSeekDragging && pv.duration) {
+        el("player-time-cur").textContent = fmtTime(pv.currentTime);
+        el("player-time-dur").textContent = fmtTime(pv.duration);
+        el("player-seek").value = String(Math.round((pv.currentTime / pv.duration) * 1000));
+      }
+      if (waitingDashAudio && Math.abs(pv.currentTime - pa.currentTime) > 0.25) {
+        pa.currentTime = pv.currentTime;
+      }
+      const subOv = el("player-subtitles-overlay");
+      if (videoSubsCues.length) {
+        const cue = videoSubsCues.find((c) => pv.currentTime >= c.start && pv.currentTime <= c.end);
+        subOv.classList.toggle("hidden", !cue);
+        if (cue) subOv.textContent = cue.text;
+      } else {
+        subOv.classList.add("hidden");
+      }
+    });
+    el("player-seek").addEventListener("input", () => { videoSeekDragging = true; });
+    el("player-seek").addEventListener("change", () => {
+      videoSeekDragging = false;
+      if (pv.duration) {
+        const t = (el("player-seek").value / 1000) * pv.duration;
+        pv.currentTime = t;
+        if (waitingDashAudio) pa.currentTime = t;
+      }
+    });
+
+    // Global keyboard shortcuts
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!el("player-backdrop").classList.contains("hidden")) return void invoke("close_online_player");
+        if (!el("eq-backdrop").classList.contains("hidden")) return void el("eq-backdrop").classList.add("hidden");
+        if (!el("edit-track-backdrop").classList.contains("hidden")) return void el("edit-track-backdrop").classList.add("hidden");
+        if (!el("pl-pick-backdrop").classList.contains("hidden")) return void el("pl-pick-backdrop").classList.add("hidden");
+        if (!el("tags-backdrop").classList.contains("hidden")) return void el("tags-backdrop").classList.add("hidden");
+        if (!el("settings-backdrop").classList.contains("hidden")) return void el("settings-backdrop").classList.add("hidden");
+        if (!el("music-probe-backdrop").classList.contains("hidden")) return void invoke("close_music_probe");
+        if (!el("prompt-backdrop").classList.contains("hidden")) return void invoke("close_prompt");
+        return;
+      }
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const k = e.key.toLowerCase();
+      if (k === "s") showSettingsModal();
+      else if (k === "v" && state?.config?.active_section !== "music") el("btn-paste").click();
+      else if (k === "c") call("cancel_all_downloads");
+    });
+  }
+
+  function renderPlaylistPicker() {
+    if (!state) return;
+    const pls = state.config.music_playlists || [];
+    el("pl-pick-list").innerHTML = pls.length
+      ? pls
+          .map((pl) => {
+            const has = (pl.track_paths || []).includes(currentPlPickTrackPath);
+            return `<label class="pl-row"><input type="checkbox" data-pl-assign="${esc(pl.id)}" ${has ? "checked" : ""}/><span>${esc(pl.name)}</span><span class="spacer"></span><span class="muted-note">${(pl.track_paths || []).length}</span></label>`;
+          })
+          .join("")
+      : `<div class="muted-note">Создайте первый плейлист ниже.</div>`;
+    el("pl-pick-list").querySelectorAll("[data-pl-assign]").forEach((cb) =>
+      cb.addEventListener("change", () =>
+        call("toggle_track_in_playlist", { playlistId: cb.dataset.plAssign, trackPath: currentPlPickTrackPath })
+      )
+    );
+  }
+
+  document.addEventListener("DOMContentLoaded", async () => {
+    initEvents();
+    await listen("state-changed", scheduleRefresh);
+    await refreshState();
+  });
+})();

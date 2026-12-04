@@ -1,0 +1,511 @@
+Screen {
+    background: $surface;
+    color: $text;
+}
+
+#main-container {
+    height: 1fr;
+    padding: 0 2;
+    layout: vertical;
+}
+
+#brand-bar {
+    height: 3;
+    layout: horizontal;
+    align: left middle;
+    background: $panel;
+    border: round $primary;
+    padding: 0 1;
+    margin-top: 0;
+    margin-bottom: 0;
+}
+
+#brand-title {
+    width: 1fr;
+    content-align: left middle;
+    text-style: bold;
+    color: $accent;
+}
+
+.bar-btn {
+    min-width: 9;
+    height: 1;
+    border: none;
+    background: $surface-lighten-1;
+    color: $text;
+    padding: 0 1;
+    margin-left: 1;
+}
+
+.bar-btn:hover {
+    background: $accent;
+    color: auto;
+}
+
+#settings-btn {
+    background: $primary;
+    color: auto;
+}
+
+#format-split {
+    layout: horizontal;
+    height: auto;
+    margin-bottom: 0;
+}
+
+#video-panel,
+#music-panel {
+    width: 1fr;
+    height: auto;
+    border: round $surface-lighten-1;
+    border-title-color: $primary;
+    border-title-style: bold;
+    background: $panel;
+    padding: 0 1;
+}
+
+#video-panel {
+    margin-right: 1;
+}
+
+#music-panel {
+    border-title-color: $success;
+}
+
+.checks-row {
+    layout: horizontal;
+    height: 1;
+    width: 1fr;
+}
+
+.checks-row > Checkbox {
+    width: auto;
+    margin-right: 1;
+    background: transparent;
+}
+
+.panel-info {
+    width: 1fr;
+    height: 1;
+    text-wrap: nowrap;
+    color: $text-muted;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#dep-warning {
+    display: none;
+    height: auto;
+    background: $warning 18%;
+    border: round $warning;
+    color: $warning;
+    padding: 0 1;
+    margin-bottom: 0;
+}
+
+#dep-warning.-visible {
+    display: block;
+}
+
+#url-card {
+    height: auto;
+    border: round $primary;
+    border-title-color: $accent;
+    border-title-style: bold;
+    background: $panel;
+    padding: 0 1;
+    margin-bottom: 0;
+}
+
+#url-row {
+    layout: horizontal;
+    height: auto;
+    align: left middle;
+}
+
+#url-input {
+    width: 1fr;
+    margin-right: 1;
+}
+
+#paste-btn {
+    min-width: 12;
+    margin-right: 1;
+}
+
+#download-btn {
+    min-width: 13;
+}
+
+#cancel-btn {
+    display: none;
+    min-width: 13;
+    margin-left: 1;
+}
+
+#cancel-btn.-visible {
+    display: block;
+}
+
+#preview-label {
+    width: 1fr;
+    height: 1;
+    color: $text-muted;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#preview-label.-loaded {
+    color: $accent;
+}
+
+#preview-label.-error {
+    color: $warning;
+}
+
+#progress-card {
+    height: auto;
+    border: round $surface-lighten-1;
+    border-title-color: $text-muted;
+    border-title-style: bold;
+    background: $panel;
+    padding: 0 1;
+    margin-bottom: 0;
+}
+
+#status-label {
+    width: 1fr;
+    height: 1;
+    text-wrap: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-bottom: 0;
+    color: $text;
+}
+
+#progress-bar {
+    width: 1fr;
+}
+
+#progress-bar > Bar > .bar--bar {
+    color: $success;
+}
+
+#progress-bar > Bar > .bar--complete {
+    color: $accent;
+}
+
+#bottom-split {
+    layout: horizontal;
+    height: 1fr;
+    min-height: 5;
+    margin-bottom: 0;
+}
+
+#queue-card {
+    width: 1fr;
+    height: 1fr;
+    border: round $surface-lighten-1;
+    border-title-color: $primary;
+    border-title-style: bold;
+    background: $panel;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+#queue-actions {
+    layout: horizontal;
+    height: 1;
+    align: right middle;
+    margin-bottom: 0;
+}
+
+.mini-btn {
+    min-width: 10;
+    height: 1;
+    border: none;
+    background: $surface-lighten-1;
+    color: $text;
+    padding: 0 1;
+    margin-left: 1;
+}
+
+.mini-btn:hover {
+    background: $primary;
+    color: auto;
+}
+
+#queue-list {
+    height: 1fr;
+    background: transparent;
+}
+
+#queue-list > ListItem {
+    padding: 0;
+    height: 1;
+}
+
+#log-card {
+    width: 1fr;
+    height: 1fr;
+    border: round $surface-lighten-1;
+    border-title-color: $text-muted;
+    border-title-style: bold;
+    background: $panel;
+    padding: 0 1;
+}
+
+#log-view {
+    height: 1fr;
+    background: transparent;
+    scrollbar-gutter: stable;
+}
+
+#hotkey-bar {
+    dock: bottom;
+    height: 1;
+    width: 1fr;
+    background: $panel-darken-1;
+    color: $text-muted;
+    padding: 0 2;
+}
+
+/* Settings Modal */
+
+SettingsScreen,
+DownloadPromptScreen {
+    align: center middle;
+    background: $background 70%;
+}
+
+#settings-dialog,
+#prompt-dialog {
+    width: 78;
+    max-width: 96%;
+    height: auto;
+    max-height: 94%;
+    overflow-y: auto;
+    border: round $accent;
+    border-title-color: $accent;
+    border-title-style: bold;
+    background: $surface;
+    padding: 0 2;
+}
+
+#prompt-summary {
+    width: 1fr;
+    height: 1;
+    text-wrap: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: $accent;
+    margin-bottom: 0;
+}
+
+#prompt-probe-status,
+#prompt-video-empty,
+#prompt-music-empty {
+    width: 1fr;
+    height: auto;
+    color: $text-muted;
+}
+
+#prompt-probe-status.-error {
+    color: $warning;
+}
+
+#set-video-hint,
+#set-music-hint {
+    color: $text-muted;
+    margin-bottom: 0;
+}
+
+#settings-net-row,
+#settings-cookies-file-row {
+    layout: horizontal;
+    height: auto;
+    align: left middle;
+}
+
+#settings-proxy-input,
+#settings-cookies-file-input {
+    width: 1fr;
+    margin-right: 1;
+}
+
+#settings-cookies-select {
+    width: 24;
+}
+
+#settings-cookies-browse-btn {
+    min-width: 8;
+    margin-right: 1;
+}
+
+#settings-cookies-reset-btn {
+    min-width: 8;
+}
+
+#prompt-playlist-bar {
+    layout: horizontal;
+    height: auto;
+    align: left middle;
+    display: none;
+}
+
+#prompt-playlist-bar.-visible {
+    display: block;
+}
+
+#prompt-playlist-btn,
+#prompt-pl-all-btn,
+#prompt-pl-none-btn {
+    min-width: 8;
+    height: 1;
+    border: none;
+    background: $surface-lighten-1;
+    color: $text;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+#prompt-pl-all-btn,
+#prompt-pl-none-btn {
+    display: none;
+}
+
+#prompt-pl-all-btn.-visible,
+#prompt-pl-none-btn.-visible {
+    display: block;
+}
+
+#prompt-playlist-status {
+    width: 1fr;
+    color: $text-muted;
+}
+
+#prompt-playlist-list {
+    height: 6;
+    border: round $surface-lighten-1;
+    background: $panel;
+    display: none;
+}
+
+#prompt-playlist-list.-visible {
+    display: block;
+}
+
+#settings-tabs {
+    height: auto;
+}
+
+#settings-tabs TabPane {
+    height: auto;
+    padding: 0;
+}
+
+#set-video-fmt-box,
+#set-video-audio-box,
+#set-video-dir-box,
+#set-music-fmt-box,
+#set-music-audio-box,
+#set-music-dir-box,
+#settings-theme-box,
+#settings-conc-box,
+#prompt-video-box,
+#prompt-music-box,
+#prompt-audio-box {
+    width: 1fr;
+    height: auto;
+    margin-top: 0;
+    margin-bottom: 0;
+    padding: 0 1;
+    background: $panel;
+    border: round $surface-lighten-1;
+    border-title-color: $primary;
+    border-title-style: bold;
+}
+
+#set-video-audio,
+#set-music-audio,
+#prompt-audio-select {
+    width: 1fr;
+}
+
+#prompt-error {
+    display: none;
+    height: auto;
+    color: $error;
+}
+
+#prompt-error.-visible {
+    display: block;
+}
+
+#prompt-actions {
+    layout: horizontal;
+    height: auto;
+    align: right middle;
+    margin-top: 0;
+    margin-bottom: 0;
+}
+
+#prompt-start-btn,
+#prompt-settings-btn {
+    margin-right: 1;
+}
+
+.dir-row {
+    layout: horizontal;
+    height: auto;
+    align: left middle;
+}
+
+#set-video-dir-input,
+#set-music-dir-input {
+    width: 1fr;
+    margin-right: 1;
+}
+
+#set-video-browse-btn,
+#set-music-browse-btn {
+    min-width: 8;
+    margin-right: 1;
+}
+
+#set-video-reset-btn,
+#set-music-reset-btn {
+    min-width: 8;
+}
+
+#settings-theme-select,
+#settings-conc-select {
+    width: 1fr;
+}
+
+#settings-error {
+    display: none;
+    height: auto;
+    color: $error;
+}
+
+#settings-error.-visible {
+    display: block;
+}
+
+#settings-paths {
+    color: $text-muted;
+    margin-top: 1;
+    margin-bottom: 0;
+}
+
+#settings-actions {
+    layout: horizontal;
+    height: auto;
+    align: right middle;
+    margin-bottom: 0;
+}
+
+#settings-save-btn {
+    margin-right: 1;
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="media_internal" path="media/" />
+    <external-files-path name="media_external" path="media/" />
+    <cache-path name="apk_updates" path="updates/" />
+</paths>

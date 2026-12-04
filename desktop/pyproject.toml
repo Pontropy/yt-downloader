@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yt-tui"
+version = "1.0.0"
+description = "YT Downloader — desktop WebView2 & Textual TUI downloader, YouTube/Authors search, subscriptions, 1080p60 preview player & SponsorBlock"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "textual>=8.0.0",
+    "pywebview>=6.0.0",
+    "pillow>=10.0.0",
+]
+
+[project.scripts]
+yt-tui = "yt_tui.__main__:main"
+yt-downloader = "yt_tui.gui_launcher:main"
+
+[tool.setuptools.packages.find]
+include = ["yt_tui*"]
+
+[tool.setuptools.package-data]
+yt_tui = ["styles.tcss", "gui_assets/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

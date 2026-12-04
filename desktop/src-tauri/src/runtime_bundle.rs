@@ -1,0 +1,350 @@
+use serde::Serialize;
+use std::env;
+use std::fs::{self, File};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use tar::Archive;
+use xz2::read::XzDecoder;
+
+#[cfg(has_embedded_bundle)]
+const EMBEDDED_BUNDLE: Option<&[u8]> = Some(include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../assets/runtime_bundle.tar.xz"
+)));
+
+#[cfg(not(has_embedded_bundle))]
+const EMBEDDED_BUNDLE: Option<&[u8]> = None;
+
+const SENTINEL_FILENAME: &str = ".bundle_version";
+const REQUIRED_EXECUTABLES: &[&str] = &["yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe"];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DependencyStatus {
+    pub yt_dlp_path: Option<String>,
+    pub ffmpeg_path: Option<String>,
+    pub ffprobe_path: Option<String>,
+    pub js_runtime: Option<String>,
+    pub ok: bool,
+}
+
+pub fn bundled_runtime_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let local_app = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        local_app.join("YT Downloader").join("bin")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("yt-downloader")
+            .join("bin")
+    }
+}
+
+pub fn prepend_dir_to_path(bin_dir: &Path) {
+    let target = bin_dir.to_string_lossy().to_string();
+    if target.is_empty() {
+        return;
+    }
+    let current = env::var_os("PATH").unwrap_or_default();
+    let mut new_paths = vec![bin_dir.to_path_buf()];
+    let target_low = target.to_ascii_lowercase();
+    for p in env::split_paths(&current) {
+        if p.to_string_lossy().to_ascii_lowercase() != target_low {
+            new_paths.push(p);
+        }
+    }
+    if let Ok(joined) = env::join_paths(new_paths) {
+        env::set_var("PATH", joined);
+    }
+}
+
+fn is_extracted_complete(bin_dir: &Path, expected_ver: &str) -> bool {
+    let sentinel = bin_dir.join(SENTINEL_FILENAME);
+    let Ok(text) = fs::read_to_string(&sentinel) else {
+        return false;
+    };
+    if text.trim() != expected_ver {
+        return false;
+    }
+    REQUIRED_EXECUTABLES
+        .iter()
+        .all(|exe| bin_dir.join(exe).is_file())
+}
+
+fn find_external_archive() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p1 = dir.join("assets").join("runtime_bundle.tar.xz");
+            if p1.is_file() {
+                return Some(p1);
+            }
+            let p2 = dir.join("runtime_bundle.tar.xz");
+            if p2.is_file() {
+                return Some(p2);
+            }
+        }
+    }
+    let repo_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("assets")
+        .join("runtime_bundle.tar.xz");
+    if repo_candidate.is_file() {
+        return Some(repo_candidate);
+    }
+    None
+}
+
+fn extract_tar_xz_bytes<R: std::io::Read>(
+    reader: R,
+    target_dir: &Path,
+    version: &str,
+) -> Result<(), String> {
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| "Invalid runtime target directory".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed creating runtime parent dir: {e}"))?;
+
+    let stage_dir = parent.join(format!(".bin_stage_{}", &uuid::Uuid::new_v4().to_string()[..8]));
+    fs::create_dir_all(&stage_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+
+    let res = (|| -> Result<(), String> {
+        let xz = XzDecoder::new(reader);
+        let mut archive = Archive::new(xz);
+        let entries = archive
+            .entries()
+            .map_err(|e| format!("Corrupt runtime tar.xz header: {e}"))?;
+        for entry in entries {
+            let mut entry = entry.map_err(|e| format!("Corrupt tar entry: {e}"))?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry.path().map_err(|e| e.to_string())?;
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let dest = stage_dir.join(name);
+            let mut out = File::create(&dest).map_err(|e| format!("Write error {}: {e}", dest.display()))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("Extract error {}: {e}", dest.display()))?;
+        }
+        fs::write(stage_dir.join(SENTINEL_FILENAME), format!("{version}\n"))
+            .map_err(|e| format!("Failed writing version sentinel: {e}"))?;
+
+        if target_dir.exists() {
+            let _ = fs::remove_dir_all(target_dir);
+        }
+        fs::rename(&stage_dir, target_dir).or_else(|_| {
+            fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+            for item in fs::read_dir(&stage_dir).map_err(|e| e.to_string())? {
+                let item = item.map_err(|e| e.to_string())?;
+                let dst = target_dir.join(item.file_name());
+                let _ = fs::remove_file(&dst);
+                fs::copy(item.path(), &dst).map_err(|e| e.to_string())?;
+            }
+            let _ = fs::remove_dir_all(&stage_dir);
+            Ok::<(), String>(())
+        })?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    res
+}
+
+pub fn ensure_bundled_runtime_tools() -> Option<PathBuf> {
+    let target = bundled_runtime_dir();
+    let expected_ver = env!("CARGO_PKG_VERSION");
+
+    if is_extracted_complete(&target, expected_ver) {
+        prepend_dir_to_path(&target);
+        return Some(target);
+    }
+
+    if let Some(bytes) = EMBEDDED_BUNDLE {
+        if extract_tar_xz_bytes(Cursor::new(bytes), &target, expected_ver).is_ok() {
+            prepend_dir_to_path(&target);
+            return Some(target);
+        }
+    } else if let Some(ext_path) = find_external_archive() {
+        if let Ok(file) = File::open(&ext_path) {
+            if extract_tar_xz_bytes(file, &target, expected_ver).is_ok() {
+                prepend_dir_to_path(&target);
+                return Some(target);
+            }
+        }
+    }
+
+    if target.is_dir() && REQUIRED_EXECUTABLES.iter().all(|e| target.join(e).is_file()) {
+        prepend_dir_to_path(&target);
+        return Some(target);
+    }
+    None
+}
+
+fn find_in_path_or_bundle(exe_name: &str) -> Option<String> {
+    let bundled = bundled_runtime_dir().join(exe_name);
+    if bundled.is_file() {
+        return Some(bundled.to_string_lossy().to_string());
+    }
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn find_ytdlp_bin() -> String {
+    #[cfg(target_os = "windows")]
+    let name = "yt-dlp.exe";
+    #[cfg(not(target_os = "windows"))]
+    let name = "yt-dlp";
+    find_in_path_or_bundle(name).unwrap_or_else(|| name.to_string())
+}
+
+pub fn find_ffmpeg_bin() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    let name = "ffmpeg.exe";
+    #[cfg(not(target_os = "windows"))]
+    let name = "ffmpeg";
+    find_in_path_or_bundle(name)
+}
+
+pub fn find_ffprobe_bin() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    let name = "ffprobe.exe";
+    #[cfg(not(target_os = "windows"))]
+    let name = "ffprobe";
+    find_in_path_or_bundle(name)
+}
+
+pub fn find_js_runtime() -> Option<(String, String)> {
+    let qjs_bundled = bundled_runtime_dir().join("qjs.exe");
+    if qjs_bundled.is_file() {
+        return Some(("quickjs".into(), qjs_bundled.to_string_lossy().to_string()));
+    }
+    let candidates: &[(&str, &str)] = &[
+        ("quickjs", "qjs.exe"),
+        ("quickjs", "qjs"),
+        ("deno", "deno.exe"),
+        ("deno", "deno"),
+        ("node", "node.exe"),
+        ("node", "node"),
+        ("bun", "bun.exe"),
+        ("bun", "bun"),
+    ];
+    for (kind, bin) in candidates {
+        if let Some(found) = find_in_path_or_bundle(bin) {
+            return Some(((*kind).into(), found));
+        }
+    }
+    None
+}
+
+pub fn check_dependencies() -> DependencyStatus {
+    let yt_dlp_path = find_in_path_or_bundle(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+    let ffmpeg_path = find_ffmpeg_bin();
+    let ffprobe_path = find_ffprobe_bin();
+    let js_runtime = find_js_runtime().map(|(k, _)| k);
+    let ok = yt_dlp_path.is_some() && ffmpeg_path.is_some();
+    DependencyStatus {
+        yt_dlp_path,
+        ffmpeg_path,
+        ffprobe_path,
+        js_runtime,
+        ok,
+    }
+}
+
+#[allow(dead_code)]
+pub fn configure_hidden_std_command(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.env_remove("AG_LS_PROXY");
+}
+
+pub fn configure_hidden_tokio_command(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.env_remove("AG_LS_PROXY");
+}
+
+pub async fn update_ytdlp_binary() -> Result<String, String> {
+    let bin = find_ytdlp_bin();
+    let mut cmd = tokio::process::Command::new(&bin);
+    configure_hidden_tokio_command(&mut cmd);
+    cmd.arg("-U");
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Не удалось запустить yt-dlp -U: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let msg = if stdout.is_empty() { stderr } else { stdout };
+    if out.status.success() {
+        Ok(if msg.is_empty() {
+            "yt-dlp успешно проверен/обновлён.".to_string()
+        } else {
+            msg
+        })
+    } else {
+        Err(if msg.is_empty() {
+            "Не удалось обновить yt-dlp.".to_string()
+        } else {
+            msg
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tar::Builder;
+    use xz2::write::XzEncoder;
+
+    #[test]
+    fn extracts_mock_runtime_tar_xz() {
+        let dir = env::temp_dir().join(format!("ytdl_rt_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create tiny valid .tar.xz
+        let mut raw_tar = Vec::new();
+        {
+            let mut tb = Builder::new(&mut raw_tar);
+            for fname in ["yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "qjs.exe"] {
+                let data = b"stub";
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                tb.append_data(&mut hdr, fname, &data[..]).unwrap();
+            }
+            tb.finish().unwrap();
+        }
+        let mut enc = XzEncoder::new(Vec::new(), 1);
+        std::io::Write::write_all(&mut enc, &raw_tar).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let target = dir.join("bin");
+        extract_tar_xz_bytes(Cursor::new(compressed), &target, "3.0.0").unwrap();
+        assert!(is_extracted_complete(&target, "3.0.0"));
+        assert!(target.join("qjs.exe").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

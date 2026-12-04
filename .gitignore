@@ -1,0 +1,43 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.iml
+.idea/
+.vscode/
+
+# Secrets & Local Config
+local.properties
+keystore.properties
+*.jks
+*.keystore
+cookies*.txt
+.env
+
+# Android build artifacts
+android/.gradle/
+android/.kotlin/
+android/**/build/
+android/captures/
+android/.externalNativeBuild/
+android/.cxx/
+*.apk
+*.aab
+
+# Desktop Rust / Python / Tauri artifacts
+desktop/.venv/
+desktop/__pycache__/
+desktop/.pytest_cache/
+desktop/.ruff_cache/
+desktop/.mypy_cache/
+desktop/.coverage
+desktop/*.egg-info/
+desktop/dist/
+desktop/build/
+desktop/*.spec
+desktop/*.log
+desktop/*.exe
+desktop/*.WebView2/
+desktop/assets/runtime_bundle.tar.xz
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+*.exe

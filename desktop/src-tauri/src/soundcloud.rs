@@ -1,0 +1,337 @@
+use regex::Regex;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use tokio::sync::RwLock;
+
+use crate::presets::build_http_client;
+use crate::youtube::{
+    format_duration_seconds, resolve_online_streams, ResolvedStreamBundle, SearchResultEntry,
+};
+
+const FALLBACK_SC_CLIENT_ID: &str = "2yeWkbX88QhTzS3OtZp8cLGaJRrOAWwF";
+
+static SC_CLIENT_ID_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn cache_lock() -> &'static RwLock<Option<String>> {
+    SC_CLIENT_ID_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+pub async fn get_soundcloud_client_id(proxy_setting: &str, force_refresh: bool) -> String {
+    if !force_refresh {
+        if let Some(cid) = cache_lock().read().await.clone() {
+            return cid;
+        }
+    }
+    if let Ok(client) = build_http_client(proxy_setting, 10) {
+        if let Ok(resp) = client.get("https://soundcloud.com").send().await {
+            if let Ok(html) = resp.text().await {
+                let script_re = Regex::new(r#"https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js"#).unwrap();
+                let cid_re = Regex::new(r#"client_id\s*:\s*"([a-zA-Z0-9]{20,40})""#).unwrap();
+                let scripts: Vec<&str> = script_re.find_iter(&html).map(|m| m.as_str()).collect();
+                for s_url in scripts.iter().rev().take(6) {
+                    if let Ok(s_resp) = client.get(*s_url).send().await {
+                        if let Ok(js) = s_resp.text().await {
+                            if let Some(cap) = cid_re.captures(&js) {
+                                let cid = cap[1].to_string();
+                                *cache_lock().write().await = Some(cid.clone());
+                                return cid;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    FALLBACK_SC_CLIENT_ID.to_string()
+}
+
+pub async fn search_soundcloud(query: &str, proxy_setting: &str) -> Result<Vec<SearchResultEntry>, String> {
+    let cleaned = query.trim();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = build_http_client(proxy_setting, 12)?;
+    let mut cid = get_soundcloud_client_id(proxy_setting, false).await;
+
+    for attempt in 0..2 {
+        let url = format!(
+            "https://api-v2.soundcloud.com/search/tracks?q={}&client_id={}&limit=25",
+            urlencoding::encode(cleaned),
+            urlencoding::encode(&cid)
+        );
+        let resp = client.get(&url).send().await.map_err(|e| format!("SoundCloud network error: {e}"))?;
+        if (resp.status().as_u16() == 401 || resp.status().as_u16() == 403) && attempt == 0 {
+            cid = get_soundcloud_client_id(proxy_setting, true).await;
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("SoundCloud HTTP {}", resp.status()));
+        }
+        let root: Value = resp.json().await.map_err(|e| format!("SoundCloud JSON error: {e}"))?;
+        return Ok(parse_soundcloud_collection(&root));
+    }
+    Ok(Vec::new())
+}
+
+/// Picks an unencrypted SoundCloud transcoding URL (progressive preferred, open hls fallback).
+/// Returns `None` when the track is blocked or DRM-only (`cbc-encrypted-hls` / `ctr-encrypted-hls`).
+fn pick_open_transcoding_url(item: &Value) -> Option<String> {
+    if item
+        .get("policy")
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("BLOCK"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let arr = item
+        .get("media")
+        .and_then(|m| m.get("transcodings"))
+        .and_then(|t| t.as_array())?;
+    let mut open_hls: Option<String> = None;
+    for tc in arr {
+        if tc.get("snipped").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(url) = tc.get("url").and_then(|u| u.as_str()).filter(|s| s.starts_with("http")) else {
+            continue;
+        };
+        let proto = tc
+            .get("format")
+            .and_then(|f| f.get("protocol"))
+            .and_then(|p| p.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if proto.contains("encrypted") || proto.contains("drm") {
+            continue;
+        }
+        if proto == "progressive" {
+            return Some(url.to_string());
+        }
+        if proto == "hls" && open_hls.is_none() {
+            open_hls = Some(url.to_string());
+        }
+    }
+    open_hls
+}
+
+pub fn parse_soundcloud_collection(root: &Value) -> Vec<SearchResultEntry> {
+    let Some(coll) = root.get("collection").and_then(|c| c.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in coll {
+        let id_num = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let permalink = item.get("permalink_url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if id_num == 0 || title.is_empty() {
+            continue;
+        }
+        let Some(open_tc_url) = pick_open_transcoding_url(item) else {
+            continue;
+        };
+        let artist = item
+            .get("user")
+            .and_then(|u| u.get("username"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("SoundCloud")
+            .trim()
+            .to_string();
+        let dur_ms = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
+        let dur_sec = dur_ms / 1000;
+        let artwork = item
+            .get("artwork_url")
+            .or_else(|| item.get("user").and_then(|u| u.get("avatar_url")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.replace("-large", "-t500x500"));
+
+        let transcoding = Some(format!("sc_transcoding:{open_tc_url}"));
+
+        let playback_count = item.get("playback_count").and_then(|v| v.as_u64()).unwrap_or(0);
+        let view_text = if playback_count > 1000 {
+            format!("{:.1}K прослушиваний", playback_count as f64 / 1000.0)
+        } else if playback_count > 0 {
+            format!("{playback_count} прослушиваний")
+        } else {
+            String::new()
+        };
+
+        out.push(SearchResultEntry {
+            id: format!("sc_{id_num}"),
+            url: if permalink.is_empty() {
+                format!("https://api-v2.soundcloud.com/tracks/{id_num}")
+            } else {
+                permalink
+            },
+            title,
+            artist,
+            album: "SoundCloud".into(),
+            duration_seconds: dur_sec,
+            duration_label: format_duration_seconds(dur_sec),
+            thumbnail_url: artwork,
+            view_count_text: view_text,
+            published_ago: String::new(),
+            is_music: true,
+            source: "soundcloud".into(),
+            stream_hint: transcoding,
+        });
+    }
+    out
+}
+
+pub async fn resolve_soundcloud_stream(
+    track_url: &str,
+    track_id: &str,
+    stream_hint: Option<&str>,
+    proxy_setting: &str,
+    cookies_browser: &str,
+    cookies_file: Option<&str>,
+) -> Result<ResolvedStreamBundle, String> {
+    let client = build_http_client(proxy_setting, 12)?;
+    let cid = get_soundcloud_client_id(proxy_setting, false).await;
+
+    // 1. Direct progressive transcoding URL (instant LieMusic-style resolution)
+    if let Some(hint) = stream_hint {
+        if let Some(tc_url) = hint.strip_prefix("sc_transcoding:") {
+            let fetch_url = format!("{tc_url}?client_id={}", urlencoding::encode(&cid));
+            if let Ok(resp) = client.get(&fetch_url).send().await {
+                if let Ok(data) = resp.json::<Value>().await {
+                    if let Some(media_url) = data.get("url").and_then(|u| u.as_str()) {
+                        if media_url.starts_with("http") && !media_url.contains(".m3u8") {
+                            return Ok(ResolvedStreamBundle {
+                                stream_url: media_url.to_string(),
+                                audio_stream_url: None,
+                                user_agent: None,
+                                height: None,
+                                fps: None,
+                                headers: HashMap::new(),
+                                audio_headers: HashMap::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Lookup by numeric track ID on SoundCloud API v2
+    let numeric_id = track_id.strip_prefix("sc_").unwrap_or("");
+    if !numeric_id.is_empty() && numeric_id.chars().all(|c| c.is_ascii_digit()) {
+        let info_url = format!(
+            "https://api-v2.soundcloud.com/tracks/{numeric_id}?client_id={}",
+            urlencoding::encode(&cid)
+        );
+        if let Ok(resp) = client.get(&info_url).send().await {
+            if let Ok(data) = resp.json::<Value>().await {
+                if let Some(tc_url) = pick_open_transcoding_url(&data) {
+                    let fetch_url = format!("{tc_url}?client_id={}", urlencoding::encode(&cid));
+                    if let Ok(mr) = client.get(&fetch_url).send().await {
+                        if let Ok(md) = mr.json::<Value>().await {
+                            if let Some(media_url) = md.get("url").and_then(|u| u.as_str()) {
+                                return Ok(ResolvedStreamBundle {
+                                    stream_url: media_url.to_string(),
+                                    audio_stream_url: None,
+                                    user_agent: None,
+                                    height: None,
+                                    fps: None,
+                                    headers: HashMap::new(),
+                                    audio_headers: HashMap::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback via yt-dlp on SoundCloud permalink
+    if track_url.starts_with("http") {
+        return resolve_online_streams(
+            track_url,
+            true,
+            proxy_setting,
+            cookies_browser,
+            cookies_file,
+        )
+        .await;
+    }
+
+    Err("Не удалось получить аудиопоток SoundCloud.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_soundcloud_payload() {
+        let json: Value = serde_json::from_str(
+            r#"{
+              "collection": [{
+                "id": 98765,
+                "title": "Neon Phonk",
+                "permalink_url": "https://soundcloud.com/dj/neon-phonk",
+                "duration": 185000,
+                "artwork_url": "https://i1.sndcdn.com/artworks-1-large.jpg",
+                "playback_count": 42000,
+                "user": {"username": "DJ Fox"},
+                "media": {"transcodings": [{"url": "https://api-v2.soundcloud.com/media/abc/stream/progressive", "format": {"protocol": "progressive"}}]}
+              }]
+            }"#,
+        )
+        .unwrap();
+        let list = parse_soundcloud_collection(&json);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "sc_98765");
+        assert_eq!(list[0].artist, "DJ Fox");
+        assert_eq!(list[0].duration_seconds, 185);
+        assert_eq!(
+            list[0].thumbnail_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-1-t500x500.jpg")
+        );
+        assert_eq!(
+            list[0].stream_hint.as_deref(),
+            Some("sc_transcoding:https://api-v2.soundcloud.com/media/abc/stream/progressive")
+        );
+    }
+
+    #[test]
+    fn skips_drm_and_blocked_soundcloud_tracks() {
+        let json: Value = serde_json::from_str(
+            r#"{
+              "collection": [
+                {
+                  "id": 2324976944,
+                  "title": "Encrypted Track",
+                  "permalink_url": "https://soundcloud.com/x/enc",
+                  "duration": 160000,
+                  "user": {"username": "Miyagi"},
+                  "media": {"transcodings": [{"url": "https://api-v2.soundcloud.com/media/enc/stream/hls", "format": {"protocol": "cbc-encrypted-hls"}}]}
+                },
+                {
+                  "id": 999,
+                  "title": "Blocked Snipped",
+                  "policy": "BLOCK",
+                  "duration": 30000,
+                  "user": {"username": "Blocked"},
+                  "media": {"transcodings": [{"url": "https://api-v2.soundcloud.com/media/b/stream/progressive", "format": {"protocol": "progressive"}}]}
+                },
+                {
+                  "id": 2438280756,
+                  "title": "Playable Open HLS",
+                  "permalink_url": "https://soundcloud.com/x/open",
+                  "duration": 200000,
+                  "user": {"username": "Miyagi"},
+                  "media": {"transcodings": [{"url": "https://api-v2.soundcloud.com/media/ok/stream/hls", "snipped": false, "format": {"protocol": "hls"}}]}
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let list = parse_soundcloud_collection(&json);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "sc_2438280756");
+    }
+}

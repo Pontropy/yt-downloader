@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YT Downloader</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span class="brand-title">YT DOWNLOADER</span>
+        <span id="app-version-pill" class="version-pill">v3.0.0 · Rust</span>
+      </div>
+      <div class="header-pills">
+        <span id="pill-proxy" class="pill" title="Текущие настройки прокси">Прокси: auto</span>
+        <span id="pill-cookies" class="pill" title="Текущие настройки cookies">Cookies: без</span>
+        <span id="pill-js" class="pill" title="JS-движок для yt-dlp">JS: —</span>
+        <button id="btn-settings" class="btn btn-secondary" type="button" title="Настройки (S)">
+          <span>⚙</span> Настройки
+        </button>
+      </div>
+    </header>
+
+    <!-- Dependency warning banner -->
+    <div id="dep-banner" class="dep-banner hidden"></div>
+
+    <!-- Two Main Clickable Section Switcher Cards (Video vs Music) -->
+    <section class="section-switcher-grid">
+      <button id="section-btn-video" class="card section-switch-card active" type="button" data-section="video">
+        <div class="section-switch-top">
+          <div class="card-badge">🎬 ВИДЕО · YOUTUBE</div>
+          <span id="video-badge-count" class="section-count-pill">0 видео</span>
+        </div>
+        <div id="video-info-line" class="info-primary">Озвучка: Оригинал (без автодубляжа)</div>
+        <div id="video-dir-line" class="info-secondary">...</div>
+      </button>
+
+      <button id="section-btn-music" class="card section-switch-card" type="button" data-section="music">
+        <div class="section-switch-top">
+          <div class="card-badge">🎵 МУЗЫКА · YT MUSIC / SOUNDCLOUD / SPOTIFY</div>
+          <span id="music-badge-count" class="section-count-pill">0 треков</span>
+        </div>
+        <div id="music-info-line" class="info-primary">Формат: MP3 · Эквалайзер и медиатека</div>
+        <div id="music-dir-line" class="info-secondary">...</div>
+      </button>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════════ -->
+    <!-- WORKSPACE 1: YOUTUBE VIDEO                                        -->
+    <!-- ══════════════════════════════════════════════════════════════════ -->
+    <section id="workspace-video" class="workspace-main active">
+      <div class="subnav-row">
+        <div class="nav-switch">
+          <button class="nav-pill active" data-video-tab="download" type="button">⬇ Загрузка и Очередь</button>
+          <button class="nav-pill" data-video-tab="discover" type="button">
+            🔍 Поиск и Подписки <span id="subs-tab-badge" class="mode-badge hidden">0</span>
+          </button>
+          <button class="nav-pill" data-video-tab="library" type="button">🎬 Видео-медиатека</button>
+        </div>
+        <div class="spacer"></div>
+        <button id="btn-open-video-top" class="btn btn-ghost btn-mini" type="button">📁 Папка видео</button>
+      </div>
+
+      <!-- Video Tab 1: Download + Queue + Logs -->
+      <div id="video-tab-download" class="tab-content active">
+        <section class="card url-card">
+          <div class="section-header">
+            <span class="section-title">Ссылка на видео или плейлист YouTube</span>
+            <span class="hotkey-hint">Enter — форматы · V — вставить · C — отмена · S — настройки</span>
+          </div>
+          <div class="url-row">
+            <div class="input-wrap">
+              <input
+                id="url-input"
+                type="text"
+                class="text-input"
+                placeholder="Вставьте ссылку YouTube (одно видео, несколько через пробел или плейлист)..."
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="btn-clear-url" class="clear-input-btn hidden" type="button" title="Очистить">✕</button>
+            </div>
+            <button id="btn-paste" class="btn btn-secondary" type="button" title="Вставить из буфера (V)">📋 Вставить</button>
+            <button id="btn-download" class="btn btn-primary" type="button">⬇ Скачать</button>
+          </div>
+          <div id="preview-strip" class="preview-strip" data-state="idle">
+            <span class="preview-dot"></span>
+            <span id="preview-text" class="preview-text">Вставьте ссылку — проверим доступные форматы (360p–4K) и озвучки</span>
+          </div>
+        </section>
+
+        <section id="progress-card" class="card progress-card">
+          <div class="progress-top">
+            <span id="progress-status" class="progress-status">● Готов к загрузке</span>
+            <div class="progress-right">
+              <span id="progress-pct" class="progress-pct">0%</span>
+              <button id="btn-cancel" class="btn btn-danger btn-mini hidden" type="button">✕ Отмена</button>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div id="progress-fill" class="progress-fill" style="width: 0%;">
+              <div class="progress-shimmer"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="lower-split">
+          <div class="card queue-card">
+            <div class="pane-header">
+              <span id="queue-title" class="section-title">Очередь (0)</span>
+              <div class="pane-actions">
+                <button id="btn-clear-queue" class="btn btn-ghost btn-mini" type="button">Очистить</button>
+              </div>
+            </div>
+            <div id="queue-list" class="queue-list"></div>
+          </div>
+          <div class="card log-card">
+            <div class="pane-header">
+              <span class="section-title">Журнал событий</span>
+            </div>
+            <div id="log-view" class="log-view"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Video Tab 2: YouTube Search, Authors & Subscriptions -->
+      <div id="video-tab-discover" class="tab-content">
+        <section class="card search-card">
+          <div class="search-bar-row">
+            <div class="search-box-wrap">
+              <input
+                id="search-input"
+                type="text"
+                class="text-input search-input-right-icon"
+                placeholder="Поиск видео или авторов YouTube..."
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="btn-clear-search" class="search-clear-btn hidden" type="button" title="Очистить">✕</button>
+              <button id="btn-search-submit" class="search-icon-btn" type="button" title="Найти (Enter)">🔍</button>
+            </div>
+          </div>
+          <div id="search-history-box" class="history-dropdown hidden"></div>
+          <div id="quick-tags-strip" class="quick-tags-strip"></div>
+          <div class="discover-mode-row">
+            <div class="mode-chips">
+              <button class="mode-chip active" data-vmode="youtube" type="button">YouTube</button>
+              <button class="mode-chip" data-vmode="authors" type="button">Авторы</button>
+              <button class="mode-chip" data-vmode="subscriptions" type="button">
+                Подписки <span id="subs-count-badge" class="mode-badge hidden">0</span>
+              </button>
+            </div>
+            <div class="spacer"></div>
+            <button id="btn-check-subs-top" class="btn btn-secondary btn-mini hidden" type="button">⟳ Проверить новинки</button>
+          </div>
+        </section>
+
+        <section id="discover-body" class="card discover-body">
+          <div id="channel-profile-view" class="channel-profile-view hidden"></div>
+          <div id="subscriptions-view" class="subscriptions-view hidden"></div>
+          <div id="search-results-view" class="search-results-view">
+            <div class="empty-state">
+              Введите запрос или выберите быстрый тег выше.<br />
+              Доступны видео, профили авторов («Новое» / «Популярное») и онлайн-проигрыватель до 1080p60.
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Video Tab 3: Offline Video Library -->
+      <div id="video-tab-library" class="tab-content">
+        <section class="card lib-toolbar-card">
+          <div class="search-bar-row">
+            <input id="video-lib-filter" type="text" class="text-input" placeholder="Фильтр скачанных видео..." />
+            <button id="btn-refresh-vlib" class="btn btn-secondary" type="button">⟳ Обновить</button>
+          </div>
+        </section>
+        <section class="card discover-body">
+          <div id="video-library-grid" class="results-grid"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════════ -->
+    <!-- WORKSPACE 2: MUSIC (YT MUSIC + SOUNDCLOUD + SPOTIFY + LIBRARY)    -->
+    <!-- ══════════════════════════════════════════════════════════════════ -->
+    <section id="workspace-music" class="workspace-main">
+      <div class="subnav-row">
+        <div class="nav-switch">
+          <button class="nav-pill active" data-music-tab="search" type="button">🔍 Поиск и Источники</button>
+          <button class="nav-pill" data-music-tab="library" type="button">🎵 Музыкальная медиатека</button>
+          <button class="nav-pill" data-music-tab="queue" type="button">
+            ⬇ Загрузки <span id="music-queue-badge" class="mode-badge hidden">0</span>
+          </button>
+        </div>
+        <div class="spacer"></div>
+        <button id="btn-open-music-top" class="btn btn-ghost btn-mini" type="button">📁 Папка музыки</button>
+      </div>
+
+      <!-- Music Tab 1: Unified Music Search + Artists + Albums + Sources -->
+      <div id="music-tab-search" class="tab-content active">
+        <section class="card search-card">
+          <div class="search-bar-row">
+            <div class="search-box-wrap">
+              <input
+                id="music-search-input"
+                type="text"
+                class="text-input search-input-right-icon"
+                placeholder="Трек, артист, альбом или ссылка YouTube Music / SoundCloud / Spotify..."
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="btn-clear-msearch" class="search-clear-btn hidden" type="button" title="Очистить">✕</button>
+              <button id="btn-msearch-submit" class="search-icon-btn" type="button" title="Найти (Enter)">🔍</button>
+            </div>
+            <button id="btn-music-paste" class="btn btn-secondary" type="button" title="Вставить ссылку из буфера">📋 Ссылка</button>
+          </div>
+
+          <div id="music-quick-tags" class="quick-tags-strip"></div>
+
+          <div class="discover-mode-row">
+            <div class="mode-chips">
+              <button class="mode-chip active" data-msource="music_all" type="button">Всё</button>
+              <button class="mode-chip" data-msource="music_tracks" type="button">Треки</button>
+              <button class="mode-chip" data-msource="music_artists" type="button">Артисты</button>
+              <button class="mode-chip" data-msource="music_albums" type="button">Альбомы</button>
+            </div>
+            <div class="spacer"></div>
+            <span class="hint-line">Перед загрузкой проверяем доступность трека на YT Music, SoundCloud и обложку</span>
+          </div>
+        </section>
+
+        <section class="card discover-body">
+          <div id="music-artist-view" class="channel-profile-view hidden"></div>
+          <div id="music-search-view" class="search-results-view">
+            <div id="spotify-collection-banner" class="spotify-banner hidden"></div>
+            <div id="music-artists-section" class="hidden"></div>
+            <div id="music-albums-section" class="hidden"></div>
+            <div id="music-search-results" class="results-grid">
+              <div class="empty-state">
+                Найдите артиста, альбом или трек на <strong>YouTube Music</strong> и <strong>SoundCloud</strong> или вставьте ссылку <strong>Spotify</strong>.<br />
+                Можно слушать онлайн с 10-полосным эквалайзером или проверить источники перед скачиванием.
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Music Tab 2: Local Music Library + Playlists + Favorites -->
+      <div id="music-tab-library" class="tab-content">
+        <section class="card lib-toolbar-card">
+          <div class="search-bar-row">
+            <input id="music-lib-filter" type="text" class="text-input" placeholder="Поиск по названию, исполнителю, альбому в медиатеке..." />
+            <select id="music-lib-sort" class="select-input select-mini">
+              <option value="newest">Сначала новые</option>
+              <option value="title">По названию А–Я</option>
+              <option value="artist">По исполнителю</option>
+              <option value="size">По размеру</option>
+            </select>
+            <button id="btn-new-playlist" class="btn btn-secondary" type="button">+ Плейлист</button>
+            <button id="btn-refresh-mlib" class="btn btn-ghost" type="button">⟳</button>
+          </div>
+          <div class="discover-mode-row">
+            <div class="mode-chips">
+              <button class="mode-chip active" data-lfilter="all" type="button">Все треки</button>
+              <button class="mode-chip" data-lfilter="favorites" type="button">★ Избранное</button>
+              <button class="mode-chip" data-lfilter="playlists" type="button">Плейлисты</button>
+            </div>
+            <div class="spacer"></div>
+            <button id="btn-play-all-lib" class="btn btn-primary btn-mini" type="button">▶ Воспроизвести всё</button>
+          </div>
+        </section>
+
+        <section class="card discover-body">
+          <div id="playlists-bar" class="playlists-grid hidden"></div>
+          <div id="music-library-list" class="results-grid"></div>
+        </section>
+      </div>
+
+      <!-- Music Tab 3: Music Download Queue & Logs -->
+      <div id="music-tab-queue" class="tab-content">
+        <section class="lower-split">
+          <div class="card queue-card">
+            <div class="pane-header">
+              <span id="mqueue-title" class="section-title">Очередь музыки (0)</span>
+              <div class="pane-actions">
+                <button id="btn-mcancel" class="btn btn-danger btn-mini hidden" type="button">✕ Отмена</button>
+                <button id="btn-mclear" class="btn btn-ghost btn-mini" type="button">Очистить</button>
+              </div>
+            </div>
+            <div id="music-queue-list" class="queue-list"></div>
+          </div>
+          <div class="card log-card">
+            <div class="pane-header"><span class="section-title">Журнал</span></div>
+            <div id="music-log-view" class="log-view"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Persistent Bottom Music Mini-Player + 10-Band Equalizer Launcher -->
+      <footer id="music-miniplayer" class="card mini-player hidden">
+        <audio id="music-audio-el" crossorigin="anonymous" preload="auto"></audio>
+        <div class="mp-left">
+          <img id="mp-cover" class="mp-cover" alt="" />
+          <div class="mp-meta">
+            <div id="mp-title" class="mp-title">Трек не выбран</div>
+            <div id="mp-artist" class="mp-artist">—</div>
+          </div>
+        </div>
+        <div class="mp-center">
+          <div class="mp-transport">
+            <button id="mp-shuffle" class="q-icon-btn" type="button" title="Перемешать">🔀</button>
+            <button id="mp-prev" class="btn btn-ghost btn-mini" type="button" title="Назад">⏮</button>
+            <button id="mp-play" class="btn btn-primary btn-mini mp-play-btn" type="button" title="Пуск / Пауза">▶</button>
+            <button id="mp-next" class="btn btn-ghost btn-mini" type="button" title="Вперёд">⏭</button>
+            <button id="mp-repeat" class="q-icon-btn" type="button" title="Повтор">🔁</button>
+          </div>
+          <div class="mp-seek-row">
+            <span id="mp-cur-time" class="player-time">0:00</span>
+            <input id="mp-seek" type="range" class="player-seek" min="0" max="1000" value="0" />
+            <span id="mp-dur-time" class="player-time">0:00</span>
+          </div>
+        </div>
+        <div class="mp-right">
+          <button id="mp-fav" class="q-icon-btn" type="button" title="В избранное">☆</button>
+          <button id="mp-eq-btn" class="btn btn-secondary btn-mini" type="button" title="10-полосный эквалайзер">🎚 EQ</button>
+          <select id="mp-speed" class="select-input player-speed" title="Скорость">
+            <option value="0.75">0.75x</option>
+            <option value="1" selected>1.0x</option>
+            <option value="1.25">1.25x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2.0x</option>
+          </select>
+          <input id="mp-vol" type="range" class="mp-vol" min="0" max="1" step="0.02" value="0.9" title="Громкость" />
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <!-- Video Format Picker Modal -->
+  <div id="prompt-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">Выберите форматы для скачивания</h2>
+        <button id="prompt-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <div id="prompt-summary" class="prompt-summary"></div>
+      <div id="prompt-probe-status" class="prompt-probe-status"></div>
+
+      <div class="modal-body-scroll">
+        <div class="group-box">
+          <div class="group-title">🎬 Видео</div>
+          <div id="prompt-video-chips" class="chip-grid"></div>
+        </div>
+        <div class="group-box">
+          <div class="group-title">🎵 Музыка и аудио</div>
+          <div id="prompt-music-chips" class="chip-grid"></div>
+        </div>
+        <div class="group-box">
+          <div class="group-title">🎧 Язык озвучки / аудиодорожка</div>
+          <div id="prompt-audio-chips" class="chip-grid"></div>
+        </div>
+        <div class="group-box">
+          <div class="group-title">✨ Постобработка</div>
+          <div class="prompt-toggles">
+            <label class="toggle-pill"><input id="prompt-subtitles" type="checkbox" /><span>📝 Субтитры (RU/EN .srt)</span></label>
+            <label class="toggle-pill"><input id="prompt-sponsorblock" type="checkbox" /><span>🛡 SponsorBlock (вырезать рекламу)</span></label>
+          </div>
+        </div>
+        <div id="prompt-playlist-section" class="playlist-section hidden">
+          <div class="playlist-bar">
+            <button id="btn-load-playlist" class="btn btn-accent-outline btn-mini" type="button">≡ Выбрать элементы плейлиста / альбома</button>
+            <button id="btn-pl-all" class="btn btn-ghost btn-mini hidden" type="button">✓ Все</button>
+            <button id="btn-pl-none" class="btn btn-ghost btn-mini hidden" type="button">✕ Снять</button>
+            <span id="playlist-status" class="playlist-status"></span>
+          </div>
+          <div id="playlist-list" class="playlist-list hidden"></div>
+        </div>
+      </div>
+
+      <div id="prompt-error" class="modal-error hidden"></div>
+      <div class="modal-actions">
+        <button id="btn-prompt-play" class="btn btn-accent-outline hidden" type="button">▶ Смотреть онлайн</button>
+        <div class="spacer"></div>
+        <button id="btn-prompt-cancel" class="btn btn-ghost" type="button">Отмена</button>
+        <button id="btn-prompt-confirm" class="btn btn-success" type="button">⬇ Скачать</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">⚙ Настройки приложения</h2>
+        <button id="settings-close-x" class="modal-close" type="button">✕</button>
+      </div>
+
+      <div class="tabs-bar">
+        <button class="tab-btn active" data-tab="video" type="button">🎬 Видео</button>
+        <button class="tab-btn" data-tab="music" type="button">🎵 Музыка</button>
+        <button class="tab-btn" data-tab="general" type="button">⚙ Общие</button>
+        <div id="tab-indicator" class="tab-indicator"></div>
+      </div>
+
+      <div class="modal-body-scroll">
+        <div class="tab-panel active" data-panel="video">
+          <label class="field-label">Качество видео по умолчанию (.mp4)</label>
+          <select id="cfg-default-video-fmt" class="select-input">
+            <option value="max">Макс MP4 (лучшее качество, .mp4)</option>
+            <option value="2160p">4K (2160p .mp4)</option>
+            <option value="1440p">2K (1440p .mp4)</option>
+            <option value="1080p">1080p Full HD (.mp4)</option>
+            <option value="720p">720p HD (.mp4)</option>
+            <option value="640x480">480p (.mp4)</option>
+            <option value="360p">360p (.mp4)</option>
+          </select>
+          <label class="field-label">Озвучка видео по умолчанию</label>
+          <select id="cfg-video-audio" class="select-input"></select>
+          <label class="field-label">Папка для видео (пусто = Рабочий стол\YouTube)</label>
+          <div class="dir-row">
+            <input id="cfg-video-dir" type="text" class="text-input" placeholder="По умолчанию: Рабочий стол\YouTube" />
+            <button id="btn-browse-video" class="btn btn-secondary" type="button">Обзор…</button>
+          </div>
+          <div class="setting-switch-card">
+            <label class="switch-row"><span>📝 Скачивать субтитры по умолчанию (RU / EN .srt)</span><input id="cfg-download-subtitles" type="checkbox" /></label>
+            <label class="switch-row"><span>🛡 SponsorBlock по умолчанию (вырезать рекламу)</span><input id="cfg-sponsorblock" type="checkbox" /></label>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="music">
+          <label class="field-label">Формат сохранения музыки по умолчанию</label>
+          <select id="cfg-default-music-fmt" class="select-input">
+            <option value="audio_mp3">MP3 (лучший VBR ~V0 + обложка и теги)</option>
+            <option value="audio_flac">FLAC (Lossless + обложка и теги)</option>
+            <option value="audio_m4a">M4A / AAC (+ обложка и теги)</option>
+            <option value="audio_opus">OPUS (+ обложка и теги)</option>
+          </select>
+          <label class="field-label">Папка для музыки (пусто = Рабочий стол\YouTube Music)</label>
+          <div class="dir-row">
+            <input id="cfg-music-dir" type="text" class="text-input" placeholder="По умолчанию: Рабочий стол\YouTube Music" />
+            <button id="btn-browse-music" class="btn btn-secondary" type="button">Обзор…</button>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="general">
+          <div class="two-col">
+            <div>
+              <label class="field-label">Одновременных потоков</label>
+              <select id="cfg-max-concurrent" class="select-input">
+                <option value="1">1 поток</option>
+                <option value="2">2 потока</option>
+                <option value="3">3 потока</option>
+                <option value="4">4 потока</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Тема оформления</label>
+              <select id="cfg-theme" class="select-input"></select>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div>
+              <label class="field-label">Прокси (auto / direct / http://...)</label>
+              <input id="cfg-proxy" type="text" class="text-input" placeholder="auto" />
+            </div>
+            <div>
+              <label class="field-label">Cookies из браузера</label>
+              <select id="cfg-cookies-browser" class="select-input">
+                <option value="none">Не использовать</option>
+                <option value="firefox">Firefox</option>
+                <option value="chrome">Chrome</option>
+                <option value="edge">Edge</option>
+                <option value="brave">Brave</option>
+                <option value="opera">Opera</option>
+                <option value="vivaldi">Vivaldi</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="field-label">Файл cookies.txt (Netscape формат)</label>
+          <div class="dir-row">
+            <input id="cfg-cookies-file" type="text" class="text-input" placeholder="Не выбран" />
+            <button id="btn-browse-cookies" class="btn btn-secondary" type="button">Обзор…</button>
+            <button id="btn-clear-cookies" class="btn btn-ghost" type="button">Сброс</button>
+          </div>
+
+          <div class="setting-switch-card">
+            <div class="group-title">🔔 Подписки и фоновая проверка</div>
+            <label class="switch-row"><span>Автопроверка новых видео у подписок</span><input id="cfg-auto-check-subs" type="checkbox" /></label>
+            <div class="two-col">
+              <div>
+                <label class="field-label">Интервал</label>
+                <select id="cfg-sub-interval" class="select-input">
+                  <option value="12">Каждые 12 часов</option>
+                  <option value="24">Каждые 24 часа</option>
+                </select>
+              </div>
+              <div class="align-end">
+                <button id="btn-check-subs-settings" class="btn btn-secondary btn-full" type="button">⟳ Проверить сейчас</button>
+              </div>
+            </div>
+            <label class="switch-row"><span>Автоскачивание новинок в 1080p</span><input id="cfg-auto-dl-subs" type="checkbox" /></label>
+          </div>
+
+          <div class="setting-switch-card">
+            <div class="update-row-head">
+              <div>
+                <div class="group-title">🏷 Быстрые теги поиска</div>
+                <div class="hint-line">Добавление, удаление или сброс стандартных тегов (Музыка, Подкасты и др.).</div>
+              </div>
+              <button id="btn-open-tags-settings" class="btn btn-secondary btn-mini" type="button">⚙ Настроить теги</button>
+            </div>
+          </div>
+
+          <div class="setting-switch-card">
+            <div class="update-row-head">
+              <div>
+                <div class="group-title">🚀 Обновления (yt-dlp и GitHub)</div>
+                <div id="ota-current-ver" class="hint-line">Текущая версия: v3.0.0</div>
+              </div>
+              <div class="pane-actions">
+                <button id="btn-update-ytdlp" class="btn btn-secondary btn-mini" type="button">↻ Обновить yt-dlp</button>
+                <button id="btn-check-updates" class="btn btn-accent-outline btn-mini" type="button">Проверить релиз</button>
+              </div>
+            </div>
+            <div id="ota-status-box" class="ota-status-box hidden"></div>
+          </div>
+
+          <p id="cfg-path-hint" class="hint-line"></p>
+        </div>
+      </div>
+
+      <div id="settings-error" class="modal-error hidden"></div>
+      <div class="modal-actions">
+        <div class="spacer"></div>
+        <button id="btn-settings-cancel" class="btn btn-ghost" type="button">Отмена</button>
+        <button id="btn-settings-save" class="btn btn-success" type="button">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Tags Editor Modal -->
+  <div id="tags-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">🏷 Быстрые теги поиска</h2>
+        <button id="tags-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <div class="dir-row">
+        <input id="tag-new-input" type="text" class="text-input" placeholder="Добавить тег (например, Музыка или Lo-Fi)..." />
+        <button id="btn-tag-add" class="btn btn-primary" type="button">Добавить</button>
+      </div>
+      <div id="tags-editor-list" class="tags-editor-list"></div>
+      <div class="modal-actions">
+        <button id="btn-tags-reset" class="btn btn-ghost btn-mini" type="button">Сбросить</button>
+        <div class="spacer"></div>
+        <button id="btn-tags-close" class="btn btn-secondary" type="button">Готово</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 10-Band Equalizer Modal -->
+  <div id="eq-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">🎚 10-полосный эквалайзер (Web Audio)</h2>
+        <button id="eq-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <div class="chip-grid" id="eq-presets-row"></div>
+      <div id="eq-sliders-grid" class="eq-sliders-grid"></div>
+      <div class="modal-actions">
+        <button id="btn-eq-reset" class="btn btn-ghost btn-mini" type="button">Сбросить (0 dB)</button>
+        <div class="spacer"></div>
+        <button id="btn-eq-done" class="btn btn-primary" type="button">Готово</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Track Tags Modal -->
+  <div id="edit-track-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">✎ Редактировать ID3 / аудио теги</h2>
+        <button id="edit-track-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <label class="field-label">Название трека</label>
+      <input id="edit-track-title" type="text" class="text-input" />
+      <label class="field-label">Исполнитель</label>
+      <input id="edit-track-artist" type="text" class="text-input" />
+      <label class="field-label">Альбом</label>
+      <input id="edit-track-album" type="text" class="text-input" />
+      <div class="modal-actions">
+        <div class="spacer"></div>
+        <button id="btn-edit-track-cancel" class="btn btn-ghost" type="button">Отмена</button>
+        <button id="btn-edit-track-save" class="btn btn-success" type="button">Сохранить теги</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add to Playlist Modal -->
+  <div id="pl-pick-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">Добавить трек в плейлист</h2>
+        <button id="pl-pick-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <div id="pl-pick-list" class="playlist-list"></div>
+      <div class="dir-row">
+        <input id="pl-quick-create-input" type="text" class="text-input" placeholder="Новый плейлист..." />
+        <button id="btn-pl-quick-create" class="btn btn-primary" type="button">Создать и добавить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Online / Local 1080p60 Video Player Modal -->
+  <div id="player-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal player-modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div class="player-head-meta">
+          <h2 id="player-title" class="modal-title">Видеопроигрыватель</h2>
+          <div id="player-sub" class="muted-note"></div>
+        </div>
+        <div class="player-head-actions">
+          <button id="btn-player-download" class="btn btn-primary btn-mini hidden" type="button">⬇ Скачать</button>
+          <button id="player-close-x" class="modal-close" type="button">✕</button>
+        </div>
+      </div>
+
+      <div id="player-stage" class="player-stage">
+        <video id="player-video" class="player-video" playsinline preload="auto"></video>
+        <audio id="player-audio" preload="auto"></audio>
+        <div id="player-subtitles-overlay" class="player-subtitles-overlay hidden"></div>
+        <div id="player-loading" class="player-loading hidden">Подключение к потоку...</div>
+        <div id="player-error" class="player-error hidden"></div>
+        <div id="player-hud" class="player-hud hidden"></div>
+      </div>
+
+      <div class="player-controls">
+        <button id="btn-player-play" class="btn btn-secondary btn-mini" type="button">▶ / ⏸</button>
+        <span id="player-time-cur" class="player-time">0:00</span>
+        <input id="player-seek" type="range" class="player-seek" min="0" max="1000" value="0" />
+        <span id="player-time-dur" class="player-time">0:00</span>
+        <select id="player-speed" class="select-input player-speed" title="Скорость">
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1.0x</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.5x</option>
+          <option value="2">2.0x</option>
+        </select>
+        <button id="btn-player-fs" class="btn btn-ghost btn-mini" type="button" title="На весь экран (F)">⛶</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Music Pre-Download Source Verifier Modal -->
+  <div id="music-probe-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">Выберите источник для скачивания</h2>
+        <button id="probe-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <div id="probe-anchor-summary" class="probe-anchor-summary"></div>
+      <div class="probe-bar-row">
+        <span id="probe-status-text" class="prompt-probe-status">Проверяем источники...</span>
+        <button id="btn-probe-recheck" class="btn btn-ghost btn-mini" type="button">↻ Перепроверить</button>
+      </div>
+      <div id="probe-candidates-list" class="modal-body-scroll probe-candidates-list"></div>
+      <div id="probe-spotify-box" class="probe-spotify-box hidden">
+        <label class="switch-row">
+          <span><strong id="probe-sp-label">Обложка и теги каталога</strong><br /><span id="probe-sp-sub" class="muted-note"></span></span>
+          <input id="probe-use-sp-meta" type="checkbox" checked />
+        </label>
+      </div>
+      <div class="probe-fmt-bar">
+        <span class="muted-note">Формат скачивания: <strong id="probe-fmt-summary">MP3 (из Настроек)</strong></span>
+        <button id="btn-probe-toggle-fmt" class="btn btn-ghost btn-mini" type="button">Изменить</button>
+        <select id="probe-fmt-select" class="select-input select-mini hidden">
+          <option value="audio_mp3">MP3</option>
+          <option value="audio_flac">FLAC</option>
+          <option value="audio_m4a">M4A</option>
+          <option value="audio_opus">OPUS</option>
+        </select>
+      </div>
+      <div class="modal-actions">
+        <div class="spacer"></div>
+        <button id="btn-probe-cancel" class="btn btn-ghost" type="button">Отмена</button>
+        <button id="btn-probe-confirm" class="btn btn-success" type="button">⬇ Скачать</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="app.js"></script>
+</body>
+</html>
