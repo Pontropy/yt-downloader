@@ -236,15 +236,34 @@ class AppUpdateManager(private val context: Context) {
             assetsConn.disconnect()
         }
 
+        val pageTitle = runCatching {
+            val tagConn = (URL("https://github.com/$repoSlug/releases/tag/$tagName").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", "YT-Downloader-Android/$currentVersion")
+            }
+            try {
+                if (tagConn.responseCode in 200..299) {
+                    val pageHtml = tagConn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    Regex("""<title>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                        .find(pageHtml)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                } else ""
+            } finally {
+                tagConn.disconnect()
+            }
+        }.getOrDefault("")
+
+        val effectiveTag = VersionComparator.extractAndroidVersion(tagName, pageTitle, "")
         return ReleaseUpdateInfo(
-            tagName = tagName,
-            releaseName = "YT Downloader $tagName",
+            tagName = effectiveTag,
+            releaseName = pageTitle.ifBlank { "YT Downloader $effectiveTag" },
             notes = "",
             htmlUrl = "https://github.com/$repoSlug/releases/tag/$tagName",
             apkUrl = apkUrl,
             apkName = apkUrl?.substringAfterLast('/') ?: "YT-Downloader.apk",
             apkSizeBytes = 0L,
-            isNewerThanCurrent = VersionComparator.isRemoteNewer(currentVersion, tagName),
+            isNewerThanCurrent = VersionComparator.isRemoteNewer(currentVersion, effectiveTag),
         )
     }
 

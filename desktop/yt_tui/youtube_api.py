@@ -24,7 +24,7 @@ from yt_tui.presets import resolve_effective_proxy
 CHANNEL_SEARCH_PARAMS = "EgIQAg=="
 CHANNEL_SEARCH_SP = "EgIQAg%3D%3D"
 DEFAULT_CHANNEL_VIDEOS_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
-DEFAULT_DESKTOP_REPO_SLUG = "Pontropy/yt-downloader-desktop"
+DEFAULT_DESKTOP_REPO_SLUG = "Pontropy/yt-downloader"
 
 YOUTUBE_WEB_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

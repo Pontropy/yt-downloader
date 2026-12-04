@@ -1158,11 +1158,15 @@
     if (up.error) lines.push(`<span style="color:var(--warning)">${esc(up.error)}</span>`);
     if (up.info) {
       const info = up.info;
+      const dlLink = info.asset_url || info.html_url;
       lines.push(
         info.is_newer_than_current
           ? `<strong style="color:var(--success)">Доступна новая версия ${esc(info.tag_name)}</strong> (${esc(info.asset_name || "")})`
           : `Установлена актуальная версия (${esc(info.tag_name)}).`
       );
+      if (dlLink) {
+        lines.push(`<a href="${esc(dlLink)}" target="_blank" rel="noreferrer" style="color:var(--primary);text-decoration:underline">${info.asset_url ? `⬇ Скачать ${esc(info.asset_name || "обновление")}` : "Открыть страницу релиза"}</a>`);
+      }
       if (info.notes) lines.push(`<div class="ota-notes">${esc(info.notes)}</div>`);
     }
     box.innerHTML = lines.join("<br/>");

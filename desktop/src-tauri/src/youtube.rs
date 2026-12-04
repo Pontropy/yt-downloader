@@ -1087,6 +1087,7 @@ pub async fn check_latest_github_release(
     let web_url = format!("https://github.com/{repo_slug}/releases/latest");
     let resp = client.get(&web_url).send().await.map_err(|e| format!("GitHub check error: {e}"))?;
     let final_url = resp.url().to_string();
+    let page_html = resp.text().await.unwrap_or_default();
     let idx = final_url
         .to_ascii_lowercase()
         .find("/releases/tag/")
@@ -1097,15 +1098,45 @@ pub async fn check_latest_github_release(
         .unwrap_or("")
         .trim_matches('/')
         .to_string();
+
+    let title_re = Regex::new(r"(?is)<title>(.*?)</title>").unwrap();
+    let release_name = title_re
+        .captures(&page_html)
+        .map(|c| c[1].trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Release {tag}"));
+    let eff_tag = extract_platform_release_version("Desktop", &tag, &release_name, &page_html);
+
+    let mut asset_url: Option<String> = None;
+    let mut asset_name: Option<String> = None;
+    let assets_url = format!("https://github.com/{repo_slug}/releases/expanded_assets/{tag}");
+    if let Ok(ar) = client.get(&assets_url).send().await {
+        if ar.status().is_success() {
+            if let Ok(assets_html) = ar.text().await {
+                let exe_re = Regex::new(r#"(?i)href="([^"]+/releases/download/[^"]+\.exe)""#).unwrap();
+                if let Some(cap) = exe_re.captures(&assets_html) {
+                    let href = cap[1].trim();
+                    let full = if href.starts_with("http") {
+                        href.to_string()
+                    } else {
+                        format!("https://github.com{href}")
+                    };
+                    asset_name = full.rsplit('/').next().map(str::to_string);
+                    asset_url = Some(full);
+                }
+            }
+        }
+    }
+
     Ok(ReleaseUpdateInfo {
-        tag_name: tag.clone(),
-        release_name: format!("Release {tag}"),
+        tag_name: eff_tag.clone(),
+        release_name,
         notes: String::new(),
         html_url: final_url,
-        asset_url: None,
-        asset_name: None,
+        asset_url,
+        asset_name,
         asset_size_bytes: 0,
-        is_newer_than_current: is_remote_newer(current_version, &tag),
+        is_newer_than_current: is_remote_newer(current_version, &eff_tag),
     })
 }
 
@@ -1134,6 +1165,21 @@ mod tests {
         );
         assert_eq!(ext, "v1.0.0");
         assert!(!is_remote_newer("1.0.0", &ext));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access"]
+    async fn live_github_updater_smoke() {
+        let info = check_latest_github_release("1.0.0", DEFAULT_DESKTOP_REPO_SLUG, "auto")
+            .await
+            .expect("Failed to check Pontropy/yt-downloader release");
+        println!(
+            "[LIVE OTA] tag={} name='{}' asset={:?} url={:?} newer={}",
+            info.tag_name, info.release_name, info.asset_name, info.asset_url, info.is_newer_than_current
+        );
+        assert_eq!(info.tag_name, "v1.0.0");
+        assert_eq!(info.asset_name.as_deref(), Some("YT.Downloader.exe"));
+        assert!(!info.is_newer_than_current);
     }
 
     #[test]
