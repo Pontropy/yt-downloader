@@ -499,7 +499,20 @@ body::before {
 
 .mp-center { display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .mp-transport { display: flex; align-items: center; gap: 8px; }
-.mp-play-btn { border-radius: 999px; padding: 5px 14px; }
+.mp-play-btn { border-radius: 999px; padding: 5px 14px; min-width: 44px; }
+.mp-mode-btn {
+  position: relative; padding: 5px 8px; color: var(--muted); border-color: transparent;
+}
+.mp-mode-btn:hover:not(:disabled) { color: var(--text); background: var(--panel); border-color: var(--border); }
+.mp-mode-btn.active {
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 16%, var(--panel));
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+  box-shadow: 0 0 10px -2px var(--primary-glow);
+}
+.mp-repeat-one {
+  position: absolute; top: 1px; right: 2px; font-size: 9px; font-weight: 800; line-height: 1;
+}
 .mp-seek-row { display: flex; align-items: center; gap: 8px; width: 100%; }
 .mp-right { display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
 .mp-vol { width: 78px; accent-color: var(--primary); cursor: pointer; }
@@ -602,11 +615,15 @@ body::before {
 .player-speed { width: auto; padding: 4px 8px; font-size: 12px; }
 
 .q-icon-btn {
-  background: transparent; border: none; color: var(--muted); cursor: pointer;
+  background: transparent; border: 1px solid transparent; color: var(--muted); cursor: pointer;
   padding: 3px 6px; border-radius: 6px; font-size: 13px;
 }
 .q-icon-btn:hover { color: var(--text); background: var(--border); }
-.q-icon-btn.active { color: var(--primary); }
+.q-icon-btn.active {
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 14%, var(--panel));
+  border-color: color-mix(in srgb, var(--primary) 45%, transparent);
+}
 
 .toast-container { position: fixed; right: 16px; bottom: 84px; display: flex; flex-direction: column; gap: 8px; z-index: 95; pointer-events: none; }
 .toast {

@@ -313,11 +313,31 @@
         </div>
         <div class="mp-center">
           <div class="mp-transport">
-            <button id="mp-shuffle" class="q-icon-btn" type="button" title="Перемешать">🔀</button>
-            <button id="mp-prev" class="btn btn-ghost btn-mini" type="button" title="Назад">⏮</button>
+            <button id="mp-shuffle" class="btn btn-ghost btn-mini mp-mode-btn" type="button" title="Перемешать: выкл" aria-pressed="false">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line>
+                <polyline points="21 16 21 21 16 21"></polyline><line x1="15" y1="15" x2="21" y2="21"></line>
+                <line x1="4" y1="4" x2="9" y2="9"></line>
+              </svg>
+            </button>
+            <button id="mp-prev" class="btn btn-ghost btn-mini" type="button" title="Предыдущий трек">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"></path>
+              </svg>
+            </button>
             <button id="mp-play" class="btn btn-primary btn-mini mp-play-btn" type="button" title="Пуск / Пауза">▶</button>
-            <button id="mp-next" class="btn btn-ghost btn-mini" type="button" title="Вперёд">⏭</button>
-            <button id="mp-repeat" class="q-icon-btn" type="button" title="Повтор">🔁</button>
+            <button id="mp-next" class="btn btn-ghost btn-mini" type="button" title="Следующий трек">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M16 6h2v12h-2zm-10 12l8.5-6L6 6z"></path>
+              </svg>
+            </button>
+            <button id="mp-repeat" class="btn btn-ghost btn-mini mp-mode-btn" type="button" title="Повтор: выкл" aria-pressed="false">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                <polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+              </svg>
+              <span id="mp-repeat-one" class="mp-repeat-one hidden">1</span>
+            </button>
           </div>
           <div class="mp-seek-row">
             <span id="mp-cur-time" class="player-time">0:00</span>

@@ -77,6 +77,8 @@
   // Music Mini-Player + Web Audio EQ state
   let musicQueue = []; // array of track objects
   let musicIdx = -1;
+  let musicHistory = []; // navigation history for previous in shuffle/queue
+  let playReqSeq = 0; // sequence token to prevent async race on rapid next/prev
   let musicShuffle = false;
   let musicRepeat = "off"; // "off" | "all" | "one"
   let musicSeekDragging = false;
@@ -264,19 +266,59 @@
     }).join("");
   }
 
-  async function playMusicTrackAt(idx, customQueue = null) {
+  function updateMiniTransportState() {
+    const shBtn = el("mp-shuffle");
+    const rpBtn = el("mp-repeat");
+    const rpOne = el("mp-repeat-one");
+    const prevBtn = el("mp-prev");
+    const nextBtn = el("mp-next");
+    if (shBtn) {
+      shBtn.classList.toggle("active", musicShuffle);
+      shBtn.setAttribute("aria-pressed", musicShuffle ? "true" : "false");
+      shBtn.title = musicShuffle ? "Перемешать: вкл" : "Перемешать: выкл";
+    }
+    if (rpBtn) {
+      const rpActive = musicRepeat !== "off";
+      rpBtn.classList.toggle("active", rpActive);
+      rpBtn.setAttribute("aria-pressed", rpActive ? "true" : "false");
+      rpBtn.title = musicRepeat === "one" ? "Повтор: один трек" : musicRepeat === "all" ? "Повтор: вся очередь" : "Повтор: выкл";
+      if (rpOne) rpOne.classList.toggle("hidden", musicRepeat !== "one");
+    }
+    const hasQueue = musicQueue.length > 0;
+    const canAdvance = musicQueue.length > 1 || musicRepeat !== "off";
+    if (prevBtn) {
+      prevBtn.disabled = !hasQueue;
+      prevBtn.title = musicQueue.length > 1 ? "Предыдущий трек" : "Сначала";
+    }
+    if (nextBtn) {
+      nextBtn.disabled = !hasQueue || !canAdvance;
+      nextBtn.title = musicQueue.length > 1 ? "Следующий трек" : (musicRepeat !== "off" ? "Повторить трек" : "В очереди 1 трек");
+    }
+  }
+
+  async function playMusicTrackAt(idx, customQueue = null, recordHistory = true) {
     if (customQueue) {
       musicQueue = customQueue;
+      musicHistory = [];
     }
     if (idx < 0 || idx >= musicQueue.length) return;
+    if (recordHistory && !customQueue && musicIdx >= 0 && musicIdx !== idx) {
+      musicHistory.push(musicIdx);
+      if (musicHistory.length > 100) musicHistory.shift();
+    }
     musicIdx = idx;
+    const mySeq = ++playReqSeq;
     const tr = musicQueue[idx];
 
     el("music-miniplayer").classList.remove("hidden");
     el("mp-cover").src = tr.cover_url || tr.thumbnail_url || FALLBACK_AVATAR;
     el("mp-title").textContent = tr.title || "Без названия";
     el("mp-artist").textContent = `${tr.artist || "—"} ${tr.source ? "· " + tr.source.toUpperCase() : ""}`;
+    el("mp-seek").value = "0";
+    el("mp-cur-time").textContent = "0:00";
+    el("mp-dur-time").textContent = tr.duration_label || fmtTime(tr.duration_seconds || 0);
     updateMiniFavIcon();
+    updateMiniTransportState();
 
     ensureAudioGraph();
     if (audioCtx && audioCtx.state === "suspended") {
@@ -291,19 +333,25 @@
       el("mp-artist").textContent = "Подключение аудиопотока...";
       try {
         const res = await invoke("resolve_music_play_url", { track: tr });
+        if (mySeq !== playReqSeq) return;
         srcUrl = res.stream_url;
+        tr.stream_url = srcUrl;
         el("mp-artist").textContent = `${tr.artist || "—"} · ${String(res.resolved_source || tr.source).toUpperCase()}`;
       } catch (e) {
+        if (mySeq !== playReqSeq) return;
         el("mp-artist").textContent = `Ошибка: ${e}`;
         showToast(String(e), "error");
         return;
       }
     }
 
+    if (mySeq !== playReqSeq) return;
     aud.src = srcUrl;
     aud.volume = Number(el("mp-vol").value || 0.9);
     aud.playbackRate = Number(el("mp-speed").value || 1);
-    aud.play().catch((e) => showToast(`Ошибка воспроизведения: ${e}`, "error"));
+    aud.play().catch((e) => {
+      if (mySeq === playReqSeq) showToast(`Ошибка воспроизведения: ${e}`, "error");
+    });
     renderMusicSearch(state);
     renderMusicLibrary(state);
   }
@@ -319,14 +367,33 @@
     btn.disabled = !(tr && tr.path);
   }
 
+  function restartCurrentTrack() {
+    const aud = el("music-audio-el");
+    ensureAudioGraph();
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+    if (!aud.src && musicIdx >= 0) {
+      playMusicTrackAt(musicIdx, null, false);
+      return;
+    }
+    aud.currentTime = 0;
+    aud.play().catch(() => playMusicTrackAt(musicIdx, null, false));
+  }
+
   function playNextMusic(auto = false) {
     if (!musicQueue.length) return;
-    if (musicRepeat === "one" && auto) {
-      playMusicTrackAt(musicIdx);
+    if (musicRepeat === "one" && (auto || musicQueue.length === 1)) {
+      restartCurrentTrack();
+      return;
+    }
+    if (musicQueue.length === 1) {
+      if (musicRepeat === "all") restartCurrentTrack();
       return;
     }
     if (musicShuffle) {
-      const next = Math.floor(Math.random() * musicQueue.length);
+      let next = Math.floor(Math.random() * (musicQueue.length - 1));
+      if (next >= musicIdx) next += 1;
       playMusicTrackAt(next);
       return;
     }
@@ -340,12 +407,19 @@
   function playPrevMusic() {
     if (!musicQueue.length) return;
     const aud = el("music-audio-el");
-    if (aud.currentTime > 3) {
-      aud.currentTime = 0;
+    if (aud.currentTime > 3 || musicQueue.length === 1) {
+      restartCurrentTrack();
       return;
     }
+    if (musicHistory.length) {
+      const prev = musicHistory.pop();
+      if (prev >= 0 && prev < musicQueue.length) {
+        playMusicTrackAt(prev, null, false);
+        return;
+      }
+    }
     const prev = musicIdx - 1 >= 0 ? musicIdx - 1 : musicQueue.length - 1;
-    playMusicTrackAt(prev);
+    playMusicTrackAt(prev, null, false);
   }
 
   // ── Render Functions ───────────────────────────────────────────────────
@@ -1675,11 +1749,33 @@
     const aud = el("music-audio-el");
     el("mp-play").addEventListener("click", () => {
       ensureAudioGraph();
-      if (aud.paused) aud.play().catch(() => {}); else aud.pause();
+      if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+      if (!aud.src) {
+        if (musicQueue.length && musicIdx >= 0) playMusicTrackAt(musicIdx, null, false);
+        return;
+      }
+      if (aud.paused) {
+        aud.play().catch((e) => {
+          showToast(`Переподключение трека: ${e}`, "warning");
+          if (musicIdx >= 0 && musicQueue[musicIdx]) {
+            musicQueue[musicIdx].stream_url = null;
+            playMusicTrackAt(musicIdx, null, false);
+          }
+        });
+      } else {
+        aud.pause();
+      }
     });
     aud.addEventListener("play", () => { el("mp-play").textContent = "⏸"; });
     aud.addEventListener("pause", () => { el("mp-play").textContent = "▶"; });
     aud.addEventListener("ended", () => playNextMusic(true));
+    aud.addEventListener("error", () => {
+      if (!aud.src) return;
+      el("mp-play").textContent = "▶";
+      el("mp-artist").textContent = "Ошибка воспроизведения потока";
+    });
     aud.addEventListener("timeupdate", () => {
       if (musicSeekDragging || !aud.duration) return;
       el("mp-cur-time").textContent = fmtTime(aud.currentTime);
@@ -1698,13 +1794,13 @@
     el("mp-next").addEventListener("click", () => playNextMusic(false));
     el("mp-shuffle").addEventListener("click", () => {
       musicShuffle = !musicShuffle;
-      el("mp-shuffle").classList.toggle("active", musicShuffle);
+      updateMiniTransportState();
     });
     el("mp-repeat").addEventListener("click", () => {
       musicRepeat = musicRepeat === "off" ? "all" : musicRepeat === "all" ? "one" : "off";
-      el("mp-repeat").textContent = musicRepeat === "one" ? "🔂" : "🔁";
-      el("mp-repeat").classList.toggle("active", musicRepeat !== "off");
+      updateMiniTransportState();
     });
+    updateMiniTransportState();
     el("mp-fav").addEventListener("click", () => {
       const tr = musicQueue[musicIdx];
       if (tr && tr.path) call("toggle_music_favorite", { path: tr.path });
