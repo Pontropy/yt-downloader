@@ -248,7 +248,7 @@ pub fn get_ytdlp_preset_args(
             "--write-subs".into(),
             "--write-auto-subs".into(),
             "--sub-langs".into(),
-            "ru,en".into(),
+            subtitle_langs_for_audio(audio),
             "--convert-subs".into(),
             "srt".into(),
         ]);
@@ -257,6 +257,34 @@ pub fn get_ytdlp_preset_args(
         args.extend(["--sponsorblock-remove".into(), "sponsor".into()]);
     }
     Ok(args)
+}
+
+/// Builds the subtitle language selector prioritizing any explicit audio language before `ru,en`.
+pub fn subtitle_langs_for_audio(audio: &str) -> String {
+    let norm = normalize_audio_mode(Some(audio)).unwrap_or_else(|| AUDIO_ORIGINAL.to_string());
+    if norm != AUDIO_ORIGINAL && norm != AUDIO_RU && norm != "en" {
+        format!("{norm},ru,en")
+    } else {
+        "ru,en".to_string()
+    }
+}
+
+/// Builds standalone best-effort yt-dlp args for downloading subtitles without aborting video jobs on HTTP 429.
+pub fn get_ytdlp_subtitle_args(audio: &str) -> Vec<String> {
+    vec![
+        "--skip-download".into(),
+        "--ignore-errors".into(),
+        "--retries".into(),
+        "1".into(),
+        "--extractor-retries".into(),
+        "1".into(),
+        "--write-subs".into(),
+        "--write-auto-subs".into(),
+        "--sub-langs".into(),
+        subtitle_langs_for_audio(audio),
+        "--convert-subs".into(),
+        "srt".into(),
+    ]
 }
 
 pub fn normalize_proxy_setting(raw: Option<&str>) -> String {
@@ -495,5 +523,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn subtitle_args_are_isolated_and_ignore_errors() {
+        assert_eq!(subtitle_langs_for_audio("original"), "ru,en");
+        assert_eq!(subtitle_langs_for_audio("ru"), "ru,en");
+        assert_eq!(subtitle_langs_for_audio("es"), "es,ru,en");
+        let sub_args = get_ytdlp_subtitle_args("es");
+        assert!(sub_args.contains(&"--skip-download".to_string()));
+        assert!(sub_args.contains(&"--ignore-errors".to_string()));
+        assert!(sub_args.contains(&"es,ru,en".to_string()));
     }
 }

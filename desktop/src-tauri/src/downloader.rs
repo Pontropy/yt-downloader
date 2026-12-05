@@ -14,8 +14,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Notify;
 
 use crate::presets::{
-    build_http_client, format_audio_label, get_ytdlp_preset_args, is_audio_quality,
-    normalize_audio_mode, normalize_cookies_browser, normalize_cookies_file,
+    build_http_client, format_audio_label, get_ytdlp_preset_args, get_ytdlp_subtitle_args,
+    is_audio_quality, normalize_audio_mode, normalize_cookies_browser, normalize_cookies_file,
     quality_description, resolve_effective_proxy, AUDIO_ORIGINAL, AUDIO_RU, MUSIC_QUALITIES,
     QUALITY_1080P, QUALITY_1440P, QUALITY_2160P, QUALITY_360P, QUALITY_640X480, QUALITY_720P,
     QUALITY_MAX, VIDEO_QUALITIES,
@@ -170,6 +170,12 @@ pub fn format_probe_error_short(err_text: &str) -> String {
     {
         return "Ошибка сети/TLS — проверьте VPN или прокси в Настройках".into();
     }
+    if low.contains("429") || low.contains("too many requests") {
+        if low.contains("subtitle") {
+            return "YouTube ограничил скачивание субтитров (429) — попробуйте без субтитров или смените VPN".into();
+        }
+        return "YouTube временно ограничил запросы (HTTP 429) — подождите или смените VPN/прокси".into();
+    }
     if low.contains("video unavailable") || low.contains("private video") {
         return "Видео недоступно или скрыто автором".into();
     }
@@ -248,6 +254,9 @@ pub fn friendly_error_hint(err_text: &str) -> String {
     }
     if low.contains("drm") {
         return format!("{err_text} | Подсказка: этот трек защищён DRM на SoundCloud — скачайте его через YouTube Music");
+    }
+    if low.contains("429") || low.contains("too many requests") {
+        return format!("{err_text} | Подсказка: YouTube временно ограничил запросы (HTTP 429) — смените VPN/прокси или отключите субтитры");
     }
     err_text.to_string()
 }
@@ -714,6 +723,184 @@ fn find_unique_target(dest_dir: &Path, filename: &Path) -> PathBuf {
     candidate
 }
 
+fn subtitle_dest_filename(src_srt_name: &str, expected_src_stem: &str, dest_stem: &str) -> String {
+    if !expected_src_stem.is_empty() {
+        if let Some(suffix) = src_srt_name.strip_prefix(expected_src_stem) {
+            if !suffix.is_empty() {
+                return format!("{dest_stem}{suffix}");
+            }
+        }
+    }
+    if let Some(stem_no_srt) = src_srt_name
+        .strip_suffix(".srt")
+        .or_else(|| src_srt_name.strip_suffix(".SRT"))
+    {
+        if let Some((_, lang)) = stem_no_srt.rsplit_once('.') {
+            if !lang.is_empty()
+                && lang.len() <= 16
+                && lang
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return format!("{dest_stem}.{lang}.srt");
+            }
+        }
+    }
+    format!("{dest_stem}.srt")
+}
+
+fn move_srt_files_from_stage(
+    stage_dir: &Path,
+    expected_src_stem: &str,
+    target_dir: &Path,
+    dest_stem: &str,
+) -> Vec<String> {
+    let mut moved_labels = Vec::new();
+    let Ok(entries) = fs::read_dir(stage_dir) else {
+        return moved_labels;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let ep = entry.path();
+        let is_srt = ep
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("srt"))
+            .unwrap_or(false);
+        if !ep.is_file() || !is_srt {
+            continue;
+        }
+        let ep_name = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let out_name = subtitle_dest_filename(ep_name, expected_src_stem, dest_stem);
+        let srt_dest = target_dir.join(&out_name);
+        if fs::rename(&ep, &srt_dest)
+            .or_else(|_| fs::copy(&ep, &srt_dest).map(|_| ()))
+            .is_ok()
+        {
+            if let Some(suffix) = out_name.strip_prefix(dest_stem) {
+                moved_labels.push(suffix.trim_start_matches('.').to_string());
+            } else {
+                moved_labels.push(out_name);
+            }
+        }
+    }
+    moved_labels.sort();
+    moved_labels.dedup();
+    moved_labels
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_subtitles_best_effort<F>(
+    url: &str,
+    audio: &str,
+    template: &str,
+    stage_dir: &Path,
+    target_dir: &Path,
+    expected_src_stem: &str,
+    dest_stem: &str,
+    proxy_setting: &str,
+    cookies_browser: &str,
+    cookies_file: Option<&str>,
+    cancel_notify: &Arc<Notify>,
+    is_cancelled_flag: &Arc<std::sync::atomic::AtomicBool>,
+    emit: &mut F,
+) where
+    F: FnMut(DownloadProgressEvent) + Send,
+{
+    let sub_stage = stage_dir.join("_subs");
+    if fs::create_dir_all(&sub_stage).is_err() {
+        return;
+    }
+
+    let mut args = vec![
+        "--newline".into(),
+        "--no-playlist".into(),
+        "--no-warnings".into(),
+        "--no-check-certificates".into(),
+        "-P".into(),
+        sub_stage.to_string_lossy().to_string(),
+        "-o".into(),
+        template.to_string(),
+    ];
+    append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
+    args.extend(get_ytdlp_subtitle_args(audio));
+    args.push(url.to_string());
+
+    let bin = find_ytdlp_bin();
+    let mut cmd = tokio::process::Command::new(&bin);
+    configure_hidden_tokio_command(&mut cmd);
+    cmd.args(&args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+
+    let Ok(mut child) = cmd.spawn() else {
+        let _ = fs::remove_dir_all(&sub_stage);
+        return;
+    };
+
+    let stderr_handle = child.stderr.take().map(|err| {
+        tokio::spawn(async move {
+            let mut saw_429 = false;
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains("429") || line.to_ascii_lowercase().contains("too many requests") {
+                    saw_429 = true;
+                }
+            }
+            saw_429
+        })
+    });
+
+    let wait_res = tokio::select! {
+        _ = cancel_notify.notified(), if !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) => {
+            let _ = child.kill().await;
+            None
+        }
+        res = tokio::time::timeout(Duration::from_secs(45), child.wait()) => Some(res),
+    };
+
+    if matches!(wait_res, Some(Err(_))) {
+        let _ = child.kill().await;
+    }
+
+    let saw_429 = match stderr_handle {
+        Some(h) => h.await.unwrap_or(false),
+        None => false,
+    };
+
+    if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = fs::remove_dir_all(&sub_stage);
+        return;
+    }
+
+    let saved = move_srt_files_from_stage(&sub_stage, expected_src_stem, target_dir, dest_stem);
+    let _ = fs::remove_dir_all(&sub_stage);
+
+    if !saved.is_empty() && saw_429 {
+        emit(DownloadProgressEvent::Log {
+            text: format!(
+                "Видео сохранено; скачаны доступные субтитры ({}), часть языков отклонена YouTube (HTTP 429)",
+                saved.join(", ")
+            ),
+            level: "warn".into(),
+        });
+    } else if !saved.is_empty() {
+        emit(DownloadProgressEvent::Log {
+            text: format!("Субтитры сохранены: {}", saved.join(", ")),
+            level: "info".into(),
+        });
+    } else if saw_429 {
+        emit(DownloadProgressEvent::Log {
+            text: "Видео сохранено, но YouTube отклонил субтитры (HTTP 429)".into(),
+            level: "warn".into(),
+        });
+    } else {
+        emit(DownloadProgressEvent::Log {
+            text: "Видео сохранено (подходящие субтитры ru/en не найдены)".into(),
+            level: "info".into(),
+        });
+    }
+}
+
 pub async fn run_download_task<F>(
     item: QueueItem,
     proxy_setting: String,
@@ -738,10 +925,11 @@ pub async fn run_download_task<F>(
         return;
     }
 
+    // Keep subtitle retrieval isolated in a non-fatal pass so YouTube HTTP 429 on subtitles never aborts video downloads.
     let preset_args = match get_ytdlp_preset_args(
         &item.quality,
         &item.audio,
-        item.download_subtitles,
+        false,
         item.sponsorblock,
     ) {
         Ok(a) => a,
@@ -771,7 +959,7 @@ pub async fn run_download_task<F>(
         "-P".into(),
         stage_dir.to_string_lossy().to_string(),
         "-o".into(),
-        template,
+        template.clone(),
         "--progress-template".into(),
         format!(
             "download:{PROGRESS_PREFIX}%(progress.downloaded_bytes|0)s|%(progress.total_bytes|progress.total_bytes_estimate|0)s|%(progress._percent_str|N/A)s|%(progress.speed|NA)s|%(progress.eta|NA)s"
@@ -990,20 +1178,35 @@ pub async fn run_download_task<F>(
         if src_main.is_file() {
             let dest = find_unique_target(&target_dir, &src_main);
             if fs::rename(&src_main, &dest).or_else(|_| fs::copy(&src_main, &dest).map(|_| ())).is_ok() {
-                // Move matching .srt subtitle files if any
+                let src_stem = src_main.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 if let Some(dest_stem) = dest.file_stem().and_then(|s| s.to_str()) {
-                    if let Ok(entries) = fs::read_dir(&stage_dir) {
-                        for entry in entries.filter_map(Result::ok) {
-                            let ep = entry.path();
-                            if ep.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("srt")).unwrap_or(false) {
-                                let ep_name = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                                // e.g. title.ru.srt -> dest_stem.ru.srt
-                                let src_stem = src_main.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                                let suffix = ep_name.strip_prefix(src_stem).unwrap_or(".srt");
-                                let srt_dest = target_dir.join(format!("{dest_stem}{suffix}"));
-                                let _ = fs::rename(&ep, &srt_dest).or_else(|_| fs::copy(&ep, &srt_dest).map(|_| ()));
-                            }
-                        }
+                    let _ = move_srt_files_from_stage(&stage_dir, src_stem, &target_dir, dest_stem);
+                    if item.download_subtitles
+                        && !is_audio_quality(&item.quality)
+                        && !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        emit(DownloadProgressEvent::Progress {
+                            percent: Some(99.0),
+                            speed: String::new(),
+                            eta: String::new(),
+                            stage_label: "Субтитры (.srt)...".into(),
+                        });
+                        download_subtitles_best_effort(
+                            &item.url,
+                            &item.audio,
+                            &template,
+                            &stage_dir,
+                            &target_dir,
+                            src_stem,
+                            dest_stem,
+                            &proxy_setting,
+                            &cookies_browser,
+                            cookies_file.as_deref(),
+                            &cancel_notify,
+                            &is_cancelled_flag,
+                            &mut emit,
+                        )
+                        .await;
                     }
                 }
                 if is_audio_quality(&item.quality) {
@@ -1092,6 +1295,61 @@ mod tests {
         let summary = format_ytdlp_error_lines(&captured);
         assert!(summary.contains("SyntaxError:"));
         assert!(!summary.contains("[PYI-30188:ERROR]"));
+        let hint429 = friendly_error_hint("ERROR: Unable to download video subtitles for 'ru': HTTP Error 429: Too Many Requests");
+        assert!(hint429.contains("429"));
+        assert_eq!(
+            subtitle_dest_filename("A Video [id].ru.srt", "A Video [id]", "A Video (1)"),
+            "A Video (1).ru.srt"
+        );
+        assert_eq!(
+            subtitle_dest_filename("Different Title [xyz].en.srt", "A Video", "A Video"),
+            "A Video.en.srt"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access"]
+    async fn live_subtitles_best_effort_survives_429() {
+        let base = std::env::temp_dir().join(format!("yt_sub_e2e_{}", uuid::Uuid::new_v4()));
+        let stage = base.join("stage");
+        let target = base.join("Макс MP4");
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let cancel_notify = Arc::new(Notify::new());
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut logs = Vec::new();
+        let mut emit = |ev: DownloadProgressEvent| {
+            if let DownloadProgressEvent::Log { text, level } = ev {
+                logs.push(format!("[{level}] {text}"));
+            }
+        };
+
+        download_subtitles_best_effort(
+            "https://www.youtube.com/watch?v=347W0EMSBJs",
+            AUDIO_ORIGINAL,
+            "%(title).180B.%(ext)s",
+            &stage,
+            &target,
+            "A Proper F-You to Sam Altman",
+            "A Proper F-You to Sam Altman",
+            "auto",
+            "firefox",
+            None,
+            &cancel_notify,
+            &cancel_flag,
+            &mut emit,
+        )
+        .await;
+
+        println!("[LIVE SUBS] target_files={:?} logs={logs:?}", fs::read_dir(&target).unwrap().filter_map(Result::ok).map(|e| e.file_name()).collect::<Vec<_>>());
+        assert!(!logs.is_empty(), "Expected subtitle log feedback");
+        let has_srt = fs::read_dir(&target)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("srt"));
+        assert!(has_srt, "Expected fallback English .srt even when RU subtitle hits 429: logs={logs:?}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

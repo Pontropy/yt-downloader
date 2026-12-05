@@ -8,7 +8,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/Pontropy/yt-downloader?style=for-the-badge&logo=github&color=10B981&labelColor=18181b)](https://github.com/Pontropy/yt-downloader/releases/latest)
 [![Android](https://img.shields.io/badge/Android-v0.4.0-0ea5e9?style=for-the-badge&logo=android&logoColor=white&labelColor=18181b)](https://github.com/Pontropy/yt-downloader/releases/latest)
-[![Windows](https://img.shields.io/badge/Windows-v1.0.1%20Rust-f97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=18181b)](https://github.com/Pontropy/yt-downloader/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-v1.0.2%20Rust-f97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=18181b)](https://github.com/Pontropy/yt-downloader/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge&color=22c55e&labelColor=18181b)](LICENSE)
 
 <br/>
@@ -77,7 +77,7 @@ Pre-built standalone binaries are available on the unified **[Releases](https://
 | Platform | Version | Package | Notes | Download |
 | :--- | :--- | :--- | :--- | :--- |
 | **Android (8.0+)** | `v0.4.0` | `YT-Downloader.apk` | Universal APK (`arm64-v8a` / `armeabi-v7a` / `x86_64`) with embedded `yt-dlp` + `ffmpeg` | [**Download APK**](https://github.com/Pontropy/yt-downloader/releases/latest) |
-| **Windows (10/11 x64)** | `v1.0.1` | `YT.Downloader.exe` | Single portable Rust/Tauri executable with bundled `yt-dlp`, `ffmpeg`, `ffprobe`, and `QuickJS` | [**Download EXE**](https://github.com/Pontropy/yt-downloader/releases/latest) |
+| **Windows (10/11 x64)** | `v1.0.2` | `YT.Downloader.exe` | Single portable Rust/Tauri executable with bundled `yt-dlp`, `ffmpeg`, `ffprobe`, and `QuickJS` | [**Download EXE**](https://github.com/Pontropy/yt-downloader/releases/latest) |
 
 > [!NOTE]
 > - **Android**: Allow *"Install unknown apps"* when installing the APK manually.
