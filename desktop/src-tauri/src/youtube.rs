@@ -1179,14 +1179,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live internet access"]
     async fn live_github_updater_smoke() {
-        let info = check_latest_github_release("1.0.3", DEFAULT_DESKTOP_REPO_SLUG, "auto")
+        let info = check_latest_github_release("1.0.4", DEFAULT_DESKTOP_REPO_SLUG, "auto")
             .await
             .expect("Failed to check Pontropy/yt-downloader release");
         println!(
             "[LIVE OTA] tag={} name='{}' asset={:?} url={:?} newer={}",
             info.tag_name, info.release_name, info.asset_name, info.asset_url, info.is_newer_than_current
         );
-        assert_eq!(info.tag_name, "v1.0.3");
+        assert_eq!(info.tag_name, "v1.0.4");
         assert_eq!(info.asset_name.as_deref(), Some("YT.Downloader.exe"));
         assert!(!info.is_newer_than_current);
     }

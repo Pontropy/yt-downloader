@@ -28,6 +28,13 @@
     <!-- Dependency warning banner -->
     <div id="dep-banner" class="dep-banner hidden"></div>
 
+    <!-- App update ready banner -->
+    <div id="update-ready-banner" class="update-banner hidden">
+      <span id="update-banner-text">🚀 Обновление скачано и готово к установке</span>
+      <div class="spacer"></div>
+      <button id="btn-banner-apply-update" class="btn btn-success btn-mini" type="button">🔄 Перезапустить и обновить</button>
+    </div>
+
     <!-- Two Main Clickable Section Switcher Cards (Video vs Music) -->
     <section class="section-switcher-grid">
       <button id="section-btn-video" class="card section-switch-card active" type="button" data-section="video">
@@ -549,6 +556,7 @@
                 <button id="btn-check-updates" class="btn btn-accent-outline btn-mini" type="button">Проверить релиз</button>
               </div>
             </div>
+            <label class="switch-row"><span>Автоматически проверять и скачивать обновления</span><input id="cfg-auto-update" type="checkbox" /></label>
             <div id="ota-status-box" class="ota-status-box hidden"></div>
           </div>
 
@@ -711,6 +719,26 @@
         <div class="spacer"></div>
         <button id="btn-probe-cancel" class="btn btn-ghost" type="button">Отмена</button>
         <button id="btn-probe-confirm" class="btn btn-success" type="button">⬇ Скачать</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- App Update Restart Confirmation Modal -->
+  <div id="update-prompt-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="update-prompt-title" class="modal-title">🚀 Обновление загружено</h2>
+        <button id="update-prompt-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <div id="update-prompt-body" class="ota-prompt-body">
+        Новая версия скачана и проверена. Перезапустить приложение для применения обновления?
+      </div>
+      <div id="update-prompt-warn" class="modal-error hidden"></div>
+      <div id="update-prompt-notes" class="ota-notes hidden"></div>
+      <div class="modal-actions">
+        <div class="spacer"></div>
+        <button id="btn-update-later" class="btn btn-ghost" type="button">Позже</button>
+        <button id="btn-update-restart" class="btn btn-success" type="button">🔄 Перезапустить и обновить</button>
       </div>
     </div>
   </div>

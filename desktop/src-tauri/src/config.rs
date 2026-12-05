@@ -173,6 +173,8 @@ pub struct AppConfig {
     pub eq_bands: Vec<f32>,
     #[serde(default = "default_music_volume")]
     pub music_volume: f32,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
 
 impl Default for AppConfig {
@@ -205,6 +207,7 @@ impl Default for AppConfig {
             eq_preset: "normal".to_string(),
             eq_bands: vec![0.0; 10],
             music_volume: 0.9,
+            auto_update: true,
         }
     }
 }
@@ -337,6 +340,7 @@ impl AppConfig {
             },
             eq_bands,
             music_volume: self.music_volume.clamp(0.0, 1.0),
+            auto_update: self.auto_update,
         }
     }
 }
@@ -523,6 +527,7 @@ mod tests {
         assert_eq!(cfg.video_formats, vec![QUALITY_MAX.to_string()]);
         assert_eq!(cfg.max_concurrent, 1);
         assert!(cfg.sponsorblock_enabled);
+        assert!(cfg.auto_update);
         assert_eq!(cfg.default_music_format, "audio_mp3");
     }
 

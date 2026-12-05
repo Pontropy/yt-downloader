@@ -10,6 +10,7 @@ mod runtime_bundle;
 mod soundcloud;
 mod spotify;
 mod state;
+mod updater;
 mod youtube;
 
 fn main() {
@@ -76,6 +77,9 @@ fn main() {
             state::delete_library_file,
             state::save_eq_state,
             state::check_github_updates,
+            state::download_github_update,
+            state::apply_downloaded_update,
+            state::dismiss_update_prompt,
             state::update_ytdlp_now,
         ])
         .run(tauri::generate_context!())

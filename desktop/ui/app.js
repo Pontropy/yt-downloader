@@ -1217,33 +1217,126 @@
     }
   }
 
+  function formatBytesMb(bytes) {
+    if (!bytes || bytes <= 0) return "";
+    const mb = bytes / (1024 * 1024);
+    return mb >= 100 ? `${mb.toFixed(0)} МБ` : `${mb.toFixed(1)} МБ`;
+  }
+
   function renderUpdatesStatus(s) {
     const up = s.updates || {};
+    const banner = el("update-ready-banner");
+    const promptBd = el("update-prompt-backdrop");
+    const playerOpen = Boolean(s.player && s.player.open);
+
+    const readyVer = up.ready_version || "";
+    const showBanner = Boolean(readyVer && !up.applying && !up.restart_prompt_open);
+    banner.classList.toggle("hidden", !showBanner);
+    if (showBanner) {
+      el("update-banner-text").textContent = `🚀 Обновление ${readyVer} скачано и готово к установке`;
+    }
+
+    const showPrompt = Boolean(readyVer && up.restart_prompt_open && !up.applying && !playerOpen);
+    promptBd.classList.toggle("hidden", !showPrompt);
+    promptBd.setAttribute("aria-hidden", showPrompt ? "false" : "true");
+    if (showPrompt) {
+      el("update-prompt-title").textContent = `🚀 Обновление ${readyVer} загружено`;
+      el("update-prompt-body").textContent = `Новая версия ${readyVer} скачана и проверена. Перезапустить YT Downloader для применения обновления?`;
+      const warnEl = el("update-prompt-warn");
+      if (s.downloading) {
+        warnEl.textContent = "Сейчас выполняется загрузка в очереди — перезапуск прервёт активные задачи. Можно нажать «Позже» и обновиться после завершения.";
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.classList.add("hidden");
+      }
+      const notesEl = el("update-prompt-notes");
+      if (up.info && up.info.notes) {
+        notesEl.textContent = up.info.notes;
+        notesEl.classList.remove("hidden");
+      } else {
+        notesEl.classList.add("hidden");
+      }
+    }
+
+    const btnCheck = el("btn-check-updates");
+    if (btnCheck) {
+      btnCheck.disabled = Boolean(up.checking || up.downloading || up.applying);
+    }
+
     const box = el("ota-status-box");
-    if (!up.checking && !up.updating_ytdlp && !up.info && !up.error && !up.ytdlp_message) {
+    const hasContent = Boolean(
+      up.checking ||
+      up.downloading ||
+      up.applying ||
+      up.ready_version ||
+      up.updating_ytdlp ||
+      up.info ||
+      up.error ||
+      up.ytdlp_message
+    );
+    if (!hasContent) {
       box.classList.add("hidden");
       return;
     }
     box.classList.remove("hidden");
-    let lines = [];
-    if (up.checking) lines.push("Проверка релиза на GitHub...");
-    if (up.updating_ytdlp) lines.push("Обновление встроенного yt-dlp.exe...");
-    if (up.ytdlp_message) lines.push(`yt-dlp: ${esc(up.ytdlp_message)}`);
-    if (up.error) lines.push(`<span style="color:var(--warning)">${esc(up.error)}</span>`);
-    if (up.info) {
-      const info = up.info;
-      const dlLink = info.asset_url || info.html_url;
-      lines.push(
-        info.is_newer_than_current
-          ? `<strong style="color:var(--success)">Доступна новая версия ${esc(info.tag_name)}</strong> (${esc(info.asset_name || "")})`
-          : `Установлена актуальная версия (${esc(info.tag_name)}).`
-      );
-      if (dlLink) {
-        lines.push(`<a href="${esc(dlLink)}" target="_blank" rel="noreferrer" style="color:var(--primary);text-decoration:underline">${info.asset_url ? `⬇ Скачать ${esc(info.asset_name || "обновление")}` : "Открыть страницу релиза"}</a>`);
-      }
-      if (info.notes) lines.push(`<div class="ota-notes">${esc(info.notes)}</div>`);
+
+    const parts = [];
+    if (up.applying) {
+      parts.push("⏳ Закрытие клиента и применение обновления...");
+    } else if (up.checking) {
+      parts.push("🔍 Проверка релиза на GitHub...");
     }
-    box.innerHTML = lines.join("<br/>");
+
+    if (up.downloading) {
+      const pct = Math.max(0, Math.min(100, Number(up.download_percent || 0)));
+      const dlMb = formatBytesMb(up.downloaded_bytes);
+      const totMb = formatBytesMb(up.total_bytes || (up.info && up.info.asset_size_bytes));
+      const sizeStr = totMb ? `${dlMb || "0 МБ"} / ${totMb}` : (dlMb || "загрузка...");
+      const verTag = (up.info && up.info.tag_name) ? ` ${esc(up.info.tag_name)}` : "";
+      parts.push(`<div><strong>⬇ Скачивание обновления${verTag}...</strong></div>`);
+      parts.push(
+        `<div class="ota-progress-wrap">` +
+          `<div class="ota-progress-head"><span>${Math.round(pct)}%</span><span>${esc(sizeStr)}</span></div>` +
+          `<div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>` +
+        `</div>`
+      );
+    } else if (up.ready_version && !up.applying) {
+      parts.push(`<div><strong style="color:var(--success)">✓ Обновление ${esc(up.ready_version)} скачано и готово к установке</strong></div>`);
+      parts.push(
+        `<div class="ota-actions-row">` +
+          `<button id="btn-apply-update-settings" class="btn btn-success btn-mini" type="button">🔄 Перезапустить и обновить</button>` +
+        `</div>`
+      );
+    } else if (up.info) {
+      const info = up.info;
+      const sizeLabel = formatBytesMb(info.asset_size_bytes);
+      if (info.is_newer_than_current) {
+        parts.push(
+          `<div><strong style="color:var(--success)">Доступна новая версия ${esc(info.tag_name)}</strong>` +
+          `${info.asset_name ? ` (${esc(info.asset_name)}${sizeLabel ? ` · ${sizeLabel}` : ""})` : ""}</div>`
+        );
+        if (info.asset_url) {
+          parts.push(
+            `<div class="ota-actions-row">` +
+              `<button id="btn-download-update" class="btn btn-primary btn-mini" type="button">⬇ Скачать обновление${sizeLabel ? ` (${sizeLabel})` : ""}</button>` +
+            `</div>`
+          );
+        } else {
+          parts.push(`<div class="muted-note">В релизе ещё нет готового .exe файла.</div>`);
+        }
+      } else {
+        parts.push(`<div>Установлена актуальная версия (${esc(info.tag_name)}).</div>`);
+      }
+      if (info.notes) {
+        parts.push(`<div class="ota-notes">${esc(info.notes)}</div>`);
+      }
+    }
+
+    if (up.updating_ytdlp) parts.push("<div>Обновление встроенного yt-dlp.exe...</div>");
+    if (up.ytdlp_message) parts.push(`<div>yt-dlp: ${esc(up.ytdlp_message)}</div>`);
+    if (up.error) parts.push(`<div style="color:var(--warning)">${esc(up.error)}</div>`);
+
+    box.innerHTML = parts.join("");
   }
 
   function parseSrtToCues(srtText) {
@@ -1338,6 +1431,7 @@
     el("cfg-auto-check-subs").checked = Boolean(cfg.auto_check_subscriptions);
     el("cfg-sub-interval").value = String(cfg.auto_check_interval_hours || 12);
     el("cfg-auto-dl-subs").checked = Boolean(cfg.auto_download_subscriptions);
+    el("cfg-auto-update").checked = cfg.auto_update !== false;
     el("cfg-path-hint").textContent = `Конфиг: ${state.config_path}`;
     el("settings-backdrop").classList.remove("hidden");
   }
@@ -1938,6 +2032,17 @@
     el("btn-check-subs-settings").addEventListener("click", () => invoke("check_subscriptions_now"));
     el("btn-update-ytdlp").addEventListener("click", () => invoke("update_ytdlp_now"));
     el("btn-check-updates").addEventListener("click", () => invoke("check_github_updates"));
+    el("ota-status-box").addEventListener("click", (e) => {
+      if (e.target.closest("#btn-download-update")) {
+        void call("download_github_update");
+      } else if (e.target.closest("#btn-apply-update-settings")) {
+        void call("apply_downloaded_update");
+      }
+    });
+    el("btn-banner-apply-update").addEventListener("click", () => call("apply_downloaded_update"));
+    el("btn-update-restart").addEventListener("click", () => call("apply_downloaded_update"));
+    el("btn-update-later").addEventListener("click", () => invoke("dismiss_update_prompt"));
+    el("update-prompt-close-x").addEventListener("click", () => invoke("dismiss_update_prompt"));
     // Pre-Download Music Source Picker Modal
     el("probe-close-x").addEventListener("click", () => invoke("close_music_probe"));
     el("btn-probe-cancel").addEventListener("click", () => invoke("close_music_probe"));
@@ -1997,6 +2102,7 @@
           auto_check_subscriptions: el("cfg-auto-check-subs").checked,
           auto_check_interval_hours: Number(el("cfg-sub-interval").value),
           auto_download_subscriptions: el("cfg-auto-dl-subs").checked,
+          auto_update: el("cfg-auto-update").checked,
         },
       });
       el("settings-backdrop").classList.add("hidden");
@@ -2059,6 +2165,7 @@
     // Global keyboard shortcuts
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (!el("update-prompt-backdrop").classList.contains("hidden")) return void invoke("dismiss_update_prompt");
         if (!el("player-backdrop").classList.contains("hidden")) return void invoke("close_online_player");
         if (!el("eq-backdrop").classList.contains("hidden")) return void el("eq-backdrop").classList.add("hidden");
         if (!el("edit-track-backdrop").classList.contains("hidden")) return void el("edit-track-backdrop").classList.add("hidden");

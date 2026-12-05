@@ -1,6 +1,6 @@
 [package]
 name = "yt-downloader"
-version = "1.0.3"
+version = "1.0.4"
 description = "YT Downloader — Desktop YouTube & Music Studio (YouTube, YT Music, SoundCloud, Spotify)"
 authors = ["Pontropy"]
 license = "MIT"

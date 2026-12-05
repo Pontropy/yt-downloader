@@ -34,6 +34,11 @@ use crate::spotify::{
     fetch_spotify_collection, parse_spotify_target, resolve_matching_audio_source,
     search_spotify_catalog, SpotifyCollection,
 };
+use crate::updater::{
+    cleanup_update_dir, download_release_exe, is_cached_update_valid,
+    spawn_self_update_helper_in_dir, staged_exe_path, updates_staging_dir,
+    validate_pe_executable, MIN_VALID_EXE_BYTES,
+};
 use crate::youtube::{
     check_latest_github_release, fetch_channel_popular, fetch_channel_profile,
     find_new_videos_since, resolve_online_streams, search_ytmusic, search_youtube_authors,
@@ -170,6 +175,15 @@ pub struct PlayerModalState {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct UpdatesState {
     pub checking: bool,
+    pub downloading: bool,
+    pub download_percent: f32,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub ready_version: Option<String>,
+    pub staged_path: Option<String>,
+    pub restart_prompt_open: bool,
+    pub applying: bool,
+    pub auto_triggered: bool,
     pub updating_ytdlp: bool,
     pub info: Option<ReleaseUpdateInfo>,
     pub error: Option<String>,
@@ -480,6 +494,7 @@ impl SharedBackend {
 
         backend.spawn_queue_dispatcher();
         backend.spawn_subscription_scheduler();
+        backend.spawn_auto_update_checker();
         Ok(backend)
     }
 
@@ -908,8 +923,12 @@ pub async fn save_settings(
     if let Some(v) = payload.get("auto_check_interval_hours").and_then(|x| x.as_u64()) {
         st.config.auto_check_interval_hours = if v == 24 { 24 } else { 12 };
     }
+    let old_auto_update = st.config.auto_update;
     if let Some(v) = payload.get("auto_download_subscriptions").and_then(|x| x.as_bool()) {
         st.config.auto_download_subscriptions = v;
+    }
+    if let Some(v) = payload.get("auto_update").and_then(|x| x.as_bool()) {
+        st.config.auto_update = v;
     }
     st.config = st.config.normalized();
     if let Ok(mut pg) = state.proxy_shared.write() {
@@ -921,8 +940,22 @@ pub async fn save_settings(
     let (md, _) = resolve_music_dir(&st.config);
     st.music_library = scan_music_library(&md, &state.media_server);
     st.video_library = scan_video_library(&vd, &state.media_server);
+    let should_kick_auto_update = !old_auto_update
+        && st.config.auto_update
+        && !st.updates.checking
+        && !st.updates.downloading
+        && st.updates.ready_version.is_none();
     st.notify("Настройки сохранены", "success");
-    Ok(st.snapshot())
+    let snap = st.snapshot();
+    drop(st);
+
+    if should_kick_auto_update {
+        let backend = state.inner().clone();
+        tokio::spawn(async move {
+            backend.check_and_auto_download(true).await;
+        });
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -2251,30 +2284,341 @@ pub async fn save_eq_state(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn check_github_updates(state: State<'_, SharedBackend>) -> Result<(), String> {
-    let proxy = {
-        let mut st = state.inner.lock().await;
-        st.updates.checking = true;
-        st.updates.error = None;
-        st.bump();
-        st.config.proxy.clone()
-    };
-    let backend = state.inner().clone();
-    tokio::spawn(async move {
+impl SharedBackend {
+    pub async fn run_release_check(&self, quiet: bool) -> Result<ReleaseUpdateInfo, String> {
+        let proxy = {
+            let mut st = self.inner.lock().await;
+            st.updates.checking = true;
+            st.updates.auto_triggered = quiet;
+            if !quiet {
+                st.updates.error = None;
+            }
+            st.bump();
+            st.config.proxy.clone()
+        };
+
         let res = check_latest_github_release(
             env!("CARGO_PKG_VERSION"),
             DEFAULT_DESKTOP_REPO_SLUG,
             &proxy,
         )
         .await;
-        let mut st = backend.inner.lock().await;
+
+        let mut st = self.inner.lock().await;
         st.updates.checking = false;
         match res {
-            Ok(info) => st.updates.info = Some(info),
-            Err(e) => st.updates.error = Some(e),
+            Ok(info) => {
+                st.updates.error = None;
+                if info.is_newer_than_current {
+                    let staged = staged_exe_path(&updates_staging_dir(), &info.tag_name);
+                    if is_cached_update_valid(&staged, Some(info.asset_size_bytes), MIN_VALID_EXE_BYTES) {
+                        let size = std::fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
+                        st.updates.ready_version = Some(info.tag_name.clone());
+                        st.updates.staged_path = Some(staged.to_string_lossy().to_string());
+                        st.updates.download_percent = 100.0;
+                        st.updates.downloaded_bytes = size;
+                        st.updates.total_bytes = size;
+                        if quiet {
+                            st.updates.restart_prompt_open = true;
+                            st.notify(
+                                format!("Обновление {} готово к установке", info.tag_name),
+                                "success",
+                            );
+                        }
+                    } else if st.updates.ready_version.as_deref() == Some(info.tag_name.as_str()) {
+                        st.updates.ready_version = None;
+                        st.updates.staged_path = None;
+                    }
+                } else {
+                    st.updates.ready_version = None;
+                    st.updates.staged_path = None;
+                    st.updates.restart_prompt_open = false;
+                }
+                st.updates.info = Some(info.clone());
+                st.bump();
+                Ok(info)
+            }
+            Err(e) => {
+                if !quiet {
+                    st.updates.error = Some(e.clone());
+                }
+                st.bump();
+                Err(e)
+            }
         }
+    }
+
+    pub async fn download_update_internal(&self, quiet_auto: bool) {
+        let (existing_info, proxy) = {
+            let mut st = self.inner.lock().await;
+            if st.updates.downloading || st.updates.applying {
+                return;
+            }
+            st.updates.downloading = true;
+            st.updates.auto_triggered = quiet_auto;
+            st.updates.error = None;
+            st.updates.download_percent = 0.0;
+            st.updates.downloaded_bytes = 0;
+            st.updates.total_bytes = st
+                .updates
+                .info
+                .as_ref()
+                .map(|i| i.asset_size_bytes)
+                .unwrap_or(0);
+            st.bump();
+            (st.updates.info.clone(), st.config.proxy.clone())
+        };
+
+        let info = match existing_info {
+            Some(i) => i,
+            None => match check_latest_github_release(
+                env!("CARGO_PKG_VERSION"),
+                DEFAULT_DESKTOP_REPO_SLUG,
+                &proxy,
+            )
+            .await
+            {
+                Ok(i) => {
+                    let mut st = self.inner.lock().await;
+                    st.updates.info = Some(i.clone());
+                    st.bump();
+                    i
+                }
+                Err(e) => {
+                    let mut st = self.inner.lock().await;
+                    st.updates.downloading = false;
+                    if !quiet_auto {
+                        st.updates.error = Some(e.clone());
+                        st.notify(e, "error");
+                    } else {
+                        st.bump();
+                    }
+                    return;
+                }
+            },
+        };
+
+        if !info.is_newer_than_current {
+            let mut st = self.inner.lock().await;
+            st.updates.downloading = false;
+            st.updates.download_percent = 0.0;
+            if !quiet_auto {
+                st.notify("Установлена актуальная версия.", "info");
+            } else {
+                st.bump();
+            }
+            return;
+        }
+
+        let Some(asset_url) = info.asset_url.clone() else {
+            let mut st = self.inner.lock().await;
+            st.updates.downloading = false;
+            if !quiet_auto {
+                let msg = "В релизе на GitHub не найден файл YT.Downloader.exe.".to_string();
+                st.updates.error = Some(msg.clone());
+                st.notify(msg, "warning");
+            } else {
+                st.bump();
+            }
+            return;
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+        let prog_backend = self.clone();
+        let prog_task = tokio::spawn(async move {
+            while let Some((dl, total)) = rx.recv().await {
+                let mut st = prog_backend.inner.lock().await;
+                if !st.updates.downloading {
+                    continue;
+                }
+                st.updates.downloaded_bytes = dl;
+                if total > 0 {
+                    st.updates.total_bytes = total;
+                    st.updates.download_percent = ((dl as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                }
+                st.bump();
+            }
+        });
+
+        let res = download_release_exe(
+            &asset_url,
+            &info.tag_name,
+            Some(info.asset_size_bytes),
+            &proxy,
+            move |dl, total| {
+                let _ = tx.send((dl, total));
+            },
+        )
+        .await;
+
+        let _ = prog_task.await;
+
+        let mut st = self.inner.lock().await;
+        st.updates.downloading = false;
+        match res {
+            Ok(staged_path) => {
+                let final_len = std::fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(st.updates.downloaded_bytes);
+                st.updates.downloaded_bytes = final_len;
+                st.updates.total_bytes = final_len;
+                st.updates.download_percent = 100.0;
+                st.updates.ready_version = Some(info.tag_name.clone());
+                st.updates.staged_path = Some(staged_path.to_string_lossy().to_string());
+                st.updates.restart_prompt_open = true;
+                st.updates.error = None;
+                st.add_log(
+                    format!("Обновление {} скачано и готово к установке", info.tag_name),
+                    "success",
+                );
+                st.notify(
+                    format!("Обновление {} скачано — готово к перезапуску", info.tag_name),
+                    "success",
+                );
+            }
+            Err(e) => {
+                st.updates.download_percent = 0.0;
+                st.updates.error = Some(e.clone());
+                st.add_log(format!("Ошибка загрузки обновления {}: {e}", info.tag_name), "warn");
+                if !quiet_auto {
+                    st.notify(e, "error");
+                }
+            }
+        }
+    }
+
+    pub async fn check_and_auto_download(&self, immediate: bool) {
+        if !immediate {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        }
+        let should_run = {
+            let st = self.inner.lock().await;
+            st.config.auto_update
+                && !st.updates.checking
+                && !st.updates.downloading
+                && !st.updates.applying
+                && st.updates.ready_version.is_none()
+        };
+        if !should_run {
+            return;
+        }
+        if let Ok(info) = self.run_release_check(true).await {
+            if info.is_newer_than_current && info.asset_url.is_some() {
+                let already_ready = {
+                    let st = self.inner.lock().await;
+                    st.updates.ready_version.is_some()
+                };
+                if !already_ready {
+                    {
+                        let mut st = self.inner.lock().await;
+                        st.add_log(
+                            format!("Найдена новая версия {} — автозагрузка...", info.tag_name),
+                            "info",
+                        );
+                    }
+                    self.download_update_internal(true).await;
+                }
+            }
+        }
+    }
+
+    pub fn spawn_auto_update_checker(&self) {
+        tokio::task::spawn_blocking(|| {
+            cleanup_update_dir(&updates_staging_dir(), None, env!("CARGO_PKG_VERSION"));
+        });
+        let this = self.clone();
+        tokio::spawn(async move {
+            this.check_and_auto_download(false).await;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                this.check_and_auto_download(true).await;
+            }
+        });
+    }
+}
+
+#[tauri::command]
+pub async fn check_github_updates(state: State<'_, SharedBackend>) -> Result<(), String> {
+    {
+        let st = state.inner.lock().await;
+        if st.updates.checking || st.updates.downloading || st.updates.applying {
+            return Ok(());
+        }
+    }
+    let backend = state.inner().clone();
+    tokio::spawn(async move {
+        let _ = backend.run_release_check(false).await;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn download_github_update(state: State<'_, SharedBackend>) -> Result<(), String> {
+    {
+        let st = state.inner.lock().await;
+        if st.updates.downloading || st.updates.applying {
+            return Ok(());
+        }
+    }
+    let backend = state.inner().clone();
+    tokio::spawn(async move {
+        backend.download_update_internal(false).await;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn dismiss_update_prompt(state: State<'_, SharedBackend>) -> Result<(), String> {
+    let mut st = state.inner.lock().await;
+    st.updates.restart_prompt_open = false;
+    st.bump();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn apply_downloaded_update(state: State<'_, SharedBackend>) -> Result<(), String> {
+    let (staged_path, app_handle) = {
+        let mut st = state.inner.lock().await;
+        if st.updates.applying {
+            return Ok(());
+        }
+        let staged = st
+            .updates
+            .staged_path
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| "Файл обновления ещё не скачан.".to_string())?;
+        let handle = st
+            .app_handle
+            .clone()
+            .ok_or_else(|| "Окно приложения ещё не готово к перезапуску.".to_string())?;
+        let expected = st.updates.info.as_ref().map(|i| i.asset_size_bytes);
+        validate_pe_executable(&staged, MIN_VALID_EXE_BYTES, expected)?;
+        st.updates.applying = true;
+        st.updates.restart_prompt_open = false;
+        st.updates.error = None;
         st.bump();
+        (staged, handle)
+    };
+
+    let target_exe = std::env::current_exe()
+        .map_err(|e| format!("Не удалось определить путь к текущему .exe: {e}"))?;
+    let staging_dir = updates_staging_dir();
+
+    if let Err(e) = spawn_self_update_helper_in_dir(
+        &staging_dir,
+        &target_exe,
+        &staged_path,
+        std::process::id(),
+    ) {
+        let mut st = state.inner.lock().await;
+        st.updates.applying = false;
+        st.updates.error = Some(e.clone());
+        st.notify(e.clone(), "error");
+        return Err(e);
+    }
+
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        app_handle.exit(0);
     });
     Ok(())
 }
