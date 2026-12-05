@@ -1165,19 +1165,28 @@ mod tests {
         );
         assert_eq!(ext, "v1.0.0");
         assert!(!is_remote_newer("1.0.0", &ext));
+        let ext_v101 = extract_platform_release_version(
+            "Desktop",
+            "v1.0.1",
+            "YT Downloader — Desktop v1.0.1 & Android v0.4.0",
+            "",
+        );
+        assert_eq!(ext_v101, "v1.0.1");
+        assert!(is_remote_newer("1.0.0", &ext_v101));
+        assert!(!is_remote_newer("1.0.1", &ext_v101));
     }
 
     #[tokio::test]
     #[ignore = "requires live internet access"]
     async fn live_github_updater_smoke() {
-        let info = check_latest_github_release("1.0.0", DEFAULT_DESKTOP_REPO_SLUG, "auto")
+        let info = check_latest_github_release("1.0.1", DEFAULT_DESKTOP_REPO_SLUG, "auto")
             .await
             .expect("Failed to check Pontropy/yt-downloader release");
         println!(
             "[LIVE OTA] tag={} name='{}' asset={:?} url={:?} newer={}",
             info.tag_name, info.release_name, info.asset_name, info.asset_url, info.is_newer_than_current
         );
-        assert_eq!(info.tag_name, "v1.0.0");
+        assert_eq!(info.tag_name, "v1.0.1");
         assert_eq!(info.asset_name.as_deref(), Some("YT.Downloader.exe"));
         assert!(!info.is_newer_than_current);
     }

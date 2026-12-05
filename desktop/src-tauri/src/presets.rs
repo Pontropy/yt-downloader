@@ -137,7 +137,7 @@ pub fn format_audio_label(code: &str, note: &str) -> String {
 fn audio_selector_expr(audio: &str) -> String {
     let norm = normalize_audio_mode(Some(audio)).unwrap_or_else(|| AUDIO_ORIGINAL.to_string());
     if norm == AUDIO_ORIGINAL {
-        "(ba[language^=und]/ba[format_note*=original]/ba[format_note*=Original]/ba[!format_note*=dub]/ba)"
+        "(ba[language^=und]/ba[format_note*=original]/ba[format_note*=Original]/ba[format_note!*=dub]/ba)"
             .to_string()
     } else {
         format!("(ba[language^={norm}]/ba)")
@@ -480,5 +480,20 @@ mod tests {
         assert!(!aud.contains(&"--write-subs".to_string()));
         assert!(!aud.contains(&"--sponsorblock-remove".to_string()));
         assert!(aud.contains(&"mp3".to_string()));
+    }
+
+    #[test]
+    fn all_video_presets_use_valid_ytdlp_format_negation() {
+        for q in VIDEO_QUALITIES {
+            for audio in [AUDIO_ORIGINAL, AUDIO_RU] {
+                let args = get_ytdlp_preset_args(q, audio, false, false).unwrap();
+                let fmt_idx = args.iter().position(|a| a == "-f").unwrap();
+                let spec = &args[fmt_idx + 1];
+                assert!(!spec.contains("[!"), "invalid negation in {q}/{audio}: {spec}");
+                if audio == AUDIO_ORIGINAL {
+                    assert!(spec.contains("format_note!*=dub"), "missing valid dub filter in {q}: {spec}");
+                }
+            }
+        }
     }
 }

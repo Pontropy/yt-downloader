@@ -662,10 +662,15 @@ impl SharedBackend {
                                                 st.add_log(format!("Сохранено: {name}"), "success");
                                                 st.notify(format!("Готово: {name}"), "success");
                                             } else if !cancelled {
-                                                st.add_log(
-                                                    error_message.unwrap_or_else(|| "Ошибка загрузки".into()),
-                                                    "error",
-                                                );
+                                                let err_msg = error_message.unwrap_or_else(|| "Ошибка загрузки".into());
+                                                let dup = st
+                                                    .logs
+                                                    .last()
+                                                    .map(|l| l.level == "error" && l.text == err_msg)
+                                                    .unwrap_or(false);
+                                                if !dup {
+                                                    st.add_log(err_msg, "error");
+                                                }
                                             }
                                             st.bump();
                                         }

@@ -191,6 +191,50 @@ pub fn format_probe_error_short(err_text: &str) -> String {
     }
 }
 
+/// Returns true if a stderr line from yt-dlp / PyInstaller carries an actionable error or Python exception.
+pub fn is_stderr_diagnostic_error(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("ERROR:") || trimmed.contains("ERROR") || trimmed.starts_with("Fatal ") {
+        return true;
+    }
+    if let Some((head, _rest)) = trimmed.split_once(':') {
+        let head = head.trim();
+        if !head.is_empty()
+            && !head.contains(char::is_whitespace)
+            && (head.ends_with("Error") || head.ends_with("Exception") || head == "SystemExit")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Formats captured stderr diagnostic lines, prioritizing specific yt-dlp/Python exceptions ahead of generic PyInstaller wrappers.
+pub fn format_ytdlp_error_lines(err_lines: &[String]) -> String {
+    let mut specific: Vec<&str> = Vec::new();
+    let mut generic_pyi: Vec<&str> = Vec::new();
+    for line in err_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("Failed to execute script") && trimmed.contains("unhandled exception") {
+            generic_pyi.push(trimmed);
+        } else {
+            specific.push(trimmed);
+        }
+    }
+    let chosen = if !specific.is_empty() {
+        specific
+    } else {
+        generic_pyi
+    };
+    friendly_error_hint(&chosen.join(" | "))
+}
+
 pub fn friendly_error_hint(err_text: &str) -> String {
     let low = err_text.to_ascii_lowercase();
     if low.contains("invalid_session_id") || low.contains("sslerror") {
@@ -879,7 +923,7 @@ pub async fn run_download_task<F>(
                             }
                             continue;
                         }
-                        if line.starts_with("ERROR:") || (is_err && line.contains("ERROR")) {
+                        if line.starts_with("ERROR:") || (is_err && is_stderr_diagnostic_error(&line)) {
                             err_lines.push(line.clone());
                             emit(DownloadProgressEvent::Log {
                                 text: line,
@@ -915,7 +959,7 @@ pub async fn run_download_task<F>(
         let msg = if err_lines.is_empty() {
             "Ошибка скачивания yt-dlp".to_string()
         } else {
-            friendly_error_hint(&err_lines.join(" | "))
+            format_ytdlp_error_lines(&err_lines)
         };
         emit(DownloadProgressEvent::Finished {
             success: false,
@@ -1031,5 +1075,95 @@ mod tests {
         assert_eq!(meta.video_format_notes.get("640x480").map(String::as_str), Some("640×360 60fps"));
         assert_eq!(meta.video_format_notes.get("1080p").map(String::as_str), Some("1080p 60fps"));
         assert_eq!(meta.video_format_notes.get("max").map(String::as_str), Some("1080p 60fps"));
+    }
+
+    #[test]
+    fn diagnostic_error_captures_python_exceptions_ahead_of_pyinstaller_wrapper() {
+        assert!(is_stderr_diagnostic_error("SyntaxError: Invalid filter specification '!format_note*=dub'"));
+        assert!(is_stderr_diagnostic_error("sqlite3.OperationalError: database is locked"));
+        assert!(is_stderr_diagnostic_error("[PYI-30188:ERROR] Failed to execute script '__main__' due to unhandled exception!"));
+        assert!(!is_stderr_diagnostic_error("  File \"yt_dlp\\YoutubeDL.py\", line 2259, in _build_format_filter"));
+        assert!(!is_stderr_diagnostic_error("WARNING: [youtube] Retrying (1/3)..."));
+
+        let captured = vec![
+            "SyntaxError: Invalid filter specification '!format_note*=dub'".to_string(),
+            "[PYI-30188:ERROR] Failed to execute script '__main__' due to unhandled exception!".to_string(),
+        ];
+        let summary = format_ytdlp_error_lines(&captured);
+        assert!(summary.contains("SyntaxError:"));
+        assert!(!summary.contains("[PYI-30188:ERROR]"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access"]
+    async fn live_max_mp4_download_smoke() {
+        let base = std::env::temp_dir().join(format!("yt_dl_e2e_{}", uuid::Uuid::new_v4()));
+        let out_dir = base.join("Макс MP4");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let item = QueueItem {
+            item_id: 1,
+            url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".to_string(),
+            section: "video".to_string(),
+            source_label: "YouTube".to_string(),
+            quality: QUALITY_MAX.to_string(),
+            audio: AUDIO_ORIGINAL.to_string(),
+            output_dir: out_dir.to_string_lossy().to_string(),
+            format_suffix: None,
+            title: Some("Me at the zoo".to_string()),
+            artist: None,
+            thumbnail_url: None,
+            duration_str: "0:19".to_string(),
+            status: "downloading".to_string(),
+            percent: Some(0.0),
+            stage_label: "Загрузка".to_string(),
+            filename: None,
+            error: None,
+            download_subtitles: false,
+            sponsorblock: true,
+            metadata_overrides: None,
+        };
+
+        let cancel_notify = Arc::new(Notify::new());
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut logs = Vec::new();
+        let mut finished: Option<(bool, Option<PathBuf>, Option<String>)> = None;
+
+        run_download_task(
+            item,
+            "auto".to_string(),
+            "firefox".to_string(),
+            None,
+            cancel_notify,
+            cancel_flag,
+            |ev| match ev {
+                DownloadProgressEvent::Log { text, level } => {
+                    logs.push(format!("[{level}] {text}"));
+                }
+                DownloadProgressEvent::Finished {
+                    success,
+                    file_path,
+                    error_message,
+                    ..
+                } => {
+                    finished = Some((success, file_path, error_message));
+                }
+                _ => {}
+            },
+        )
+        .await;
+
+        let (ok, path_opt, err_opt) = finished.expect("Finished event missing");
+        assert!(ok, "Download failed: err={err_opt:?} logs={logs:?}");
+        let fp = path_opt.expect("Downloaded path missing");
+        assert!(fp.is_file(), "Output file does not exist: {}", fp.display());
+        let size = fs::metadata(&fp).unwrap().len();
+        assert!(size > 50_000, "Output file unexpectedly small: {size}");
+        assert!(
+            fp.to_string_lossy().contains("Макс MP4"),
+            "UTF-8 Cyrillic output dir lost: {}",
+            fp.display()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

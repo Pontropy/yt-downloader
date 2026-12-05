@@ -273,7 +273,10 @@ pub fn configure_hidden_std_command(cmd: &mut std::process::Command) {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    cmd.stdin(std::process::Stdio::null());
     cmd.env_remove("AG_LS_PROXY");
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
 }
 
 pub fn configure_hidden_tokio_command(cmd: &mut tokio::process::Command) {
@@ -281,7 +284,10 @@ pub fn configure_hidden_tokio_command(cmd: &mut tokio::process::Command) {
     {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    cmd.stdin(std::process::Stdio::null());
     cmd.env_remove("AG_LS_PROXY");
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
 }
 
 pub async fn update_ytdlp_binary() -> Result<String, String> {
