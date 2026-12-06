@@ -237,6 +237,9 @@ enum class AppThemeMode(
 
 object PresetFlagBuilder {
 
+    const val ORIGINAL_AUDIO_SELECTOR =
+        "(ba[language^=und]/ba[format_note*=original]/ba[format_note*=Original]/ba[format_note!*=dub]/ba)"
+
     fun buildArgs(quality: QualityPreset, audio: AudioTrackMode): List<Pair<String, String?>> {
         return buildArgs(quality, audio.id, downloadSubtitles = false)
     }
@@ -252,7 +255,7 @@ object PresetFlagBuilder {
     ): List<Pair<String, String?>> {
         val normAudio = AudioLanguages.normalizeCode(audioCode)
         val audioSelector = if (normAudio == AudioLanguages.ORIGINAL) {
-            "(ba[format_note*=original]/ba)"
+            ORIGINAL_AUDIO_SELECTOR
         } else {
             "(ba[language^=$normAudio]/ba)"
         }

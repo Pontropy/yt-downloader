@@ -1208,4 +1208,31 @@ class NewFeaturesTest {
         val infoOlder = VersionComparator.parseGitHubReleaseJson(raw, "0.3.0")!!
         assertTrue(infoOlder.isNewerThanCurrent)
     }
+
+    @Test
+    fun playerFallbackEqBandsExistBeforePlaybackAndFollowPresets() {
+        val initial = com.pontropy.ytplayer.player.PlayerController.buildFallbackEqBands(
+            preset = com.pontropy.ytplayer.player.EqPresetMode.NORMAL,
+        )
+        assertEquals(5, initial.size)
+        assertEquals(listOf("60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz"), initial.map { it.label })
+        assertTrue(initial.all { it.levelMb == 0 })
+
+        val bass = com.pontropy.ytplayer.player.PlayerController.buildFallbackEqBands(
+            preset = com.pontropy.ytplayer.player.EqPresetMode.BASS_BOOST,
+        )
+        assertEquals(5, bass.size)
+        assertTrue(bass[0].levelMb > 1000)
+        assertTrue(bass[1].levelMb > 500)
+        assertEquals(0, bass[3].levelMb)
+
+        val custom = com.pontropy.ytplayer.player.PlayerController.buildFallbackEqBands(
+            preset = com.pontropy.ytplayer.player.EqPresetMode.BASS_BOOST,
+            isCustomEq = true,
+            customBandLevelsMb = mapOf(0 to 900, 2 to -400),
+        )
+        assertEquals(900, custom[0].levelMb)
+        assertEquals(0, custom[1].levelMb)
+        assertEquals(-400, custom[2].levelMb)
+    }
 }

@@ -62,6 +62,7 @@ class DownloadForegroundService : Service() {
         if (observerJob?.isActive != true) {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             var lastNotifyAtMs = 0L
+            var lastStatusText = ""
             observerJob = serviceScope.launch {
                 combine(
                     app.downloadController.progress,
@@ -78,8 +79,14 @@ class DownloadForegroundService : Service() {
                         }
 
                         val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastNotifyAtMs < 350L) return@collect
+                        val isPhaseTransition = progress.statusText != lastStatusText &&
+                            !progress.statusText.endsWith("%")
+                        val isNearCompletion = (progress.progressPercent ?: 0f) >= 99f
+                        if (!isPhaseTransition && !isNearCompletion && nowMs - lastNotifyAtMs < 350L) {
+                            return@collect
+                        }
                         lastNotifyAtMs = nowMs
+                        lastStatusText = progress.statusText
 
                         val title = progress.activeItemTitle.ifBlank { "Загрузка медиа" }
                         val body = if (activeOrPending > 1) {

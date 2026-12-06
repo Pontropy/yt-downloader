@@ -251,6 +251,8 @@ pub struct InnerState {
     pub music_library: Vec<MediaLibraryTrack>,
     pub video_library: Vec<MediaLibraryTrack>,
     pub preview_seq: u64,
+    pub channel_seq: u64,
+    pub artist_seq: u64,
     pub app_handle: Option<AppHandle>,
 }
 
@@ -469,6 +471,8 @@ impl SharedBackend {
             music_library: m_lib,
             video_library: v_lib,
             preview_seq: 0,
+            channel_seq: 0,
+            artist_seq: 0,
             app_handle: None,
         };
         if let Some(w) = warn {
@@ -504,7 +508,7 @@ impl SharedBackend {
             loop {
                 this.queue_kick.notified().await;
                 loop {
-                    let mut next_job: Option<(QueueItem, String, String, Option<String>)> = None;
+                    let mut next_job: Option<(QueueItem, String, String, Option<String>, Arc<Notify>, Arc<AtomicBool>)> = None;
                     {
                         let mut st = this.inner.lock().await;
                         if st.cancelling_all {
@@ -519,27 +523,24 @@ impl SharedBackend {
                             st.queue[pos].status = "downloading".into();
                             st.queue[pos].stage_label = "Подготовка...".into();
                             let item = st.queue[pos].clone();
+                            let cancel_notify = Arc::new(Notify::new());
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            st.cancel_tokens
+                                .insert(item.item_id, (cancel_notify.clone(), cancel_flag.clone()));
                             let px = st.config.proxy.clone();
                             let cb = st.config.cookies_browser.clone();
                             let cf = st.config.cookies_file.clone();
                             st.bump();
-                            next_job = Some((item, px, cb, cf));
+                            next_job = Some((item, px, cb, cf, cancel_notify, cancel_flag));
                         }
                     }
 
-                    let Some((mut item, proxy, cb, cf)) = next_job else {
+                    let Some((mut item, proxy, cb, cf, cancel_notify, cancel_flag)) = next_job else {
                         break;
                     };
 
                     let worker_this = this.clone();
                     tokio::spawn(async move {
-                        let cancel_notify = Arc::new(Notify::new());
-                        let cancel_flag = Arc::new(AtomicBool::new(false));
-                        {
-                            let mut st = worker_this.inner.lock().await;
-                            st.cancel_tokens
-                                .insert(item.item_id, (cancel_notify.clone(), cancel_flag.clone()));
-                        }
 
                         // If URL is a Spotify track or match URL, resolve actual full audio track on YT Music / SoundCloud first
                         if item.url.contains("spotify.com/") || item.url.starts_with("spotify-match://") {
@@ -1395,7 +1396,7 @@ pub async fn confirm_download(
 #[tauri::command]
 pub async fn cancel_all_downloads(state: State<'_, SharedBackend>) -> Result<(), String> {
     let mut st = state.inner.lock().await;
-    st.cancelling_all = true;
+    st.cancelling_all = st.active_workers > 0;
     for (_, (notify, flag)) in &st.cancel_tokens {
         flag.store(true, Ordering::Relaxed);
         notify.notify_one();
@@ -1605,8 +1606,9 @@ pub async fn open_channel_profile(
     channel: ChannelSearchEntry,
     state: State<'_, SharedBackend>,
 ) -> Result<(), String> {
-    let proxy = {
+    let (seq, proxy) = {
         let mut st = state.inner.lock().await;
+        st.channel_seq += 1;
         st.channel = ChannelViewState {
             open: true,
             loading: true,
@@ -1616,12 +1618,15 @@ pub async fn open_channel_profile(
             popular_loading: false,
         };
         st.bump();
-        st.config.proxy.clone()
+        (st.channel_seq, st.config.proxy.clone())
     };
     let backend = state.inner().clone();
     tokio::spawn(async move {
         let res = fetch_channel_profile(&channel, &proxy).await;
         let mut st = backend.inner.lock().await;
+        if st.channel_seq != seq || !st.channel.open {
+            return;
+        }
         st.channel.loading = false;
         match res {
             Ok(p) => st.channel.profile = Some(p),
@@ -1635,6 +1640,7 @@ pub async fn open_channel_profile(
 #[tauri::command]
 pub async fn close_channel_profile(state: State<'_, SharedBackend>) -> Result<(), String> {
     let mut st = state.inner.lock().await;
+    st.channel_seq += 1;
     st.channel.open = false;
     st.bump();
     Ok(())
@@ -1642,7 +1648,7 @@ pub async fn close_channel_profile(state: State<'_, SharedBackend>) -> Result<()
 
 #[tauri::command]
 pub async fn load_channel_popular(state: State<'_, SharedBackend>) -> Result<(), String> {
-    let (token, title, proxy) = {
+    let (seq, token, title, proxy) = {
         let mut st = state.inner.lock().await;
         let (tok, ch_title) = match st.channel.profile.as_ref() {
             Some(prof) => match prof.popular_token.as_ref() {
@@ -1653,12 +1659,15 @@ pub async fn load_channel_popular(state: State<'_, SharedBackend>) -> Result<(),
         };
         st.channel.popular_loading = true;
         st.bump();
-        (tok, ch_title, st.config.proxy.clone())
+        (st.channel_seq, tok, ch_title, st.config.proxy.clone())
     };
     let backend = state.inner().clone();
     tokio::spawn(async move {
         let res = fetch_channel_popular(&token, &title, &proxy).await;
         let mut st = backend.inner.lock().await;
+        if st.channel_seq != seq || !st.channel.open {
+            return;
+        }
         st.channel.popular_loading = false;
         if let Ok(vids) = res {
             st.channel.popular_videos = vids;
@@ -1891,8 +1900,9 @@ pub async fn open_music_artist(
     artist: MusicArtistSummary,
     state: State<'_, SharedBackend>,
 ) -> Result<(), String> {
-    let proxy = {
+    let (seq, proxy) = {
         let mut st = state.inner.lock().await;
+        st.artist_seq += 1;
         st.music_artist = MusicArtistViewState {
             open: true,
             loading: true,
@@ -1904,12 +1914,15 @@ pub async fn open_music_artist(
             album_error: None,
         };
         st.bump();
-        st.config.proxy.clone()
+        (st.artist_seq, st.config.proxy.clone())
     };
     let backend = state.inner().clone();
     tokio::spawn(async move {
         let res = fetch_artist_profile(&artist, &proxy).await;
         let mut st = backend.inner.lock().await;
+        if st.artist_seq != seq || !st.music_artist.open {
+            return;
+        }
         st.music_artist.loading = false;
         match res {
             Ok(p) => {
@@ -1926,6 +1939,7 @@ pub async fn open_music_artist(
 #[tauri::command]
 pub async fn close_music_artist(state: State<'_, SharedBackend>) -> Result<(), String> {
     let mut st = state.inner.lock().await;
+    st.artist_seq += 1;
     st.music_artist = MusicArtistViewState::default();
     st.bump();
     Ok(())
@@ -1936,9 +1950,10 @@ pub async fn open_music_album(
     album: MusicAlbumSummary,
     state: State<'_, SharedBackend>,
 ) -> Result<(), String> {
-    let proxy = {
+    let (seq, proxy) = {
         let mut st = state.inner.lock().await;
         if !st.music_artist.open {
+            st.artist_seq += 1;
             st.music_artist.open = true;
             st.music_artist.loading = false;
             st.music_artist.summary = Some(MusicArtistSummary {
@@ -1965,12 +1980,15 @@ pub async fn open_music_album(
             tracks: Vec::new(),
         });
         st.bump();
-        st.config.proxy.clone()
+        (st.artist_seq, st.config.proxy.clone())
     };
     let backend = state.inner().clone();
     tokio::spawn(async move {
         let res = fetch_album_profile(&album, &proxy).await;
         let mut st = backend.inner.lock().await;
+        if st.artist_seq != seq || !st.music_artist.open {
+            return;
+        }
         st.music_artist.album_loading = false;
         match res {
             Ok(p) => st.music_artist.selected_album = Some(p),
@@ -2247,17 +2265,44 @@ pub async fn delete_library_file(
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
     let pb = PathBuf::from(&path);
-    if pb.is_file() {
-        std::fs::remove_file(&pb).map_err(|e| format!("Не удалось удалить файл: {e}"))?;
-    }
     let mut st = state.inner.lock().await;
+    let (v_dir, _) = resolve_video_dir(&st.config);
+    let (m_dir, _) = resolve_music_dir(&st.config);
+    let allowed = pb.canonicalize().ok().map(|canon_pb| {
+        let in_v = v_dir.canonicalize().map(|c| canon_pb.starts_with(&c)).unwrap_or(false);
+        let in_m = m_dir.canonicalize().map(|c| canon_pb.starts_with(&c)).unwrap_or(false);
+        (canon_pb, in_v || in_m, in_v)
+    });
+    if let Some((canon_pb, is_allowed, in_video_dir)) = allowed {
+        if !is_allowed {
+            return Err("Удаление разрешено только для файлов внутри медиатеки.".into());
+        }
+        if canon_pb.is_file() {
+            let parent = canon_pb.parent().map(|p| p.to_path_buf());
+            let stem = canon_pb.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
+            std::fs::remove_file(&canon_pb).map_err(|e| format!("Не удалось удалить файл: {e}"))?;
+            if in_video_dir {
+                if let (Some(parent_dir), Some(stem_str)) = (parent, stem) {
+                    if let Ok(rd) = std::fs::read_dir(parent_dir) {
+                        for ent in rd.filter_map(Result::ok) {
+                            let ep = ent.path();
+                            if ep.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("srt")).unwrap_or(false) {
+                                let ename = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                if ename.strip_prefix(&stem_str).map(|rest| rest.starts_with('.')).unwrap_or(false) {
+                                    let _ = std::fs::remove_file(&ep);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     st.config.music_favorites.retain(|p| p != &path);
     for pl in &mut st.config.music_playlists {
         pl.track_paths.retain(|p| p != &path);
     }
     let _ = save_config(&st.config, Some(&st.config_path));
-    let (v_dir, _) = resolve_video_dir(&st.config);
-    let (m_dir, _) = resolve_music_dir(&st.config);
     st.music_library = scan_music_library(&m_dir, &state.media_server);
     st.video_library = scan_video_library(&v_dir, &state.media_server);
     st.notify("Файл удалён", "info");

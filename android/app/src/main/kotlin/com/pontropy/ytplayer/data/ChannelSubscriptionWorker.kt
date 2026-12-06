@@ -126,6 +126,7 @@ class ChannelSubscriptionWorker(
             }
 
             val foundPairs = mutableListOf<Pair<SubscribedChannel, List<SearchResultEntry>>>()
+            val pendingSnapshots = mutableListOf<Triple<SubscribedChannel, ChannelProfile, String?>>()
 
             channels.chunked(3).forEach { batch ->
                 coroutineScope {
@@ -140,7 +141,7 @@ class ChannelSubscriptionWorker(
                         val newestId = latest.firstOrNull()?.id
                         app.settingsRepository.updateChannelSnapshot(
                             channelId = ch.channelId,
-                            lastSeenVideoId = newestId,
+                            lastSeenVideoId = ch.lastSeenVideoId,
                             bannerUrl = profile.bannerUrl,
                             avatarUrl = profile.avatarUrl,
                             subscriberCountText = profile.subscriberCountText,
@@ -151,9 +152,30 @@ class ChannelSubscriptionWorker(
                             lastSeenVideoId = ch.lastSeenVideoId,
                             maxItems = 3,
                         )
+                        pendingSnapshots.add(Triple(ch, profile, newestId))
                         if (newItems.isNotEmpty()) {
                             foundPairs.add(ch to newItems)
                         }
+                    }
+                }
+            }
+
+            suspend fun persistLastSeenSnapshots(failedUrls: Set<String> = emptySet()) {
+                val urlsByChannel = foundPairs.associate { (ch, items) ->
+                    ch.channelId to items.map { it.url }.toSet()
+                }
+                pendingSnapshots.forEach { (ch, profile, newestId) ->
+                    val chUrls = urlsByChannel[ch.channelId].orEmpty()
+                    val hasFailedAuto = (settings.autoDownloadSubscriptions || ch.autoDownloadNew) &&
+                        chUrls.any { it in failedUrls }
+                    if (!hasFailedAuto && newestId != null) {
+                        app.settingsRepository.updateChannelSnapshot(
+                            channelId = ch.channelId,
+                            lastSeenVideoId = newestId,
+                            bannerUrl = profile.bannerUrl,
+                            avatarUrl = profile.avatarUrl,
+                            subscriberCountText = profile.subscriberCountText,
+                        )
                     }
                 }
             }
@@ -185,18 +207,29 @@ class ChannelSubscriptionWorker(
 
                 showNewVideosNotification(context, foundPairs, specs.size)
 
-                if (specs.isNotEmpty()) {
+                val failedUrls = if (specs.isNotEmpty()) {
                     if (isBackgroundWorker) {
                         promoteWorkerForeground?.invoke("Скачиваем ${specs.size} новых видео из подписок")
                     }
+                    val enqueuedUrls = specs.map { it.url }.toSet()
                     app.downloadController.enqueueSpecs(
                         specs = specs,
                         startForegroundService = !isBackgroundWorker,
                     ) { app.ensureEngineReady() }
                     if (isBackgroundWorker) {
                         app.downloadController.awaitIdleQueue()
+                        app.downloadController.queue.value
+                            .filter { it.url in enqueuedUrls && it.status == QueueItemStatus.ERROR }
+                            .map { it.url }
+                            .toSet()
+                    } else {
+                        emptySet()
                     }
+                } else {
+                    emptySet()
                 }
+
+                persistLastSeenSnapshots(failedUrls)
 
                 return@withContext SubscriptionCheckSummary(
                     checkedChannels = channels.size,
@@ -205,6 +238,8 @@ class ChannelSubscriptionWorker(
                     channelNames = names,
                 )
             }
+
+            persistLastSeenSnapshots()
 
             SubscriptionCheckSummary(
                 checkedChannels = channels.size,

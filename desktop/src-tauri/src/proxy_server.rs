@@ -225,26 +225,7 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
         }
         let mime = mime_for_path(&p);
 
-        let (status_line, start, end) = if let Some(ref rh) = range_hdr {
-            if let Some(r) = rh.strip_prefix("bytes=") {
-                let mut sp = r.split('-');
-                let s = sp.next().and_then(|x| x.trim().parse::<u64>().ok()).unwrap_or(0);
-                let e = sp
-                    .next()
-                    .and_then(|x| x.trim().parse::<u64>().ok())
-                    .unwrap_or(total - 1)
-                    .min(total - 1);
-                if s <= e && s < total {
-                    ("206 Partial Content", s, e)
-                } else {
-                    ("200 OK", 0, total - 1)
-                }
-            } else {
-                ("200 OK", 0, total - 1)
-            }
-        } else {
-            ("200 OK", 0, total - 1)
-        };
+        let (status_line, start, end) = parse_http_range(range_hdr.as_deref(), total);
 
         let chunk_total = end - start + 1;
         let hdr = if status_line == "206 Partial Content" {
@@ -370,6 +351,47 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
     Ok(())
 }
 
+fn parse_http_range(range_hdr: Option<&str>, total: u64) -> (&'static str, u64, u64) {
+    let fallback = ("200 OK", 0, total - 1);
+    let Some(rh) = range_hdr else {
+        return fallback;
+    };
+    let Some(r) = rh.strip_prefix("bytes=") else {
+        return fallback;
+    };
+    let first_spec = r.split(',').next().unwrap_or("").trim();
+    let Some((s_str, e_str)) = first_spec.split_once('-') else {
+        return fallback;
+    };
+    let s_trim = s_str.trim();
+    let e_trim = e_str.trim();
+
+    if s_trim.is_empty() && !e_trim.is_empty() {
+        let Ok(suffix_len) = e_trim.parse::<u64>() else {
+            return fallback;
+        };
+        if suffix_len == 0 {
+            return fallback;
+        }
+        return ("206 Partial Content", total.saturating_sub(suffix_len), total - 1);
+    }
+
+    let Ok(s) = s_trim.parse::<u64>() else {
+        return fallback;
+    };
+    let e = if e_trim.is_empty() {
+        total - 1
+    } else {
+        e_trim.parse::<u64>().unwrap_or(total - 1)
+    }
+    .min(total - 1);
+    if s <= e && s < total {
+        ("206 Partial Content", s, e)
+    } else {
+        fallback
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +426,22 @@ mod tests {
             Some("*")
         );
         assert_eq!(resp.bytes().await.unwrap().as_ref(), b"2345");
+
+        let suffix_resp = client
+            .get(&file_url)
+            .header("Range", "bytes=-4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(suffix_resp.status().as_u16(), 206);
+        assert_eq!(
+            suffix_resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 12-15/16")
+        );
+        assert_eq!(suffix_resp.bytes().await.unwrap().as_ref(), b"CDEF");
 
         let c_resp = client.get(&cover_url).send().await.unwrap();
         assert_eq!(c_resp.status().as_u16(), 200);

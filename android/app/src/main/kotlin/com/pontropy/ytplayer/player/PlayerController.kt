@@ -11,6 +11,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -80,6 +81,7 @@ data class PlayerUiState(
     val eqBandMinMb: Int = -1500,
     val eqBandMaxMb: Int = 1500,
     val loudnessGainMb: Int = 0,
+    val playerError: String? = null,
 )
 
 class PlayerController(
@@ -104,12 +106,15 @@ class PlayerController(
     private var sleepRemainingMs: Long? = null
     private var sleepAfterTrack: Boolean = false
     private var lastTransitionEntryId: String? = null
+    private var lastPlayerError: String? = null
 
     private var boundAudioSessionId: Int = 0
     private var equalizer: Equalizer? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
 
-    private val _state = MutableStateFlow(PlayerUiState())
+    private val _state = MutableStateFlow(
+        PlayerUiState(eqBands = defaultFallbackEqBands())
+    )
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
     private val _positionMs = MutableStateFlow(0L)
@@ -129,12 +134,22 @@ class PlayerController(
                 sleepAfterTrack = false
                 mediaController?.let { syncStateFromPlayer(it) }
             }
+            lastPlayerError = null
             lastTransitionEntryId = mediaItem?.mediaId
             ensureAudioEffectsAttached()
         }
 
         override fun onTracksChanged(tracks: Tracks) {
             mediaController?.let { syncStateFromPlayer(it) }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val msg = error.localizedMessage?.takeIf { it.isNotBlank() } ?: error.errorCodeName
+            lastPlayerError = msg
+            _state.value = _state.value.copy(
+                isPlaying = false,
+                playerError = msg,
+            )
         }
     }
 
@@ -143,6 +158,8 @@ class PlayerController(
             PlaybackService.activeExoPlayer.collect { exo ->
                 if (exo != null) {
                     attachEffectsForSession(exo.audioSessionId)
+                } else {
+                    releaseAudioEffects()
                 }
             }
         }
@@ -247,6 +264,7 @@ class PlayerController(
                 0L
             }
             loadSubtitlesForEntry(startEntry)
+            lastPlayerError = null
             controller.setMediaItems(mediaItems, startIndex, resumePos)
             applySubtitleVisibility(controller, subtitlesEnabled)
             controller.prepare()
@@ -263,11 +281,13 @@ class PlayerController(
 
     fun playNext(entry: MediaEntry) {
         val controller = mediaController
-        if (controller == null || controller.mediaItemCount == 0) {
+        if (controller == null || controller.mediaItemCount == 0 || playlistEntries.isEmpty()) {
             playPlaylist(listOf(entry), 0)
             return
         }
-        val insertIdx = (controller.currentMediaItemIndex + 1).coerceIn(0, playlistEntries.size)
+        val maxCount = minOf(playlistEntries.size, controller.mediaItemCount)
+        val curIdx = controller.currentMediaItemIndex.takeIf { it in 0 until maxCount } ?: 0
+        val insertIdx = (curIdx + 1).coerceIn(0, maxCount)
         playlistEntries.add(insertIdx, entry)
         controller.addMediaItem(insertIdx, buildMediaItem(entry))
         syncStateFromPlayer(controller)
@@ -419,7 +439,12 @@ class PlayerController(
     }
 
     fun setEqBandLevel(bandIndex: Int, levelMb: Int) {
-        isCustomEq = true
+        if (!isCustomEq) {
+            snapshotEqBands().first.forEach { band ->
+                customBandLevelsMb.putIfAbsent(band.index, band.levelMb)
+            }
+            isCustomEq = true
+        }
         val eq = equalizer
         val (minMb, maxMb) = if (eq != null) {
             runCatching { eq.bandLevelRange[0].toInt() to eq.bandLevelRange[1].toInt() }
@@ -452,6 +477,13 @@ class PlayerController(
         setEqPreset(EqPresetMode.NORMAL)
     }
 
+    fun clearPlayerError() {
+        lastPlayerError = null
+        if (_state.value.playerError != null) {
+            _state.value = _state.value.copy(playerError = null)
+        }
+    }
+
     fun setLoudnessGainMb(gainMb: Int) {
         loudnessGainMb = gainMb.coerceIn(0, 1500)
         applyLoudnessGain(loudnessGainMb)
@@ -467,6 +499,7 @@ class PlayerController(
         subtitleLoadJob?.cancel()
         loadedSubtitleEntryId = null
         currentSubtitleCues = emptyList()
+        lastPlayerError = null
         _positionMs.value = 0L
         val controller = mediaController ?: return
         persistCurrentPosition(controller)
@@ -551,33 +584,7 @@ class PlayerController(
             val minLv = eq.bandLevelRange[0].toInt()
             val maxLv = eq.bandLevelRange[1].toInt()
             for (b in 0 until bands) {
-                val ratio = when (preset) {
-                    EqPresetMode.BASS_BOOST -> when {
-                        b == 0 -> 0.85f
-                        b == 1 -> 0.55f
-                        else -> 0.0f
-                    }
-                    EqPresetMode.VOCAL -> when {
-                        b in 1..(bands - 2) -> 0.45f
-                        else -> -0.15f
-                    }
-                    EqPresetMode.ROCK -> when {
-                        b == 0 || b == bands - 1 -> 0.55f
-                        else -> -0.1f
-                    }
-                    EqPresetMode.ELECTRONIC -> when {
-                        b == 0 -> 0.7f
-                        b == bands - 1 -> 0.6f
-                        else -> 0.1f
-                    }
-                    EqPresetMode.NORMAL -> 0.0f
-                }
-                val level = if (ratio >= 0f) {
-                    (ratio * maxLv).toInt()
-                } else {
-                    (-ratio * minLv).toInt()
-                }.coerceIn(minLv, maxLv).toShort()
-                eq.setBandLevel(b.toShort(), level)
+                eq.setBandLevel(b.toShort(), presetBandLevelMb(preset, b, bands, minLv, maxLv).toShort())
             }
         }
     }
@@ -604,27 +611,12 @@ class PlayerController(
         }
     }
 
-    private fun defaultFallbackEqBands(): List<EqBandState> {
-        val freqs = listOf(60, 230, 910, 3600, 14000)
-        return freqs.mapIndexed { idx, hz ->
-            EqBandState(
-                index = idx,
-                centerFreqHz = hz,
-                label = formatBandFreqLabel(hz),
-                levelMb = customBandLevelsMb[idx] ?: 0,
-            )
-        }
-    }
-
-    private fun formatBandFreqLabel(hz: Int): String {
-        return if (hz >= 1000) {
-            val khz = hz / 1000.0
-            if (khz % 1.0 == 0.0) "${khz.toInt()} kHz"
-            else String.format(Locale.US, "%.1f kHz", khz)
-        } else {
-            "$hz Hz"
-        }
-    }
+    private fun defaultFallbackEqBands(): List<EqBandState> =
+        buildFallbackEqBands(
+            preset = eqPreset,
+            isCustomEq = isCustomEq,
+            customBandLevelsMb = customBandLevelsMb,
+        )
 
     private fun applyLoudnessGain(gainMb: Int) {
         val enhancer = loudnessEnhancer ?: return
@@ -768,6 +760,70 @@ class PlayerController(
             eqBandMinMb = minMb,
             eqBandMaxMb = maxMb,
             loudnessGainMb = loudnessGainMb,
+            playerError = lastPlayerError,
         )
+    }
+
+    companion object {
+        private val FALLBACK_BAND_FREQS_HZ = listOf(60, 230, 910, 3600, 14000)
+
+        fun presetBandLevelMb(
+            preset: EqPresetMode,
+            bandIndex: Int,
+            bandCount: Int,
+            minMb: Int,
+            maxMb: Int,
+        ): Int {
+            if (preset == EqPresetMode.NORMAL || bandCount <= 0) return 0
+            val ratio = when (preset) {
+                EqPresetMode.BASS_BOOST -> when (bandIndex) {
+                    0 -> 0.85f
+                    1 -> 0.55f
+                    else -> 0.0f
+                }
+                EqPresetMode.VOCAL -> if (bandIndex in 1..(bandCount - 2)) 0.45f else -0.15f
+                EqPresetMode.ROCK -> if (bandIndex == 0 || bandIndex == bandCount - 1) 0.55f else -0.1f
+                EqPresetMode.ELECTRONIC -> when (bandIndex) {
+                    0 -> 0.7f
+                    bandCount - 1 -> 0.6f
+                    else -> 0.1f
+                }
+                EqPresetMode.NORMAL -> 0.0f
+            }
+            val level = if (ratio >= 0f) (ratio * maxMb).toInt() else (-ratio * minMb).toInt()
+            return level.coerceIn(minMb, maxMb)
+        }
+
+        fun buildFallbackEqBands(
+            preset: EqPresetMode,
+            isCustomEq: Boolean = false,
+            customBandLevelsMb: Map<Int, Int> = emptyMap(),
+            minMb: Int = -1500,
+            maxMb: Int = 1500,
+        ): List<EqBandState> {
+            return FALLBACK_BAND_FREQS_HZ.mapIndexed { idx, hz ->
+                val level = if (isCustomEq) {
+                    (customBandLevelsMb[idx] ?: 0).coerceIn(minMb, maxMb)
+                } else {
+                    presetBandLevelMb(preset, idx, FALLBACK_BAND_FREQS_HZ.size, minMb, maxMb)
+                }
+                EqBandState(
+                    index = idx,
+                    centerFreqHz = hz,
+                    label = formatBandFreqLabel(hz),
+                    levelMb = level,
+                )
+            }
+        }
+
+        fun formatBandFreqLabel(hz: Int): String {
+            return if (hz >= 1000) {
+                val khz = hz / 1000.0
+                if (khz % 1.0 == 0.0) "${khz.toInt()} kHz"
+                else String.format(Locale.US, "%.1f kHz", khz)
+            } else {
+                "$hz Hz"
+            }
+        }
     }
 }

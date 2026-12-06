@@ -230,7 +230,7 @@ class MediaLibraryRepository(private val context: Context) {
             next
         }
         if (updatedEntry.isAudioOnly) {
-            AudioTagger.retagAudioFile(
+            val retagged = AudioTagger.retagAudioFile(
                 context = context,
                 audioFile = File(updatedEntry.filePath),
                 title = updatedEntry.title,
@@ -238,6 +238,18 @@ class MediaLibraryRepository(private val context: Context) {
                 album = updatedEntry.album,
                 coverUrl = null,
             )
+            if (retagged) {
+                val newSize = File(updatedEntry.filePath).length()
+                if (newSize > 0L) {
+                    mutex.withLock {
+                        val updated = _entries.value.map {
+                            if (it.id == entryId) it.copy(fileSizeBytes = newSize) else it
+                        }
+                        _entries.value = updated
+                        saveToDisk(updated)
+                    }
+                }
+            }
         }
     }
 
@@ -392,19 +404,24 @@ class MediaLibraryRepository(private val context: Context) {
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
 
+        var itemUri: Uri? = null
         try {
             val resolver = context.contentResolver
-            val itemUri = resolver.insert(collection, values) ?: return
-            resolver.openOutputStream(itemUri)?.use { out ->
+            itemUri = resolver.insert(collection, values) ?: return
+            val targetUri = itemUri
+            resolver.openOutputStream(targetUri)?.use { out ->
                 file.inputStream().use { input ->
                     input.copyTo(out)
                 }
-            }
+            } ?: error("MediaStore output stream is null")
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(itemUri, values, null, null)
+            resolver.update(targetUri, values, null, null)
         } catch (_: Exception) {
-            // Public export is best-effort; local library file remains playable.
+            // Remove orphan IS_PENDING=1 MediaStore row on failure.
+            itemUri?.let { orphan ->
+                runCatching { context.contentResolver.delete(orphan, null, null) }
+            }
         }
     }
 }

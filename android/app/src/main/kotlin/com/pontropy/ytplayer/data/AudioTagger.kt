@@ -76,8 +76,25 @@ object AudioTagger {
                 return false
             }
             if (proc.exitValue() == 0 && tmpOut.isFile && tmpOut.length() > 1024L) {
-                tmpOut.copyTo(audioFile, overwrite = true)
-                true
+                val backup = File(audioFile.parentFile, ".tag_bak_${System.currentTimeMillis()}.$ext")
+                if (audioFile.renameTo(backup)) {
+                    val replaced = tmpOut.renameTo(audioFile) || runCatching {
+                        tmpOut.copyTo(audioFile, overwrite = true)
+                        true
+                    }.getOrDefault(false)
+                    if (replaced && audioFile.length() > 1024L) {
+                        backup.delete()
+                        true
+                    } else {
+                        runCatching {
+                            audioFile.delete()
+                            backup.renameTo(audioFile)
+                        }
+                        false
+                    }
+                } else {
+                    false
+                }
             } else {
                 false
             }

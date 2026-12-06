@@ -22,10 +22,11 @@ class PresetsTest {
             args360,
         )
 
+        val origSel = PresetFlagBuilder.ORIGINAL_AUDIO_SELECTOR
         val args720 = PresetFlagBuilder.buildArgs(QualityPreset.VIDEO_720P, AudioTrackMode.ORIGINAL)
         assertEquals(
             listOf(
-                "-f" to "bv[height<=720]+(ba[format_note*=original]/ba)/b[height<=720]",
+                "-f" to "bv[height<=720]+$origSel/b[height<=720]",
                 "-S" to "vcodec:h264,acodec:aac",
                 "--merge-output-format" to "mp4",
             ),
@@ -35,6 +36,7 @@ class PresetsTest {
 
     @Test
     fun presetMaxFlagsMatchExactSpec() {
+        val origSel = PresetFlagBuilder.ORIGINAL_AUDIO_SELECTOR
         assertEquals(
             listOf(
                 "-f" to "bv*[vcodec!*=av01]+(ba[language^=ru]/ba)/bv*+(ba[language^=ru]/ba)/b",
@@ -44,7 +46,7 @@ class PresetsTest {
         )
         assertEquals(
             listOf(
-                "-f" to "bv*[vcodec!*=av01]+(ba[format_note*=original]/ba)/bv*+(ba[format_note*=original]/ba)/b",
+                "-f" to "bv*[vcodec!*=av01]+$origSel/bv*+$origSel/b",
                 "--merge-output-format" to "mp4",
             ),
             PresetFlagBuilder.buildArgs(QualityPreset.VIDEO_MAX, AudioTrackMode.ORIGINAL),
@@ -53,6 +55,7 @@ class PresetsTest {
 
     @Test
     fun presetAudioMp3AndFlacFlags() {
+        val origSel = PresetFlagBuilder.ORIGINAL_AUDIO_SELECTOR
         assertEquals(
             listOf(
                 "-f" to "(ba[language^=ru]/ba)/b",
@@ -66,7 +69,7 @@ class PresetsTest {
         )
         assertEquals(
             listOf(
-                "-f" to "(ba[format_note*=original]/ba)/b",
+                "-f" to "$origSel/b",
                 "-x" to null,
                 "--audio-format" to "flac",
                 "--embed-metadata" to null,
@@ -108,16 +111,17 @@ class PresetsTest {
             ),
             PresetFlagBuilder.buildArgs(QualityPreset.VIDEO_1440P, "ru"),
         )
+        val origSel = PresetFlagBuilder.ORIGINAL_AUDIO_SELECTOR
         assertEquals(
             listOf(
-                "-f" to "bv[height<=2160][vcodec!*=av01]+(ba[format_note*=original]/ba)/bv[height<=2160]+(ba[format_note*=original]/ba)/b[height<=2160]",
+                "-f" to "bv[height<=2160][vcodec!*=av01]+$origSel/bv[height<=2160]+$origSel/b[height<=2160]",
                 "--merge-output-format" to "mp4",
             ),
             PresetFlagBuilder.buildArgs(QualityPreset.VIDEO_2160P, "original"),
         )
         assertEquals(
             listOf(
-                "-f" to "(ba[format_note*=original]/ba)/b",
+                "-f" to "$origSel/b",
                 "-x" to null,
                 "--audio-format" to "opus",
                 "--audio-quality" to "0",

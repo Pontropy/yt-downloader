@@ -209,7 +209,11 @@ pub fn scan_video_library(video_dir: &Path, server: &LocalMediaServer) -> Vec<Me
                     let ep = ent.path();
                     if ep.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("srt")).unwrap_or(false) {
                         let ename = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        if ename.starts_with(stem) {
+                        let matches_stem = ename
+                            .strip_prefix(stem)
+                            .map(|rest| rest.starts_with('.'))
+                            .unwrap_or(false);
+                        if matches_stem {
                             sub_urls.push(server.register_file(ep));
                         }
                     }
@@ -257,6 +261,7 @@ mod tests {
 
         fs::write(vid_sub.join("clip.mp4"), b"mp4bytes").unwrap();
         fs::write(vid_sub.join("clip.ru.srt"), b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+        fs::write(vid_sub.join("clip 2.ru.srt"), b"1\n00:00:00,000 --> 00:00:01,000\nother\n").unwrap();
         fs::write(vid_stage.join("partial.mp4"), b"ignored").unwrap();
         fs::write(mus_dir.join("song.mp3"), b"mp3bytes").unwrap();
 

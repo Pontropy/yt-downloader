@@ -245,6 +245,12 @@ class MainActivity : ComponentActivity() {
             val snackbarHostState = remember { SnackbarHostState() }
             val scope = rememberCoroutineScope()
 
+            LaunchedEffect(playerState.playerError) {
+                val err = playerState.playerError ?: return@LaunchedEffect
+                snackbarHostState.showSnackbar("Ошибка воспроизведения: $err")
+                app.playerController.clearPlayerError()
+            }
+
             fun dismissSearchChrome() {
                 isSearchHistoryOpen = false
                 focusManager.clearFocus(force = true)

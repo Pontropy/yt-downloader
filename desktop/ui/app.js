@@ -1149,6 +1149,7 @@
       currentPlaylistKey = "";
       currentAudioKey = "";
       selPlaylist.clear();
+      selAudio = "__use_settings__";
       const defVid = (s.config && s.config.video_formats && s.config.video_formats.length) ? s.config.video_formats : ["max"];
       selVideo = new Set(defVid);
       selMusic = new Set();
@@ -1869,6 +1870,9 @@
       if (!aud.src) return;
       el("mp-play").textContent = "▶";
       el("mp-artist").textContent = "Ошибка воспроизведения потока";
+      if (musicIdx >= 0 && musicQueue[musicIdx] && !musicQueue[musicIdx].is_local) {
+        musicQueue[musicIdx].stream_url = null;
+      }
     });
     aud.addEventListener("timeupdate", () => {
       if (musicSeekDragging || !aud.duration) return;
@@ -2134,6 +2138,24 @@
     pv.addEventListener("playing", () => { if (waitingDashAudio) { pa.currentTime = pv.currentTime; pa.play().catch(() => {}); } });
     pv.addEventListener("seeked", () => { if (waitingDashAudio) pa.currentTime = pv.currentTime; });
     pv.addEventListener("ended", () => { if (waitingDashAudio) pa.pause(); });
+    const showPlayerMediaError = (msg) => {
+      const errEl = el("player-error");
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.classList.remove("hidden");
+      }
+      el("player-loading")?.classList.add("hidden");
+      waitingDashAudio = false;
+      pa.pause();
+    };
+    pv.addEventListener("error", () => {
+      if (!pv.getAttribute("src")) return;
+      showPlayerMediaError("Не удалось воспроизвести видеопоток. Попробуйте открыть заново или скачать файл.");
+    });
+    pa.addEventListener("error", () => {
+      if (!waitingDashAudio || !pa.getAttribute("src")) return;
+      showPlayerMediaError("Ошибка загрузки аудиодорожки потока. Попробуйте заново или скачайте видео.");
+    });
     pv.addEventListener("timeupdate", () => {
       if (!videoSeekDragging && pv.duration) {
         el("player-time-cur").textContent = fmtTime(pv.currentTime);

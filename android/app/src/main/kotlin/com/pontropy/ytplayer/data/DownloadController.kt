@@ -1519,6 +1519,7 @@ class DownloadController(
     private var sourceProbeJob: Job? = null
     private var streamResolveJob: Job? = null
     private var dispatcherJob: Job? = null
+    private val queueLock = Any()
     private val activeProcessIds = ConcurrentHashMap.newKeySet<String>()
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
     private val cachedChannelProfiles = ConcurrentHashMap<String, ChannelProfile>()
@@ -2507,9 +2508,11 @@ class DownloadController(
             DownloadForegroundService.ensureStarted(context)
         }
 
-        if (dispatcherJob?.isActive != true) {
-            dispatcherJob = appScope.launch {
-                runQueuePool(ensureReady)
+        synchronized(queueLock) {
+            if (dispatcherJob?.isActive != true) {
+                dispatcherJob = appScope.launch {
+                    runQueuePool(ensureReady)
+                }
             }
         }
     }
@@ -2545,18 +2548,21 @@ class DownloadController(
     }
 
     fun cancelAllActive() {
-        _queue.update { list ->
-            list.map {
-                if (it.status == QueueItemStatus.PENDING) {
-                    it.copy(status = QueueItemStatus.CANCELLED)
-                } else {
-                    it
+        val activeSnapshot: List<String>
+        synchronized(queueLock) {
+            _queue.update { list ->
+                list.map {
+                    if (it.status == QueueItemStatus.PENDING) {
+                        it.copy(status = QueueItemStatus.CANCELLED)
+                    } else {
+                        it
+                    }
                 }
             }
+            activeSnapshot = activeProcessIds.toList()
+            cancelledIds.addAll(activeSnapshot)
         }
-        val activeSnapshot = activeProcessIds.toList()
         if (activeSnapshot.isEmpty()) return
-        cancelledIds.addAll(activeSnapshot)
         appScope.launch(Dispatchers.IO) {
             activeSnapshot.forEach { pid ->
                 runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
@@ -2613,6 +2619,7 @@ class DownloadController(
     private suspend fun runQueuePool(ensureReady: suspend () -> Boolean) {
         if (!ensureReady()) {
             appendLog("Ошибка: yt-dlp/ffmpeg не инициализированы")
+            synchronized(queueLock) { dispatcherJob = null }
             _progress.update {
                 it.copy(isActive = false, activeCount = 0, statusText = "Ошибка инициализации движка")
             }
@@ -2621,29 +2628,47 @@ class DownloadController(
 
         val maxWorkers = settingsRepository.settingsFlow.first().maxConcurrentDownloads.coerceIn(1, 3)
 
-        while (_queue.value.any { it.status == QueueItemStatus.PENDING }) {
-            val workerJobs = (0 until maxWorkers).map {
-                appScope.launch {
-                    while (true) {
-                        val claimed = claimNextPendingItem() ?: break
-                        processSingleItem(claimed)
+        try {
+            while (true) {
+                val hasPending = synchronized(queueLock) {
+                    val pending = _queue.value.any { it.status == QueueItemStatus.PENDING }
+                    if (!pending) {
+                        dispatcherJob = null
+                    }
+                    pending
+                }
+                if (!hasPending) break
+
+                val workerJobs = (0 until maxWorkers).map {
+                    appScope.launch {
+                        while (true) {
+                            val claimed = claimNextPendingItem() ?: break
+                            processSingleItem(claimed)
+                        }
                     }
                 }
+                workerJobs.joinAll()
             }
-            workerJobs.joinAll()
+        } finally {
+            synchronized(queueLock) {
+                if (_queue.value.none { it.status == QueueItemStatus.PENDING }) {
+                    dispatcherJob = null
+                }
+            }
         }
 
         _progress.update {
+            val hasDoneInBatch = _queue.value.any { it.id in batchItemIds && it.status == QueueItemStatus.DONE }
             it.copy(
                 isActive = false,
                 activeCount = 0,
-                progressPercent = null,
+                progressPercent = if (hasDoneInBatch && it.progressPercent == 100f) 100f else null,
                 etaSeconds = -1L,
             )
         }
     }
 
-    private fun claimNextPendingItem(): QueueItem? {
+    private fun claimNextPendingItem(): QueueItem? = synchronized(queueLock) {
         var claimed: QueueItem? = null
         _queue.update { list ->
             val idx = list.indexOfFirst { it.status == QueueItemStatus.PENDING }
@@ -2656,14 +2681,22 @@ class DownloadController(
                     stageLabel = "Подготовка...",
                 )
                 claimed = updatedItem
+                activeProcessIds.add(updatedItem.id)
                 list.toMutableList().apply { set(idx, updatedItem) }
             }
         }
-        return claimed
+        claimed
     }
 
     private suspend fun processSingleItem(next: QueueItem) {
         activeProcessIds.add(next.id)
+        if (next.id in cancelledIds) {
+            activeProcessIds.remove(next.id)
+            cancelledIds.remove(next.id)
+            updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
+            refreshAggregateProgress("Загрузка отменена", -1L)
+            return
+        }
         refreshAggregateProgress("Подготовка: ${next.displayTitle}", -1L)
         appendLog(
             "Старт [${next.quality.shortLabel} / ${AudioLanguages.shortLabel(next.audioCode)}]: ${next.displayTitle}"
@@ -2843,7 +2876,7 @@ class DownloadController(
                     }
 
                     if (subJob != null) {
-                        val completedSubs = withTimeoutOrNull(5_000L) {
+                        val completedSubs = withTimeoutOrNull(15_000L) {
                             subJob.await()
                             true
                         }
