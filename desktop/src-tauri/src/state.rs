@@ -3149,3 +3149,58 @@ pub async fn stop_lan_sync(state: State<'_, SharedBackend>) -> Result<RuntimeSna
     st.bump();
     Ok(st.snapshot())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires live internet access"]
+    async fn live_online_music_playback_proxy_smoke() {
+        let srv = LocalMediaServer::start(|| "auto".to_string())
+            .await
+            .expect("LocalMediaServer failed to bind");
+
+        let sc_tracks = search_soundcloud("ДИНАСТИЯ VILLIAN", "auto")
+            .await
+            .expect("SoundCloud search failed");
+        let sc_pick = sc_tracks
+            .first()
+            .expect("No playable SoundCloud track found");
+        let sc_bundle = resolve_soundcloud_stream(
+            &sc_pick.url,
+            &sc_pick.id,
+            sc_pick.stream_hint.as_deref(),
+            "auto",
+            "none",
+            None,
+        )
+        .await
+        .expect("Failed to resolve SoundCloud playback stream");
+        let proxied_sc = srv.register_remote(sc_bundle.stream_url, sc_bundle.headers);
+        let client = crate::presets::build_http_client("direct", 12).unwrap();
+        let resp = client.get(&proxied_sc).send().await.expect("Proxy GET failed");
+        assert!(
+            resp.status().is_success(),
+            "Expected 2xx from local SC proxy, got {}",
+            resp.status()
+        );
+        let body = resp.bytes().await.unwrap();
+        assert!(!body.is_empty(), "SC proxy returned empty payload");
+
+        let ytm_tracks = search_ytmusic("Never Gonna Give You Up", "auto", "none", None)
+            .await
+            .expect("YT Music search failed");
+        let ytm_pick = ytm_tracks.first().expect("No YT Music track found");
+        let ytm_bundle = resolve_online_streams(&ytm_pick.url, true, "auto", "none", None)
+            .await
+            .expect("Failed to resolve YT Music playback stream");
+        let proxied_ytm = srv.register_remote(ytm_bundle.stream_url, ytm_bundle.headers);
+        assert!(proxied_ytm.starts_with("http://127.0.0.1:"));
+        println!(
+            "[LIVE MUSIC PLAY] SC_bytes={} YTM_proxied={}",
+            body.len(),
+            proxied_ytm
+        );
+    }
+}

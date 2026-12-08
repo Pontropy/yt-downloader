@@ -95,6 +95,19 @@ fn main() {
             state::probe_music_sources,
             state::close_music_probe,
             state::confirm_probed_music_download,
+            state::save_custom_search_presets,
+            state::reset_custom_search_presets,
+            state::remove_search_history,
+            state::clear_search_history,
+            state::open_channel_profile,
+            state::close_channel_profile,
+            state::load_channel_popular,
+            state::toggle_subscribe,
+            state::toggle_channel_auto_download,
+            state::check_subscriptions_now,
+            state::open_online_player,
+            state::close_online_player,
+            state::resolve_music_play_url,
             state::enqueue_music_track,
             state::enqueue_music_batch,
             state::refresh_libraries,
@@ -123,4 +136,56 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running YT Downloader");
+}
+
+#[cfg(test)]
+mod tests {
+    use regex::Regex;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn all_frontend_and_state_commands_are_registered_in_invoke_handler() {
+        let app_js = include_str!("../../ui/app.js");
+        let state_rs = include_str!("state.rs");
+        let main_rs = include_str!("main.rs");
+
+        let js_re = Regex::new(r#"\b(?:invoke|call)\(\s*"([a-z0-9_]+)""#).unwrap();
+        let state_re =
+            Regex::new(r"#\[tauri::command[^\]]*\]\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-z0-9_]+)")
+                .unwrap();
+        let handler_re = Regex::new(r"state::([a-z0-9_]+)").unwrap();
+
+        let js_cmds: BTreeSet<String> = js_re
+            .captures_iter(app_js)
+            .map(|c| c[1].to_string())
+            .collect();
+        let state_cmds: BTreeSet<String> = state_re
+            .captures_iter(state_rs)
+            .map(|c| c[1].to_string())
+            .collect();
+        let registered: BTreeSet<String> = handler_re
+            .captures_iter(main_rs)
+            .map(|c| c[1].to_string())
+            .collect();
+
+        let missing_from_handler_js: Vec<_> = js_cmds.difference(&registered).cloned().collect();
+        let missing_from_handler_state: Vec<_> = state_cmds.difference(&registered).cloned().collect();
+        let missing_from_state_js: Vec<_> = js_cmds.difference(&state_cmds).cloned().collect();
+
+        assert!(
+            missing_from_handler_js.is_empty(),
+            "JS invokes missing in main.rs generate_handler!: {:?}",
+            missing_from_handler_js
+        );
+        assert!(
+            missing_from_handler_state.is_empty(),
+            "state.rs #[tauri::command] missing in main.rs generate_handler!: {:?}",
+            missing_from_handler_state
+        );
+        assert!(
+            missing_from_state_js.is_empty(),
+            "JS invokes missing #[tauri::command] in state.rs: {:?}",
+            missing_from_state_js
+        );
+    }
 }
