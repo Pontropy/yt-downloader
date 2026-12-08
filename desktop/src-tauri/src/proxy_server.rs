@@ -351,8 +351,9 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
     Ok(())
 }
 
-fn parse_http_range(range_hdr: Option<&str>, total: u64) -> (&'static str, u64, u64) {
-    let fallback = ("200 OK", 0, total - 1);
+pub fn parse_http_range(range_hdr: Option<&str>, total: u64) -> (&'static str, u64, u64) {
+    let last_idx = total.saturating_sub(1);
+    let fallback = ("200 OK", 0, last_idx);
     let Some(rh) = range_hdr else {
         return fallback;
     };

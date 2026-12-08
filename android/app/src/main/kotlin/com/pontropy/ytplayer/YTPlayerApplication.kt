@@ -6,6 +6,7 @@ import com.pontropy.ytplayer.data.AppSettingsRepository
 import com.pontropy.ytplayer.data.AppUpdateManager
 import com.pontropy.ytplayer.data.AppUpdateUiState
 import com.pontropy.ytplayer.data.DownloadController
+import com.pontropy.ytplayer.data.DownloadHistoryRepository
 import com.pontropy.ytplayer.data.MediaLibraryRepository
 import com.pontropy.ytplayer.data.ReleaseUpdateInfo
 import com.pontropy.ytplayer.data.SubscriptionSyncScheduler
@@ -15,10 +16,12 @@ import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -35,6 +38,8 @@ class YTPlayerApplication : Application() {
     lateinit var settingsRepository: AppSettingsRepository
         private set
     lateinit var libraryRepository: MediaLibraryRepository
+        private set
+    lateinit var historyRepository: DownloadHistoryRepository
         private set
     lateinit var downloadController: DownloadController
         private set
@@ -53,11 +58,13 @@ class YTPlayerApplication : Application() {
         super.onCreate()
         settingsRepository = AppSettingsRepository(this)
         libraryRepository = MediaLibraryRepository(this)
+        historyRepository = DownloadHistoryRepository(this)
         downloadController = DownloadController(
             context = this,
             settingsRepository = settingsRepository,
             libraryRepository = libraryRepository,
             appScope = appScope,
+            historyRepository = historyRepository,
         )
         playerController = PlayerController(this, appScope, libraryRepository)
         appUpdateManager = AppUpdateManager(this)
@@ -80,15 +87,25 @@ class YTPlayerApplication : Application() {
                     runCatching { SubscriptionSyncScheduler.syncSchedule(this@YTPlayerApplication, s) }
                 }
         }
+
+        appScope.launch(Dispatchers.IO) {
+            delay(2_500L)
+            val s = runCatching { settingsRepository.settingsFlow.first() }.getOrNull() ?: return@launch
+            if (s.autoCheckAppUpdates) {
+                checkForAppUpdates(quiet = true)
+            }
+        }
     }
 
-    fun checkForAppUpdates() {
+    fun checkForAppUpdates(quiet: Boolean = false) {
         if (_updateState.value is AppUpdateUiState.Checking ||
             _updateState.value is AppUpdateUiState.Downloading
         ) {
             return
         }
-        _updateState.value = AppUpdateUiState.Checking
+        if (!quiet) {
+            _updateState.value = AppUpdateUiState.Checking
+        }
         appScope.launch {
             val res = appUpdateManager.checkLatestRelease(
                 currentVersion = BuildConfig.VERSION_NAME,
@@ -97,13 +114,17 @@ class YTPlayerApplication : Application() {
             res.onSuccess { rel ->
                 _updateState.value = if (rel.isNewerThanCurrent) {
                     AppUpdateUiState.Available(BuildConfig.VERSION_NAME, rel)
+                } else if (quiet) {
+                    AppUpdateUiState.Idle
                 } else {
                     AppUpdateUiState.UpToDate(BuildConfig.VERSION_NAME, rel)
                 }
             }.onFailure { err ->
-                _updateState.value = AppUpdateUiState.Error(
-                    err.message ?: "Не удалось проверить обновления",
-                )
+                if (!quiet) {
+                    _updateState.value = AppUpdateUiState.Error(
+                        err.message ?: "Не удалось проверить обновления",
+                    )
+                }
             }
         }
     }

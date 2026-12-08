@@ -695,3 +695,54 @@ body::before {
   border-radius: 12px; padding: 9px 12px;
 }
 .probe-fmt-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* Segmented Mini Switch (Queue vs History) & History Pane */
+.seg-mini-switch { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 2px; gap: 2px; }
+.seg-mini-btn {
+  border: 0; background: transparent; color: var(--muted); font-size: 12px; font-weight: 700;
+  padding: 4px 10px; border-radius: 7px; cursor: pointer;
+}
+.seg-mini-btn.active { background: var(--primary); color: var(--btn-fg); }
+.history-pane { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }
+.history-filter-input { padding: 6px 10px; font-size: 12.5px; }
+.history-item {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.history-item-meta { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.src-badge.lrc { background: color-mix(in srgb, var(--success) 16%, var(--surface)); color: var(--success); border: 1px solid color-mix(in srgb, var(--success) 40%, transparent); }
+
+/* Synced Lyrics Karaoke Modal */
+.lyrics-container {
+  max-height: 440px; min-height: 240px; overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+  padding: 18px 16px; display: flex; flex-direction: column; gap: 8px;
+}
+.lyric-line {
+  padding: 6px 10px; border-radius: 8px; font-size: 15px; line-height: 1.45;
+  color: var(--muted); transition: all 0.18s ease; cursor: pointer;
+}
+.lyric-line:hover { background: color-mix(in srgb, var(--primary) 10%, transparent); color: var(--text); }
+.lyric-line.past { opacity: 0.62; }
+.lyric-line.active {
+  color: var(--text); font-size: 17px; font-weight: 700;
+  background: color-mix(in srgb, var(--primary) 18%, var(--surface));
+  border-left: 3px solid var(--primary); padding-left: 12px;
+}
+.lyric-line.plain { cursor: default; color: var(--text); opacity: 0.92; }
+
+/* LAN Wi-Fi QR Transfer Modal */
+.lan-sync-grid { display: grid; grid-template-columns: 240px 1fr; gap: 18px; align-items: center; }
+.qr-box {
+  background: #fff; padding: 10px; border-radius: 14px; display: grid; place-items: center;
+  border: 2px solid var(--primary);
+}
+.qr-box svg { width: 216px; height: 216px; display: block; }
+.pin-badge {
+  display: inline-block; font-family: monospace; font-size: 20px; font-weight: 800; letter-spacing: 4px;
+  background: var(--panel); color: var(--primary); border: 1px solid var(--primary);
+  padding: 6px 14px; border-radius: 10px; margin: 6px 0;
+}
+@media (max-width: 720px) {
+  .lan-sync-grid { grid-template-columns: 1fr; }
+}

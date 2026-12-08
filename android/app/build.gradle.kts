@@ -23,8 +23,8 @@ android {
     applicationId = "com.pontropy.ytplayer"
     minSdk = 26
     targetSdk = 36
-    versionCode = 7
-    versionName = "0.4.1"
+    versionCode = 8
+    versionName = "0.5.0"
     buildConfigField("String", "GITHUB_REPO", "\"Pontropy/yt-downloader\"")
   }
 
@@ -140,6 +140,9 @@ dependencies {
   // Thumbnails
   implementation(libs.coil.compose)
   implementation(libs.coil.network.okhttp)
+
+  // QR Scanner for LAN Wi-Fi Sync
+  implementation(libs.zxing.android.embedded)
 
   // Unit & Instrumented Tests
   testImplementation(libs.junit)

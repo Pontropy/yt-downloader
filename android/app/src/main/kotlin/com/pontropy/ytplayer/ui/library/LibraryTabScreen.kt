@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -110,6 +111,7 @@ fun LibraryTabScreen(
     onDeletePlaylist: (String) -> Unit,
     onAddEntryToPlaylist: (playlistId: String, entryId: String) -> Unit,
     onRemoveEntryFromPlaylist: (playlistId: String, entryId: String) -> Unit,
+    onOpenLanSync: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val defaultFilter = if (activeSection == AppSection.MUSIC) LibraryFilter.AUDIO else LibraryFilter.VIDEO
@@ -237,6 +239,20 @@ fun LibraryTabScreen(
                             )
                         },
                         label = { Text("EQ") },
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = onOpenLanSync,
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Wifi,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text("С ПК (Wi-Fi)") },
                     )
                 }
             }

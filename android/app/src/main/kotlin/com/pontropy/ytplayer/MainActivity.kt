@@ -53,11 +53,14 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -66,6 +69,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -87,6 +91,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.pontropy.ytplayer.data.AppSection
 import com.pontropy.ytplayer.data.AppSettings
+import com.pontropy.ytplayer.data.AppUpdateUiState
 import com.pontropy.ytplayer.data.AudioLanguages
 import com.pontropy.ytplayer.data.ChannelProfileUiState
 import com.pontropy.ytplayer.data.MediaEntry
@@ -95,20 +100,24 @@ import com.pontropy.ytplayer.data.MusicArtistUiState
 import com.pontropy.ytplayer.data.MusicSourceProbeState
 import com.pontropy.ytplayer.data.PendingDownloadSpec
 import com.pontropy.ytplayer.data.PreviewState
+import com.pontropy.ytplayer.data.ProfileBackupManager
 import com.pontropy.ytplayer.data.QueueItemStatus
 import com.pontropy.ytplayer.data.SearchSource
 import com.pontropy.ytplayer.data.UrlValidator
 import com.pontropy.ytplayer.ui.download.DownloadPickerSheet
 import com.pontropy.ytplayer.ui.download.DownloadTabScreen
 import com.pontropy.ytplayer.ui.download.MusicSourcePickerSheet
+import com.pontropy.ytplayer.ui.formatFileSize
 import com.pontropy.ytplayer.ui.library.LibraryTabScreen
 import com.pontropy.ytplayer.ui.player.AudioEqualizerDialog
 import com.pontropy.ytplayer.ui.player.FullPlayerOverlay
 import com.pontropy.ytplayer.ui.player.MiniPlayerBar
 import com.pontropy.ytplayer.ui.search.SearchTabScreen
+import com.pontropy.ytplayer.ui.settings.LanSyncDialog
 import com.pontropy.ytplayer.ui.settings.SettingsTabScreen
 import com.pontropy.ytplayer.ui.theme.YTPlayerTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -124,6 +133,62 @@ class MainActivity : ComponentActivity() {
     private var pendingSharedUrl by mutableStateOf<String?>(null)
     private var isInPipState by mutableStateOf(false)
     private var activeVideoInFullPlayer = false
+    private var pendingSnackbarMessage by mutableStateOf<Pair<Long, String>?>(null)
+
+    private val exportProfileLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            val app = application as YTPlayerApplication
+            lifecycleScope.launch {
+                val res = runCatching {
+                    val s = app.settingsRepository.settingsFlow.first()
+                    val backup = ProfileBackupManager.buildBackup(
+                        settings = s,
+                        entries = app.libraryRepository.entries.value,
+                        playlists = app.libraryRepository.playlists.value,
+                        history = app.historyRepository.entries.value,
+                    )
+                    val jsonStr = ProfileBackupManager.encodeBackup(backup)
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(jsonStr.toByteArray(Charsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+                pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
+                    onSuccess = { "Профиль (подписки, плейлисты, история) экспортирован" },
+                    onFailure = { "Ошибка экспорта: ${it.message}" },
+                )
+            }
+        }
+    }
+
+    private val importProfileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val app = application as YTPlayerApplication
+            lifecycleScope.launch {
+                val res = runCatching {
+                    val raw = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                        it.readText()
+                    } ?: error("Не удалось прочитать файл")
+                    val backup = ProfileBackupManager.decodeBackup(raw)
+                    ProfileBackupManager.applyBackup(
+                        backup = backup,
+                        settingsRepository = app.settingsRepository,
+                        libraryRepository = app.libraryRepository,
+                        historyRepository = app.historyRepository,
+                    )
+                }
+                pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
+                    onSuccess = { r ->
+                        "Импортировано: подписок +${r.subscriptionsAdded}, плейлистов +${r.playlistsAdded}, истории +${r.historyAdded}"
+                    },
+                    onFailure = { "Ошибка импорта JSON: ${it.message}" },
+                )
+            }
+        }
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -210,6 +275,8 @@ class MainActivity : ComponentActivity() {
             val queue by app.downloadController.queue.collectAsStateWithLifecycle()
             val libraryEntries by app.libraryRepository.entries.collectAsStateWithLifecycle()
             val userPlaylists by app.libraryRepository.playlists.collectAsStateWithLifecycle()
+            val historyEntries by app.historyRepository.entries.collectAsStateWithLifecycle()
+            val enqueueNotice by app.downloadController.enqueueNotice.collectAsStateWithLifecycle()
             val playerState by app.playerController.state.collectAsStateWithLifecycle()
             val playerInstance by app.playerController.playerInstance.collectAsStateWithLifecycle()
             val updateState by app.updateState.collectAsStateWithLifecycle()
@@ -226,6 +293,9 @@ class MainActivity : ComponentActivity() {
             val keyboardController = LocalSoftwareKeyboardController.current
             var isFullPlayerOpen by rememberSaveable { mutableStateOf(false) }
             var isEqDialogOpen by rememberSaveable { mutableStateOf(false) }
+            var isLanSyncDialogOpen by remember { mutableStateOf(false) }
+            var autoUpdateDialogDismissed by rememberSaveable { mutableStateOf(false) }
+            var autoUpdateInDialog by remember { mutableStateOf(false) }
             var pickerUrls by remember { mutableStateOf<List<String>?>(null) }
 
             val activeSection = settings.activeSection
@@ -249,6 +319,15 @@ class MainActivity : ComponentActivity() {
                 val err = playerState.playerError ?: return@LaunchedEffect
                 snackbarHostState.showSnackbar("Ошибка воспроизведения: $err")
                 app.playerController.clearPlayerError()
+            }
+            LaunchedEffect(enqueueNotice) {
+                val note = enqueueNotice ?: return@LaunchedEffect
+                snackbarHostState.showSnackbar(note.second)
+            }
+            LaunchedEffect(pendingSnackbarMessage) {
+                val msg = pendingSnackbarMessage ?: return@LaunchedEffect
+                snackbarHostState.showSnackbar(msg.second)
+                pendingSnackbarMessage = null
             }
 
             fun dismissSearchChrome() {
@@ -519,6 +598,22 @@ class MainActivity : ComponentActivity() {
                                                 previewState = previewState,
                                                 progressState = progressState,
                                                 queue = queue,
+                                                historyEntries = historyEntries,
+                                                onRetryHistoryEntry = { entry ->
+                                                    app.downloadController.retryHistoryEntry(entry) { app.ensureEngineReady() }
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar("Повтор: ${entry.title}")
+                                                    }
+                                                },
+                                                onRemoveHistoryEntry = { hid ->
+                                                    scope.launch { app.historyRepository.removeEntry(hid) }
+                                                },
+                                                onClearHistory = {
+                                                    scope.launch {
+                                                        app.historyRepository.clearAll()
+                                                        snackbarHostState.showSnackbar("История загрузок очищена")
+                                                    }
+                                                },
                                             )
                                         }
 
@@ -712,6 +807,7 @@ class MainActivity : ComponentActivity() {
                                                         app.libraryRepository.removeEntryFromPlaylist(plId, entryId)
                                                     }
                                                 },
+                                                onOpenLanSync = { isLanSyncDialogOpen = true },
                                             )
                                         }
 
@@ -792,6 +888,22 @@ class MainActivity : ComponentActivity() {
                                                     scope.launch { app.settingsRepository.setHasCookiesFile(false) }
                                                 },
                                                 onUpdateYtDlp = { app.downloadController.updateYtDlp() },
+                                                onSkipDuplicatesToggle = { enabled ->
+                                                    scope.launch { app.settingsRepository.setSkipDuplicates(enabled) }
+                                                },
+                                                onAutoFetchLyricsToggle = { enabled ->
+                                                    scope.launch { app.settingsRepository.setAutoFetchLyrics(enabled) }
+                                                },
+                                                onAutoCheckAppUpdatesToggle = { enabled ->
+                                                    scope.launch { app.settingsRepository.setAutoCheckAppUpdates(enabled) }
+                                                },
+                                                onExportProfileJson = {
+                                                    exportProfileLauncher.launch("yt-downloader-profile.json")
+                                                },
+                                                onImportProfileJson = {
+                                                    importProfileLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                                                },
+                                                onOpenLanSync = { isLanSyncDialogOpen = true },
                                             )
                                         }
                                     }
@@ -858,6 +970,138 @@ class MainActivity : ComponentActivity() {
                             controller = app.playerController,
                             onDismiss = { isEqDialogOpen = false },
                         )
+                    }
+
+                    if (isLanSyncDialogOpen) {
+                        LanSyncDialog(
+                            settings = settings,
+                            libraryRepository = app.libraryRepository,
+                            settingsRepository = app.settingsRepository,
+                            historyRepository = app.historyRepository,
+                            onDismiss = { isLanSyncDialogOpen = false },
+                            onCompleted = { msg ->
+                                pendingSnackbarMessage = System.currentTimeMillis() to msg
+                            },
+                        )
+                    }
+
+                    // Startup / Auto-detected App Update Dialog
+                    val shouldShowAutoUpdatePopup = !autoUpdateDialogDismissed &&
+                        settings.autoCheckAppUpdates &&
+                        currentTab != AppTab.SETTINGS &&
+                        when (val us = updateState) {
+                            is AppUpdateUiState.Available -> us.release.tagName != settings.dismissedUpdateTag
+                            is AppUpdateUiState.Downloading -> autoUpdateInDialog
+                            is AppUpdateUiState.ReadyToInstall -> autoUpdateInDialog
+                            else -> false
+                        }
+                    if (shouldShowAutoUpdatePopup) {
+                        when (val us = updateState) {
+                            is AppUpdateUiState.Available -> {
+                                val rel = us.release
+                                AlertDialog(
+                                    onDismissRequest = { autoUpdateDialogDismissed = true },
+                                    title = { Text("Доступно обновление ${rel.tagName}") },
+                                    text = {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text("Вышла новая версия: ${rel.releaseName}")
+                                            if (rel.apkSizeBytes > 0L) {
+                                                Text(
+                                                    "Размер APK: ${formatFileSize(rel.apkSizeBytes)}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            if (rel.notes.isNotBlank()) {
+                                                Text(
+                                                    rel.notes,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    maxLines = 6,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = {
+                                                autoUpdateInDialog = true
+                                                app.downloadAppUpdate(rel) { apkFile ->
+                                                    runCatching {
+                                                        startActivity(app.appUpdateManager.createInstallIntent(apkFile))
+                                                    }
+                                                }
+                                            },
+                                            enabled = !rel.apkUrl.isNullOrBlank(),
+                                        ) {
+                                            Text("Скачать и установить")
+                                        }
+                                    },
+                                    dismissButton = {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            TextButton(onClick = {
+                                                autoUpdateDialogDismissed = true
+                                                scope.launch { app.settingsRepository.setDismissedUpdateTag(rel.tagName) }
+                                            }) {
+                                                Text("Пропустить")
+                                            }
+                                            TextButton(onClick = { autoUpdateDialogDismissed = true }) {
+                                                Text("Позже")
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                            is AppUpdateUiState.Downloading -> {
+                                AlertDialog(
+                                    onDismissRequest = { },
+                                    title = { Text("Скачивание ${us.release.tagName}") },
+                                    text = {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text("Загружаем APK: ${us.percent ?: 0}%")
+                                            val pct = us.percent
+                                            if (pct != null) {
+                                                LinearProgressIndicator(
+                                                    progress = { pct / 100f },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                            } else {
+                                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                            }
+                                        }
+                                    },
+                                    confirmButton = {},
+                                    dismissButton = {
+                                        TextButton(onClick = { autoUpdateDialogDismissed = true }) {
+                                            Text("Свернуть в Настройки")
+                                        }
+                                    },
+                                )
+                            }
+                            is AppUpdateUiState.ReadyToInstall -> {
+                                AlertDialog(
+                                    onDismissRequest = { autoUpdateDialogDismissed = true },
+                                    title = { Text("Обновление готово") },
+                                    text = { Text("APK ${us.release.tagName} загружен и готов к установке.") },
+                                    confirmButton = {
+                                        Button(onClick = {
+                                            autoUpdateDialogDismissed = true
+                                            runCatching {
+                                                startActivity(app.appUpdateManager.createInstallIntent(us.apkFile))
+                                            }
+                                        }) {
+                                            Text("Установить")
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { autoUpdateDialogDismissed = true }) {
+                                            Text("Позже")
+                                        }
+                                    },
+                                )
+                            }
+                            else -> Unit
+                        }
                     }
 
                     if (isFullPlayerOpen && playerState.currentEntry != null) {

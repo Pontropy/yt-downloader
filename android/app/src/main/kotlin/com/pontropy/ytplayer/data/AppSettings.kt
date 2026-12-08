@@ -70,6 +70,10 @@ data class AppSettings(
     val autoCheckIntervalHours: Int = 24,
     val autoCheckWifiOnly: Boolean = true,
     val autoDownloadSubscriptions: Boolean = false,
+    val skipDuplicates: Boolean = true,
+    val autoFetchLyrics: Boolean = true,
+    val autoCheckAppUpdates: Boolean = true,
+    val dismissedUpdateTag: String? = null,
 ) {
     val defaultVideoPreset: QualityPreset
         get() = QualityPreset.fromIdOrNull(defaultVideoPresetId)?.takeIf { !it.isAudioOnly } ?: QualityPreset.VIDEO_MAX
@@ -107,6 +111,10 @@ class AppSettingsRepository(private val context: Context) {
         val AUTO_CHECK_INTERVAL_HOURS = intPreferencesKey("auto_check_interval_hours")
         val AUTO_CHECK_WIFI_ONLY = booleanPreferencesKey("auto_check_wifi_only")
         val AUTO_DOWNLOAD_SUBS = booleanPreferencesKey("auto_download_subscriptions")
+        val SKIP_DUPLICATES = booleanPreferencesKey("skip_duplicates")
+        val AUTO_FETCH_LYRICS = booleanPreferencesKey("auto_fetch_lyrics")
+        val AUTO_CHECK_APP_UPDATES = booleanPreferencesKey("auto_check_app_updates")
+        val DISMISSED_UPDATE_TAG = stringPreferencesKey("dismissed_update_tag")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -163,6 +171,10 @@ class AppSettingsRepository(private val context: Context) {
             autoCheckIntervalHours = intervalHours,
             autoCheckWifiOnly = prefs[Keys.AUTO_CHECK_WIFI_ONLY] ?: true,
             autoDownloadSubscriptions = prefs[Keys.AUTO_DOWNLOAD_SUBS] ?: false,
+            skipDuplicates = prefs[Keys.SKIP_DUPLICATES] ?: true,
+            autoFetchLyrics = prefs[Keys.AUTO_FETCH_LYRICS] ?: true,
+            autoCheckAppUpdates = prefs[Keys.AUTO_CHECK_APP_UPDATES] ?: true,
+            dismissedUpdateTag = prefs[Keys.DISMISSED_UPDATE_TAG]?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -339,6 +351,61 @@ class AppSettingsRepository(private val context: Context) {
 
     suspend fun setAutoDownloadSubscriptions(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.AUTO_DOWNLOAD_SUBS] = enabled }
+    }
+
+    suspend fun setSkipDuplicates(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.SKIP_DUPLICATES] = enabled }
+    }
+
+    suspend fun setAutoFetchLyrics(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.AUTO_FETCH_LYRICS] = enabled }
+    }
+
+    suspend fun setAutoCheckAppUpdates(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.AUTO_CHECK_APP_UPDATES] = enabled }
+    }
+
+    suspend fun setDismissedUpdateTag(tag: String?) {
+        context.settingsDataStore.edit {
+            if (tag.isNullOrBlank()) it.remove(Keys.DISMISSED_UPDATE_TAG)
+            else it[Keys.DISMISSED_UPDATE_TAG] = tag
+        }
+    }
+
+    suspend fun applyPortableProfile(
+        themeMode: AppThemeMode?,
+        defaultVideoPreset: QualityPreset,
+        defaultMusicPreset: QualityPreset,
+        videoAudioCode: String,
+        maxConcurrent: Int,
+        downloadSubtitles: Boolean,
+        sponsorBlockEnabled: Boolean,
+        skipDuplicates: Boolean,
+        autoFetchLyrics: Boolean,
+        autoCheckSubscriptions: Boolean,
+        autoCheckIntervalHours: Int,
+        autoDownloadSubscriptions: Boolean,
+        customSearchPresets: List<String>,
+        recentSearchQueries: List<String>,
+        subscribedChannels: List<SubscribedChannel>,
+    ) {
+        context.settingsDataStore.edit { prefs ->
+            themeMode?.let { prefs[Keys.THEME] = it.id }
+            if (!defaultVideoPreset.isAudioOnly) prefs[Keys.DEFAULT_VIDEO_PRESET] = defaultVideoPreset.id
+            if (defaultMusicPreset.isAudioOnly) prefs[Keys.DEFAULT_MUSIC_PRESET] = defaultMusicPreset.id
+            prefs[Keys.VIDEO_AUDIO] = AudioLanguages.normalizeCode(videoAudioCode)
+            prefs[Keys.MAX_CONCURRENT] = maxConcurrent.coerceIn(1, 3)
+            prefs[Keys.DOWNLOAD_SUBS] = downloadSubtitles
+            prefs[Keys.SPONSOR_BLOCK] = sponsorBlockEnabled
+            prefs[Keys.SKIP_DUPLICATES] = skipDuplicates
+            prefs[Keys.AUTO_FETCH_LYRICS] = autoFetchLyrics
+            prefs[Keys.AUTO_CHECK_SUBS] = autoCheckSubscriptions
+            prefs[Keys.AUTO_CHECK_INTERVAL_HOURS] = if (autoCheckIntervalHours == 12) 12 else 24
+            prefs[Keys.AUTO_DOWNLOAD_SUBS] = autoDownloadSubscriptions
+            prefs[Keys.CUSTOM_SEARCH_PRESETS] = json.encodeToString(customSearchPresets)
+            prefs[Keys.RECENT_SEARCHES] = json.encodeToString(recentSearchQueries)
+            prefs[Keys.SUBSCRIBED_CHANNELS] = json.encodeToString(subscribedChannels)
+        }
     }
 
     private fun decodeSubs(raw: String?): List<SubscribedChannel> =

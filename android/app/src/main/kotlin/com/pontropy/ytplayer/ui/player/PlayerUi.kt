@@ -464,14 +464,19 @@ fun FullPlayerOverlay(
                             )
                         }
                     }
-                    if (state.subtitleCues.isNotEmpty()) {
+                    if (entry.isAudioOnly || state.subtitleCues.isNotEmpty()) {
                         IconButton(
-                            onClick = { showSyncedLyrics = !showSyncedLyrics },
+                            onClick = {
+                                showSyncedLyrics = !showSyncedLyrics
+                                if (showSyncedLyrics && entry.isAudioOnly && state.subtitleCues.isEmpty() && !state.lyricsLoading) {
+                                    controller.fetchLyricsForCurrentTrack(false)
+                                }
+                            },
                             modifier = Modifier.size(36.dp),
                         ) {
                             Icon(
                                 Icons.Default.Article,
-                                contentDescription = "Текст / таймкоды субтитров",
+                                contentDescription = if (entry.isAudioOnly) "Текст песни (.lrc)" else "Текст / таймкоды субтитров",
                                 tint = if (showSyncedLyrics) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
@@ -587,15 +592,79 @@ fun FullPlayerOverlay(
                         .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (showSyncedLyrics && state.subtitleCues.isNotEmpty()) {
-                        SyncedLyricsPanel(
-                            cues = state.subtitleCues,
-                            positionMsFlow = positionMsFlow,
-                            onSeekTo = { controller.seekTo(it) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(260.dp),
-                        )
+                    if (showSyncedLyrics) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = state.lyricsSource?.let { "Текст: $it" } ?: "Текст песни (LRCLIB)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                TextButton(
+                                    onClick = { controller.fetchLyricsForCurrentTrack(forceRefresh = true) },
+                                    enabled = !state.lyricsLoading,
+                                ) {
+                                    Text("Найти заново")
+                                }
+                            }
+                            when {
+                                state.lyricsLoading -> {
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(230.dp)
+                                            .clip(MaterialTheme.shapes.large),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            androidx.compose.material3.CircularProgressIndicator()
+                                        }
+                                    }
+                                }
+                                state.subtitleCues.isNotEmpty() -> {
+                                    SyncedLyricsPanel(
+                                        cues = state.subtitleCues,
+                                        positionMsFlow = positionMsFlow,
+                                        onSeekTo = { controller.seekTo(it) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(230.dp),
+                                    )
+                                }
+                                else -> {
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(230.dp)
+                                            .clip(MaterialTheme.shapes.large),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.fillMaxSize().padding(16.dp),
+                                            verticalArrangement = Arrangement.Center,
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            Text(
+                                                text = state.lyricsError ?: "Текст пока не загружен",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Spacer(Modifier.height(8.dp))
+                                            TextButton(onClick = { controller.fetchLyricsForCurrentTrack(true) }) {
+                                                Text("Поискать на LRCLIB")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         Box(
                             modifier = Modifier

@@ -1102,10 +1102,17 @@ pub async fn check_latest_github_release(
     let title_re = Regex::new(r"(?is)<title>(.*?)</title>").unwrap();
     let release_name = title_re
         .captures(&page_html)
-        .map(|c| c[1].trim().to_string())
+        .map(|c| {
+            c[1].replace("&amp;", "&")
+                .replace("&quot;", "\"")
+                .trim()
+                .strip_suffix(" · Pontropy/yt-downloader · GitHub")
+                .unwrap_or(c[1].replace("&amp;", "&").trim())
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("Release {tag}"));
-    let eff_tag = extract_platform_release_version("Desktop", &tag, &release_name, &page_html);
+    let eff_tag = extract_platform_release_version("Desktop", &tag, &release_name, &release_name);
 
     let mut asset_url: Option<String> = None;
     let mut asset_name: Option<String> = None;
@@ -1179,16 +1186,18 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live internet access"]
     async fn live_github_updater_smoke() {
-        let info = check_latest_github_release("1.0.4", DEFAULT_DESKTOP_REPO_SLUG, "auto")
+        let info = check_latest_github_release("0.1.0", DEFAULT_DESKTOP_REPO_SLUG, "auto")
             .await
             .expect("Failed to check Pontropy/yt-downloader release");
         println!(
             "[LIVE OTA] tag={} name='{}' asset={:?} url={:?} newer={}",
             info.tag_name, info.release_name, info.asset_name, info.asset_url, info.is_newer_than_current
         );
-        assert_eq!(info.tag_name, "v1.0.4");
+        assert!(info.tag_name.starts_with('v'));
+        assert!(is_remote_newer("0.1.0", &info.tag_name));
+        assert!(!is_remote_newer("99.0.0", &info.tag_name));
         assert_eq!(info.asset_name.as_deref(), Some("YT.Downloader.exe"));
-        assert!(!info.is_newer_than_current);
+        assert!(info.is_newer_than_current);
     }
 
     #[test]

@@ -38,6 +38,7 @@ data class MediaEntry(
     val fileSizeBytes: Long,
     val createdAtMillis: Long,
     val subtitlePath: String? = null,
+    val lyricsPath: String? = null,
     val isFavorite: Boolean = false,
     val lastPositionMs: Long = 0L,
     val presetId: String = "",
@@ -119,6 +120,7 @@ class MediaLibraryRepository(private val context: Context) {
     suspend fun importDownloadedFile(
         stagedFile: File,
         subtitleFile: File? = null,
+        lyricsFile: File? = null,
         title: String,
         artist: String,
         album: String = "",
@@ -175,6 +177,19 @@ class MediaLibraryRepository(private val context: Context) {
                 }
             }
 
+            var importedLyricsPath: String? = null
+            if (lyricsFile != null && lyricsFile.exists()) {
+                val targetLrc = LyricsClient.lrcSidecarForAudio(targetFile)
+                runCatching {
+                    lyricsFile.copyTo(targetLrc, overwrite = true)
+                    lyricsFile.delete()
+                    importedLyricsPath = targetLrc.absolutePath
+                }
+            } else {
+                val existingSidecar = LyricsClient.lrcSidecarForAudio(targetFile)
+                if (existingSidecar.isFile) importedLyricsPath = existingSidecar.absolutePath
+            }
+
             val exportedCustom = if (!customTreeUri.isNullOrBlank()) {
                 exportToSafFolder(targetFile, ext, customTreeUri)
             } else {
@@ -201,6 +216,7 @@ class MediaLibraryRepository(private val context: Context) {
                 fileSizeBytes = targetFile.length(),
                 createdAtMillis = System.currentTimeMillis(),
                 subtitlePath = importedSubPath,
+                lyricsPath = importedLyricsPath,
                 presetId = preset.id,
             )
 
@@ -277,11 +293,23 @@ class MediaLibraryRepository(private val context: Context) {
         }
     }
 
+    suspend fun attachLyricsFile(entryId: String, lrcPath: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val updated = _entries.value.map {
+                if (it.id == entryId) it.copy(lyricsPath = lrcPath) else it
+            }
+            _entries.value = updated
+            saveToDisk(updated)
+        }
+    }
+
     suspend fun deleteEntry(entryId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             val target = _entries.value.firstOrNull { it.id == entryId } ?: return@withContext
             File(target.filePath).delete()
             target.subtitlePath?.let { File(it).delete() }
+            target.lyricsPath?.let { File(it).delete() }
+            LyricsClient.lrcSidecarForAudio(File(target.filePath)).takeIf { it.exists() }?.delete()
             val updated = _entries.value.filterNot { it.id == entryId }
             _entries.value = updated
             saveToDisk(updated)

@@ -247,7 +247,13 @@ class AppUpdateManager(private val context: Context) {
                 if (tagConn.responseCode in 200..299) {
                     val pageHtml = tagConn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                     Regex("""<title>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                        .find(pageHtml)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                        .find(pageHtml)?.groupValues?.getOrNull(1)
+                        ?.replace("&amp;", "&")
+                        ?.replace("&quot;", "\"")
+                        ?.trim()
+                        ?.removeSuffix(" · $repoSlug · GitHub")
+                        ?.trim()
+                        .orEmpty()
                 } else ""
             } finally {
                 tagConn.disconnect()

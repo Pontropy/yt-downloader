@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Notify;
 
+use crate::lyrics::{lrc_sidecar_path, resolve_lyrics_for_track};
 use crate::presets::{
     build_http_client, format_audio_label, get_ytdlp_preset_args, get_ytdlp_subtitle_args,
     is_audio_quality, normalize_audio_mode, normalize_cookies_browser, normalize_cookies_file,
@@ -96,6 +97,8 @@ pub struct QueueItem {
     pub error: Option<String>,
     pub download_subtitles: bool,
     pub sponsorblock: bool,
+    #[serde(default)]
+    pub auto_fetch_lyrics: bool,
     #[serde(default)]
     pub metadata_overrides: Option<MetadataOverrides>,
 }
@@ -1213,6 +1216,58 @@ pub async fn run_download_task<F>(
                     if let Some(ref overrides) = item.metadata_overrides {
                         let _ = apply_audio_tags_and_cover(&dest, overrides, &proxy_setting).await;
                     }
+                    if item.auto_fetch_lyrics
+                        && !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed)
+                        && !lrc_sidecar_path(&dest).is_file()
+                    {
+                        emit(DownloadProgressEvent::Progress {
+                            percent: Some(99.0),
+                            speed: String::new(),
+                            eta: String::new(),
+                            stage_label: "Текст песни (.lrc)...".into(),
+                        });
+                        let (mut l_title, mut l_artist, mut l_album, mut l_dur) = (
+                            item.title.clone().unwrap_or_default(),
+                            item.artist.clone().unwrap_or_default(),
+                            item.metadata_overrides
+                                .as_ref()
+                                .and_then(|o| o.album.clone())
+                                .unwrap_or_default(),
+                            0u64,
+                        );
+                        if let Ok(probe) = Probe::open(&dest) {
+                            if let Ok(tagged) = probe.read() {
+                                l_dur = tagged.properties().duration().as_secs();
+                                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                                    if let Some(t) = tag.title().filter(|s| !s.trim().is_empty()) {
+                                        l_title = t.trim().to_string();
+                                    }
+                                    if let Some(a) = tag.artist().filter(|s| !s.trim().is_empty()) {
+                                        l_artist = a.trim().to_string();
+                                    }
+                                    if let Some(al) = tag.album().filter(|s| !s.trim().is_empty()) {
+                                        l_album = al.trim().to_string();
+                                    }
+                                }
+                            }
+                        }
+                        if !l_title.trim().is_empty() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(6),
+                                resolve_lyrics_for_track(
+                                    &l_title,
+                                    &l_artist,
+                                    &l_album,
+                                    l_dur,
+                                    Some(&dest),
+                                    true,
+                                    false,
+                                    &proxy_setting,
+                                ),
+                            )
+                            .await;
+                        }
+                    }
                 }
                 moved_main = Some(dest);
             }
@@ -1379,6 +1434,7 @@ mod tests {
             error: None,
             download_subtitles: false,
             sponsorblock: true,
+            auto_fetch_lyrics: false,
             metadata_overrides: None,
         };
 

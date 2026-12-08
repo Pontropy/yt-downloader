@@ -96,6 +96,14 @@
   let videoSubsCues = [];
   let videoSeekDragging = false;
 
+  // Queue vs History sub-tabs + Synced Lyrics + SMTC throttle state
+  let videoQueuePane = "queue"; // "queue" | "history"
+  let musicQueuePane = "queue"; // "queue" | "history"
+  let lyricsTrack = null;
+  let lyricsData = null;
+  let activeLyricIdx = -1;
+  let lastSmtcSyncMs = 0;
+
   const esc = (s) =>
     String(s ?? "")
       .replaceAll("&", "&amp;")
@@ -334,7 +342,8 @@
       try {
         const res = await invoke("resolve_music_play_url", { track: tr });
         if (mySeq !== playReqSeq) return;
-        srcUrl = res.stream_url;
+        srcUrl = res && res.stream_url;
+        if (!srcUrl) throw new Error("Аудиопоток не найден");
         tr.stream_url = srcUrl;
         el("mp-artist").textContent = `${tr.artist || "—"} · ${String(res.resolved_source || tr.source).toUpperCase()}`;
       } catch (e) {
@@ -349,11 +358,117 @@
     aud.src = srcUrl;
     aud.volume = Number(el("mp-vol").value || 0.9);
     aud.playbackRate = Number(el("mp-speed").value || 1);
+    syncSmtcNow(true);
+    if (!el("lyrics-backdrop").classList.contains("hidden")) {
+      void openLyricsForTrack(tr, false);
+    }
     aud.play().catch((e) => {
       if (mySeq === playReqSeq) showToast(`Ошибка воспроизведения: ${e}`, "error");
     });
     renderMusicSearch(state);
     renderMusicLibrary(state);
+  }
+
+  function syncSmtcNow(isPlaying) {
+    const tr = musicQueue[musicIdx];
+    const aud = el("music-audio-el");
+    const hasMedia = Boolean(tr && aud);
+    const durMs = hasMedia && Number.isFinite(aud.duration) ? Math.round(aud.duration * 1000) : Math.round((tr?.duration_seconds || 0) * 1000);
+    const posMs = hasMedia && Number.isFinite(aud.currentTime) ? Math.round(aud.currentTime * 1000) : 0;
+    invoke("update_now_playing_smtc", {
+      title: tr?.title || "",
+      artist: tr?.artist || "",
+      album: tr?.album || "",
+      coverUrl: tr?.cover_url || tr?.thumbnail_url || null,
+      isPlaying: Boolean(isPlaying),
+      hasMedia,
+      positionMs: posMs,
+      durationMs: durMs,
+    }).catch(() => {});
+  }
+
+  function updateSyncedLyricHighlight(curSec) {
+    if (!lyricsData || !lyricsData.synced || !lyricsData.lines || !lyricsData.lines.length) return;
+    if (el("lyrics-backdrop").classList.contains("hidden")) return;
+    const curTr = musicQueue[musicIdx];
+    if (!curTr || !lyricsTrack) return;
+    if ((curTr.path && curTr.path !== lyricsTrack.path) || (!curTr.path && curTr.title !== lyricsTrack.title)) return;
+
+    const curMs = Math.max(0, Math.round(curSec * 1000));
+    const lines = lyricsData.lines;
+    let found = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].time_ms <= curMs) found = i;
+      else break;
+    }
+    if (found === activeLyricIdx) return;
+    activeLyricIdx = found;
+
+    const container = el("lyrics-body");
+    container.querySelectorAll(".lyric-line").forEach((node) => {
+      const i = Number(node.dataset.lrcIdx);
+      node.classList.toggle("active", i === found);
+      node.classList.toggle("past", found >= 0 && i < found);
+      if (i === found) {
+        node.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+  }
+
+  async function openLyricsForTrack(tr, forceRefresh = false) {
+    if (!tr) {
+      showToast("Сначала выберите трек", "info");
+      return;
+    }
+    lyricsTrack = tr;
+    activeLyricIdx = -1;
+    el("lyrics-cover").src = tr.cover_url || tr.thumbnail_url || FALLBACK_AVATAR;
+    el("lyrics-title").textContent = tr.title || "Текст песни";
+    el("lyrics-sub").textContent = [tr.artist, tr.album].filter(Boolean).join(" · ") || "—";
+    el("lyrics-status-badge").textContent = "Поиск LRCLIB...";
+    el("btn-lyrics-save").classList.add("hidden");
+    el("lyrics-body").innerHTML = `<div class="empty-state">Загружаем синхронизированный текст...</div>`;
+    el("lyrics-backdrop").classList.remove("hidden");
+
+    try {
+      const res = await invoke("fetch_track_lyrics", {
+        title: tr.title || "",
+        artist: tr.artist || "",
+        album: tr.album || "",
+        durationSeconds: Number(tr.duration_seconds || 0),
+        filePath: tr.path || null,
+        saveToFile: Boolean(tr.path),
+        forceRefresh: Boolean(forceRefresh),
+      });
+      if (lyricsTrack !== tr) return;
+      lyricsData = res;
+      el("lyrics-status-badge").textContent = res.source === "local"
+        ? (res.synced ? "Локальный .lrc (синхр.)" : "Локальный текст")
+        : (res.synced ? "LRCLIB · Синхронизирован" : "LRCLIB · Обычный текст");
+      el("btn-lyrics-save").classList.toggle("hidden", !tr.path);
+
+      if (!res.lines || !res.lines.length) {
+        el("lyrics-body").innerHTML = `<div class="empty-state">${esc(res.plain_text || "Текст не найден")}</div>`;
+        return;
+      }
+      el("lyrics-body").innerHTML = res.lines
+        .map((ln, idx) => {
+          const text = ln.text && ln.text.trim() ? ln.text : "♪";
+          if (res.synced) {
+            return `<div class="lyric-line" data-lrc-idx="${idx}" data-lrc-ms="${ln.time_ms}">${esc(text)}</div>`;
+          }
+          return `<div class="lyric-line plain">${esc(text)}</div>`;
+        })
+        .join("");
+
+      const aud = el("music-audio-el");
+      if (aud && res.synced) updateSyncedLyricHighlight(aud.currentTime || 0);
+    } catch (e) {
+      if (lyricsTrack !== tr) return;
+      lyricsData = null;
+      el("lyrics-status-badge").textContent = "Не найден";
+      el("lyrics-body").innerHTML = `<div class="empty-state">${esc(String(e))}</div>`;
+    }
   }
 
   function updateMiniFavIcon() {
@@ -508,6 +623,7 @@
     el("subs-tab-badge").classList.toggle("hidden", subNewTotal === 0);
 
     renderQueues(s);
+    renderHistoryViews(s);
     renderLogs(s);
     renderQuickTags(s);
     renderVideoDiscover();
@@ -518,6 +634,7 @@
     renderPrompt(s);
     renderOnlinePlayer(s);
     renderUpdatesStatus(s);
+    renderLanSyncModal(s);
     updateMiniFavIcon();
 
     if (s.toast && s.toast.id !== lastToastId) {
@@ -557,6 +674,109 @@
     el("queue-list").innerHTML = renderQueueHtml(vids, "Очередь видео пуста.");
     el("mqueue-title").textContent = `Очередь музыки (${mus.length})`;
     el("music-queue-list").innerHTML = renderQueueHtml(mus, "Очередь музыки пуста.");
+  }
+
+  function renderHistorySection(section, items, filterInputId, listElId) {
+    const q = ((el(filterInputId)?.value) || "").trim().toLowerCase();
+    let list = (items || []).filter((h) => (section === "music" ? h.section === "music" : h.section !== "music"));
+    if (q) {
+      list = list.filter(
+        (h) =>
+          (h.title || "").toLowerCase().includes(q) ||
+          (h.artist || "").toLowerCase().includes(q) ||
+          (h.quality || "").toLowerCase().includes(q)
+      );
+    }
+    const target = el(listElId);
+    if (!target) return;
+    if (!list.length) {
+      target.innerHTML = `<div class="empty-state">История ${section === "music" ? "музыки" : "видео"} пуста.</div>`;
+      return;
+    }
+    target.innerHTML = list
+      .map((h) => {
+        const sub = [h.artist, h.quality.replace("audio_", "").toUpperCase(), fmtBytes(h.file_size_bytes), h.downloaded_label]
+          .filter(Boolean)
+          .join(" · ");
+        return `
+          <div class="history-item">
+            <div class="history-item-meta">
+              <div class="q-title" title="${esc(h.title)}">${esc(h.title)}</div>
+              <div class="info-secondary">${esc(sub)}</div>
+            </div>
+            <div class="pane-actions">
+              <button class="btn btn-secondary btn-mini" type="button" data-hist-retry="${esc(h.id)}" title="Скачать снова">↻</button>
+              <button class="q-icon-btn" type="button" data-hist-del="${esc(h.id)}" title="Удалить из истории">✕</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderHistoryViews(s) {
+    const all = (s && s.download_history) || [];
+    const vCount = all.filter((h) => h.section !== "music").length;
+    const mCount = all.filter((h) => h.section === "music").length;
+    if (el("vhistory-count")) el("vhistory-count").textContent = String(vCount);
+    if (el("mhistory-count")) el("mhistory-count").textContent = String(mCount);
+    renderHistorySection("video", all, "video-history-filter", "video-history-list");
+    renderHistorySection("music", all, "music-history-filter", "music-history-list");
+  }
+
+  function switchQueueHistoryTab(section, mode) {
+    const isHist = mode === "history";
+    if (section === "video") {
+      videoQueuePane = mode;
+      el("btn-vtab-queue").classList.toggle("active", !isHist);
+      el("btn-vtab-history").classList.toggle("active", isHist);
+      el("queue-list").classList.toggle("hidden", isHist);
+      el("video-history-pane").classList.toggle("hidden", !isHist);
+      el("btn-clear-queue").classList.toggle("hidden", isHist);
+      el("btn-clear-vhistory").classList.toggle("hidden", !isHist);
+    } else {
+      musicQueuePane = mode;
+      el("btn-mtab-queue").classList.toggle("active", !isHist);
+      el("btn-mtab-history").classList.toggle("active", isHist);
+      el("music-queue-list").classList.toggle("hidden", isHist);
+      el("music-history-pane").classList.toggle("hidden", !isHist);
+      el("btn-mclear").classList.toggle("hidden", isHist);
+      el("btn-clear-mhistory").classList.toggle("hidden", !isHist);
+    }
+  }
+
+  function renderLanSyncModal(s) {
+    if (el("lan-sync-backdrop").classList.contains("hidden")) return;
+    const ls = (s && s.lan_sync) || {};
+    const body = el("lan-sync-body");
+    if (!ls.active) {
+      body.innerHTML = `<div class="empty-state">Раздача остановлена. Нажмите «Обновить статус», чтобы запустить заново.</div>`;
+      return;
+    }
+    const altHtml = (ls.alt_urls || []).length
+      ? `<div class="muted-note">Запасные адреса: ${(ls.alt_urls || []).map((u) => `<code>${esc(u)}</code>`).join(", ")}</div>`
+      : "";
+    body.innerHTML = `
+      <div class="lan-sync-grid">
+        <div class="qr-box">${ls.qr_svg || ""}</div>
+        <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+          <div class="info-primary">Откройте <strong>YT Downloader</strong> на телефоне → «Настройки / Медиатека → Перенос с ПК (Wi-Fi)»</div>
+          <div class="muted-note">Адрес сервера в локальной сети:</div>
+          <div><code>${esc(ls.http_url)}</code></div>
+          ${altHtml}
+          <div class="muted-note">PIN-код подключения (или отсканируйте QR):</div>
+          <div class="pin-badge">${esc(ls.token)}</div>
+          <div class="artist-stats-chips">
+            <span class="stat-pill">🎵 Треков: ${ls.track_count}</span>
+            <span class="stat-pill">📑 Плейлистов: ${ls.playlist_count}</span>
+            <span class="stat-pill">🔔 Подписок: ${ls.subscription_count}</span>
+            <span class="stat-pill">⬇ Передано файлов: ${ls.transferred_tracks}</span>
+          </div>
+          ${ls.last_client ? `<div class="muted-note">Последний клиент: ${esc(ls.last_client)}</div>` : ""}
+          <div class="hint-line">Телефон и ПК должны быть в одной Wi-Fi сети (в Android-эмуляторе: адрес <code>10.0.2.2:${ls.port}</code>).</div>
+        </div>
+      </div>
+    `;
   }
 
   function renderLogs(s) {
@@ -1118,10 +1338,11 @@
               </div>
               <div class="media-info">
                 <div class="media-title" title="${esc(t.title)}">${esc(t.title)}</div>
-                <div class="media-meta"><span class="src-badge local">${esc(t.format)}</span> ${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</div>
+                <div class="media-meta"><span class="src-badge local">${esc(t.format)}</span>${t.has_lrc ? ` <span class="src-badge lrc" title="Есть локальный .lrc текст">LRC</span>` : ""} ${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</div>
                 <div class="media-actions">
                   <button class="btn btn-accent-outline btn-mini" type="button" data-libplay="${idx}">▶</button>
                   <button class="q-icon-btn ${isFav ? "active" : ""}" type="button" data-libfav="${esc(t.path)}" title="Избранное">${isFav ? "★" : "☆"}</button>
+                  <button class="q-icon-btn" type="button" data-liblyrics="${esc(t.path)}" title="Текст песни (.lrc)">🎤</button>
                   <button class="q-icon-btn" type="button" data-libpl="${esc(t.path)}" title="В плейлист">+≡</button>
                   <button class="q-icon-btn" type="button" data-libedit="${esc(t.path)}" title="Редактировать теги">✎</button>
                   <button class="q-icon-btn" type="button" data-del-lib="${esc(t.path)}" title="Удалить">🗑</button>
@@ -1433,6 +1654,10 @@
     el("cfg-sub-interval").value = String(cfg.auto_check_interval_hours || 12);
     el("cfg-auto-dl-subs").checked = Boolean(cfg.auto_download_subscriptions);
     el("cfg-auto-update").checked = cfg.auto_update !== false;
+    el("cfg-skip-duplicates").checked = cfg.skip_duplicates !== false;
+    el("cfg-auto-fetch-lyrics").checked = cfg.auto_fetch_lyrics !== false;
+    el("cfg-minimize-tray").checked = cfg.minimize_to_tray !== false;
+    el("cfg-media-keys").checked = cfg.media_keys_enabled !== false;
     el("cfg-path-hint").textContent = `Конфиг: ${state.config_path}`;
     el("settings-backdrop").classList.remove("hidden");
   }
@@ -1492,6 +1717,48 @@
     el("btn-mcancel").addEventListener("click", () => call("cancel_all_downloads"));
     el("btn-clear-queue").addEventListener("click", () => call("clear_finished"));
     el("btn-mclear").addEventListener("click", () => call("clear_finished"));
+    el("btn-vtab-queue").addEventListener("click", () => switchQueueHistoryTab("video", "queue"));
+    el("btn-vtab-history").addEventListener("click", () => switchQueueHistoryTab("video", "history"));
+    el("btn-mtab-queue").addEventListener("click", () => switchQueueHistoryTab("music", "queue"));
+    el("btn-mtab-history").addEventListener("click", () => switchQueueHistoryTab("music", "history"));
+    el("video-history-filter").addEventListener("input", () => state && renderHistoryViews(state));
+    el("music-history-filter").addEventListener("input", () => state && renderHistoryViews(state));
+    el("btn-clear-vhistory").addEventListener("click", () => call("clear_download_history"));
+    el("btn-clear-mhistory").addEventListener("click", () => call("clear_download_history"));
+
+    const handleHistoryClick = (e) => {
+      const rBtn = e.target.closest("[data-hist-retry]");
+      if (rBtn) return void call("retry_history_download", { historyId: rBtn.dataset.histRetry });
+      const dBtn = e.target.closest("[data-hist-del]");
+      if (dBtn) return void call("remove_history_entry", { historyId: dBtn.dataset.histDel });
+    };
+    el("video-history-list").addEventListener("click", handleHistoryClick);
+    el("music-history-list").addEventListener("click", handleHistoryClick);
+
+    const openLanSyncDialog = async () => {
+      el("lan-sync-backdrop").classList.remove("hidden");
+      el("lan-sync-body").innerHTML = `<div class="empty-state">Запуск Wi-Fi раздачи и генерация QR...</div>`;
+      try {
+        await call("start_lan_sync");
+      } catch (e) {
+        el("lan-sync-body").innerHTML = `<div class="empty-state">${esc(String(e))}</div>`;
+      }
+    };
+    el("btn-lan-sync").addEventListener("click", openLanSyncDialog);
+    el("btn-open-lan-sync-settings").addEventListener("click", openLanSyncDialog);
+    el("lan-sync-close-x").addEventListener("click", () => el("lan-sync-backdrop").classList.add("hidden"));
+    el("btn-lan-sync-close").addEventListener("click", () => el("lan-sync-backdrop").classList.add("hidden"));
+    el("btn-lan-sync-refresh").addEventListener("click", async () => {
+      const s = await invoke("get_state");
+      renderLanSyncModal(s);
+    });
+    el("btn-lan-sync-stop").addEventListener("click", async () => {
+      await call("stop_lan_sync");
+      el("lan-sync-backdrop").classList.add("hidden");
+    });
+
+    el("btn-export-profile").addEventListener("click", () => call("export_profile_backup"));
+    el("btn-import-profile").addEventListener("click", () => call("import_profile_backup"));
 
     // Search Video + history + clear
     const renderHistory = () => {
@@ -1755,6 +2022,12 @@
       }
       const libfav = e.target.closest("[data-libfav]");
       if (libfav) return void call("toggle_music_favorite", { path: libfav.dataset.libfav });
+      const liblyrics = e.target.closest("[data-liblyrics]");
+      if (liblyrics && state) {
+        const tr = (state.music_library || []).find((x) => x.path === liblyrics.dataset.liblyrics);
+        if (tr) void openLyricsForTrack(tr, false);
+        return;
+      }
       const delLib = e.target.closest("[data-del-lib]");
       if (delLib) return void call("delete_library_file", { path: delLib.dataset.delLib });
 
@@ -1863,13 +2136,23 @@
         aud.pause();
       }
     });
-    aud.addEventListener("play", () => { el("mp-play").textContent = "⏸"; });
-    aud.addEventListener("pause", () => { el("mp-play").textContent = "▶"; });
-    aud.addEventListener("ended", () => playNextMusic(true));
+    aud.addEventListener("play", () => {
+      el("mp-play").textContent = "⏸";
+      syncSmtcNow(true);
+    });
+    aud.addEventListener("pause", () => {
+      el("mp-play").textContent = "▶";
+      syncSmtcNow(false);
+    });
+    aud.addEventListener("ended", () => {
+      syncSmtcNow(false);
+      playNextMusic(true);
+    });
     aud.addEventListener("error", () => {
       if (!aud.src) return;
       el("mp-play").textContent = "▶";
       el("mp-artist").textContent = "Ошибка воспроизведения потока";
+      syncSmtcNow(false);
       if (musicIdx >= 0 && musicQueue[musicIdx] && !musicQueue[musicIdx].is_local) {
         musicQueue[musicIdx].stream_url = null;
       }
@@ -1879,6 +2162,12 @@
       el("mp-cur-time").textContent = fmtTime(aud.currentTime);
       el("mp-dur-time").textContent = fmtTime(aud.duration);
       el("mp-seek").value = String(Math.round((aud.currentTime / aud.duration) * 1000));
+      updateSyncedLyricHighlight(aud.currentTime);
+      const now = Date.now();
+      if (now - lastSmtcSyncMs >= 1000) {
+        lastSmtcSyncMs = now;
+        syncSmtcNow(!aud.paused);
+      }
     });
     el("mp-seek").addEventListener("input", () => {
       musicSeekDragging = true;
@@ -1908,6 +2197,34 @@
       invoke("save_eq_state", { preset: eqPreset, bands: eqBands, volume: aud.volume });
     });
     el("mp-speed").addEventListener("change", (e) => { aud.playbackRate = Number(e.target.value); });
+
+    // Lyrics Modal
+    el("mp-lyrics-btn").addEventListener("click", () => {
+      const tr = musicQueue[musicIdx];
+      void openLyricsForTrack(tr, false);
+    });
+    el("lyrics-close-x").addEventListener("click", () => el("lyrics-backdrop").classList.add("hidden"));
+    el("btn-lyrics-refresh").addEventListener("click", () => {
+      if (lyricsTrack) void openLyricsForTrack(lyricsTrack, true);
+    });
+    el("btn-lyrics-save").addEventListener("click", () => {
+      if (!lyricsTrack || !lyricsTrack.path || !lyricsData) return;
+      const raw = lyricsData.raw_lrc || lyricsData.plain_text || "";
+      if (raw.trim()) void call("save_track_lyrics", { filePath: lyricsTrack.path, rawLrc: raw });
+    });
+    el("lyrics-body").addEventListener("click", (e) => {
+      const line = e.target.closest("[data-lrc-ms]");
+      if (!line) return;
+      const ms = Number(line.dataset.lrcMs || 0);
+      const curTr = musicQueue[musicIdx];
+      if (!curTr || !lyricsTrack) return;
+      if ((curTr.path && curTr.path === lyricsTrack.path) || (!curTr.path && curTr.title === lyricsTrack.title)) {
+        if (Number.isFinite(ms)) {
+          aud.currentTime = ms / 1000;
+          if (aud.paused) aud.play().catch(() => {});
+        }
+      }
+    });
 
     // EQ Modal
     el("mp-eq-btn").addEventListener("click", () => {
@@ -2107,6 +2424,10 @@
           auto_check_interval_hours: Number(el("cfg-sub-interval").value),
           auto_download_subscriptions: el("cfg-auto-dl-subs").checked,
           auto_update: el("cfg-auto-update").checked,
+          skip_duplicates: el("cfg-skip-duplicates").checked,
+          auto_fetch_lyrics: el("cfg-auto-fetch-lyrics").checked,
+          minimize_to_tray: el("cfg-minimize-tray").checked,
+          media_keys_enabled: el("cfg-media-keys").checked,
         },
       });
       el("settings-backdrop").classList.add("hidden");
@@ -2188,6 +2509,8 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         if (!el("update-prompt-backdrop").classList.contains("hidden")) return void invoke("dismiss_update_prompt");
+        if (!el("lan-sync-backdrop").classList.contains("hidden")) return void el("lan-sync-backdrop").classList.add("hidden");
+        if (!el("lyrics-backdrop").classList.contains("hidden")) return void el("lyrics-backdrop").classList.add("hidden");
         if (!el("player-backdrop").classList.contains("hidden")) return void invoke("close_online_player");
         if (!el("eq-backdrop").classList.contains("hidden")) return void el("eq-backdrop").classList.add("hidden");
         if (!el("edit-track-backdrop").classList.contains("hidden")) return void el("edit-track-backdrop").classList.add("hidden");
@@ -2228,6 +2551,36 @@
   document.addEventListener("DOMContentLoaded", async () => {
     initEvents();
     await listen("state-changed", scheduleRefresh);
+    await listen("media-control", (ev) => {
+      const p = ev.payload || {};
+      const aud = el("music-audio-el");
+      const pv = el("player-video");
+      const videoOpen = !el("player-backdrop").classList.contains("hidden");
+      if (p.action === "toggle") {
+        if (videoOpen) el("btn-player-play").click();
+        else el("mp-play").click();
+      } else if (p.action === "play") {
+        if (videoOpen && pv.paused) el("btn-player-play").click();
+        else if (!videoOpen && aud.paused) el("mp-play").click();
+      } else if (p.action === "pause") {
+        if (videoOpen && !pv.paused) el("btn-player-play").click();
+        else if (!videoOpen && !aud.paused) el("mp-play").click();
+      } else if (p.action === "next") {
+        playNextMusic(false);
+      } else if (p.action === "prev") {
+        playPrevMusic();
+      } else if (p.action === "stop") {
+        aud.pause();
+        aud.currentTime = 0;
+        syncSmtcNow(false);
+      } else if (p.action === "seek_fwd" && Number.isFinite(aud.duration)) {
+        aud.currentTime = Math.min(aud.duration, aud.currentTime + (p.position_ms || 10000) / 1000);
+      } else if (p.action === "seek_back" && Number.isFinite(aud.duration)) {
+        aud.currentTime = Math.max(0, aud.currentTime - (p.position_ms || 10000) / 1000);
+      } else if (p.action === "seek_abs" && typeof p.position_ms === "number" && Number.isFinite(aud.duration)) {
+        aud.currentTime = Math.max(0, Math.min(aud.duration, p.position_ms / 1000));
+      }
+    });
     await refreshState();
   });
 })();

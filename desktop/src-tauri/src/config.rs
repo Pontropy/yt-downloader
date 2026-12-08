@@ -175,6 +175,14 @@ pub struct AppConfig {
     pub music_volume: f32,
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    #[serde(default = "default_true")]
+    pub skip_duplicates: bool,
+    #[serde(default = "default_true")]
+    pub auto_fetch_lyrics: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub media_keys_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -208,6 +216,10 @@ impl Default for AppConfig {
             eq_bands: vec![0.0; 10],
             music_volume: 0.9,
             auto_update: true,
+            skip_duplicates: true,
+            auto_fetch_lyrics: true,
+            minimize_to_tray: true,
+            media_keys_enabled: true,
         }
     }
 }
@@ -341,6 +353,10 @@ impl AppConfig {
             eq_bands,
             music_volume: self.music_volume.clamp(0.0, 1.0),
             auto_update: self.auto_update,
+            skip_duplicates: self.skip_duplicates,
+            auto_fetch_lyrics: self.auto_fetch_lyrics,
+            minimize_to_tray: self.minimize_to_tray,
+            media_keys_enabled: self.media_keys_enabled,
         }
     }
 }
@@ -511,6 +527,292 @@ pub fn open_folder_in_os(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PortablePlaylistBackup {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub track_filenames: Vec<String>,
+    #[serde(default)]
+    pub track_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileBackup {
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub exported_at: String,
+    #[serde(default)]
+    pub source_platform: String,
+    #[serde(default = "default_theme_str")]
+    pub theme: String,
+    #[serde(default = "default_video_formats")]
+    pub video_formats: Vec<String>,
+    #[serde(default = "default_audio")]
+    pub video_audio: String,
+    #[serde(default = "default_music_quality")]
+    pub default_music_format: String,
+    #[serde(default = "default_max_conc")]
+    pub max_concurrent: usize,
+    #[serde(default)]
+    pub download_subtitles: bool,
+    #[serde(default = "default_true")]
+    pub sponsorblock_enabled: bool,
+    #[serde(default = "default_true")]
+    pub skip_duplicates: bool,
+    #[serde(default = "default_true")]
+    pub auto_fetch_lyrics: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub media_keys_enabled: bool,
+    #[serde(default)]
+    pub auto_check_subscriptions: bool,
+    #[serde(default = "default_sub_interval")]
+    pub auto_check_interval_hours: u32,
+    #[serde(default)]
+    pub auto_download_subscriptions: bool,
+    #[serde(default = "default_custom_presets_vec")]
+    pub custom_search_presets: Vec<String>,
+    #[serde(default)]
+    pub recent_searches: Vec<String>,
+    #[serde(default)]
+    pub subscribed_channels: Vec<SubscribedChannel>,
+    #[serde(default)]
+    pub playlists: Vec<PortablePlaylistBackup>,
+    #[serde(default)]
+    pub favorite_filenames: Vec<String>,
+    #[serde(default)]
+    pub favorite_paths: Vec<String>,
+    #[serde(default = "default_eq_preset")]
+    pub eq_preset: String,
+    #[serde(default = "default_eq_bands")]
+    pub eq_bands: Vec<f32>,
+    #[serde(default)]
+    pub download_history: Vec<crate::history::DownloadHistoryEntry>,
+}
+
+fn default_schema_v1() -> u32 {
+    1
+}
+
+impl Default for ProfileBackup {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            exported_at: String::new(),
+            source_platform: "desktop".into(),
+            theme: DEFAULT_THEME.into(),
+            video_formats: default_video_formats(),
+            video_audio: default_audio(),
+            default_music_format: default_music_quality(),
+            max_concurrent: DEFAULT_MAX_CONCURRENT,
+            download_subtitles: false,
+            sponsorblock_enabled: true,
+            skip_duplicates: true,
+            auto_fetch_lyrics: true,
+            minimize_to_tray: true,
+            media_keys_enabled: true,
+            auto_check_subscriptions: false,
+            auto_check_interval_hours: 12,
+            auto_download_subscriptions: false,
+            custom_search_presets: default_custom_presets_vec(),
+            recent_searches: Vec::new(),
+            subscribed_channels: Vec::new(),
+            playlists: Vec::new(),
+            favorite_filenames: Vec::new(),
+            favorite_paths: Vec::new(),
+            eq_preset: default_eq_preset(),
+            eq_bands: default_eq_bands(),
+            download_history: Vec::new(),
+        }
+    }
+}
+
+fn file_name_of(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw)
+        .to_string()
+}
+
+pub fn build_profile_backup(
+    cfg: &AppConfig,
+    history: &[crate::history::DownloadHistoryEntry],
+) -> ProfileBackup {
+    let playlists = cfg
+        .music_playlists
+        .iter()
+        .map(|pl| PortablePlaylistBackup {
+            id: pl.id.clone(),
+            name: pl.name.clone(),
+            track_filenames: pl.track_paths.iter().map(|p| file_name_of(p)).collect(),
+            track_paths: pl.track_paths.clone(),
+        })
+        .collect();
+    ProfileBackup {
+        schema_version: 1,
+        exported_at: chrono::Local::now().to_rfc3339(),
+        source_platform: "desktop".into(),
+        theme: cfg.theme.clone(),
+        video_formats: cfg.video_formats.clone(),
+        video_audio: cfg.video_audio.clone(),
+        default_music_format: cfg.default_music_format.clone(),
+        max_concurrent: cfg.max_concurrent,
+        download_subtitles: cfg.download_subtitles,
+        sponsorblock_enabled: cfg.sponsorblock_enabled,
+        skip_duplicates: cfg.skip_duplicates,
+        auto_fetch_lyrics: cfg.auto_fetch_lyrics,
+        minimize_to_tray: cfg.minimize_to_tray,
+        media_keys_enabled: cfg.media_keys_enabled,
+        auto_check_subscriptions: cfg.auto_check_subscriptions,
+        auto_check_interval_hours: cfg.auto_check_interval_hours,
+        auto_download_subscriptions: cfg.auto_download_subscriptions,
+        custom_search_presets: cfg.custom_search_presets.clone(),
+        recent_searches: cfg.recent_searches.clone(),
+        subscribed_channels: cfg.subscribed_channels.clone(),
+        playlists,
+        favorite_filenames: cfg.music_favorites.iter().map(|p| file_name_of(p)).collect(),
+        favorite_paths: cfg.music_favorites.clone(),
+        eq_preset: cfg.eq_preset.clone(),
+        eq_bands: cfg.eq_bands.clone(),
+        download_history: history.to_vec(),
+    }
+}
+
+/// Applies imported settings, subscriptions, playlists, and download history without
+/// overwriting machine-specific paths (`video_dir`, `music_dir`, `cookies_file`).
+pub fn apply_profile_backup(
+    cfg: &mut AppConfig,
+    history: &mut Vec<crate::history::DownloadHistoryEntry>,
+    library_tracks: &[crate::library::MediaLibraryTrack],
+    backup: ProfileBackup,
+) -> (usize, usize, usize) {
+    if is_valid_theme(&backup.theme) {
+        cfg.theme = backup.theme;
+    }
+    if !backup.video_formats.is_empty() {
+        cfg.video_formats = backup.video_formats;
+    }
+    cfg.video_audio = backup.video_audio;
+    cfg.default_music_format = backup.default_music_format;
+    cfg.max_concurrent = backup.max_concurrent.clamp(1, 4);
+    cfg.download_subtitles = backup.download_subtitles;
+    cfg.sponsorblock_enabled = backup.sponsorblock_enabled;
+    cfg.skip_duplicates = backup.skip_duplicates;
+    cfg.auto_fetch_lyrics = backup.auto_fetch_lyrics;
+    cfg.minimize_to_tray = backup.minimize_to_tray;
+    cfg.media_keys_enabled = backup.media_keys_enabled;
+    cfg.auto_check_subscriptions = backup.auto_check_subscriptions;
+    cfg.auto_check_interval_hours = backup.auto_check_interval_hours;
+    cfg.auto_download_subscriptions = backup.auto_download_subscriptions;
+    if !backup.custom_search_presets.is_empty() {
+        let mut combined = cfg.custom_search_presets.clone();
+        for tag in backup.custom_search_presets {
+            if !combined.contains(&tag) {
+                combined.push(tag);
+            }
+        }
+        cfg.custom_search_presets = combined;
+    }
+    for q in backup.recent_searches {
+        if !cfg.recent_searches.contains(&q) {
+            cfg.recent_searches.push(q);
+        }
+    }
+    if !backup.eq_preset.trim().is_empty() {
+        cfg.eq_preset = backup.eq_preset;
+    }
+    if backup.eq_bands.len() == 10 {
+        cfg.eq_bands = backup.eq_bands;
+    }
+
+    let mut subs_added = 0usize;
+    for ch in backup.subscribed_channels {
+        if !cfg.subscribed_channels.iter().any(|s| s.channel_id == ch.channel_id) {
+            cfg.subscribed_channels.push(ch);
+            subs_added += 1;
+        }
+    }
+
+    let resolve_track = |path_hint: Option<&str>, fname_hint: Option<&str>| -> Option<String> {
+        if let Some(p) = path_hint.filter(|s| !s.is_empty()) {
+            if Path::new(p).is_file() {
+                return Some(p.to_string());
+            }
+        }
+        if let Some(fnm) = fname_hint.filter(|s| !s.is_empty()) {
+            if let Some(found) = library_tracks
+                .iter()
+                .find(|t| t.filename.eq_ignore_ascii_case(fnm))
+            {
+                return Some(found.path.clone());
+            }
+        }
+        path_hint.filter(|s| !s.is_empty()).map(str::to_string)
+    };
+
+    for (idx, p) in backup.favorite_paths.iter().enumerate() {
+        if let Some(resolved) = resolve_track(Some(p), backup.favorite_filenames.get(idx).map(String::as_str)) {
+            if !cfg.music_favorites.contains(&resolved) {
+                cfg.music_favorites.push(resolved);
+            }
+        }
+    }
+    for fnm in &backup.favorite_filenames {
+        if let Some(resolved) = resolve_track(None, Some(fnm)) {
+            if !cfg.music_favorites.contains(&resolved) {
+                cfg.music_favorites.push(resolved);
+            }
+        }
+    }
+
+    let mut playlists_merged = 0usize;
+    for pl in backup.playlists {
+        let mut resolved_tracks = Vec::new();
+        let max_len = pl.track_paths.len().max(pl.track_filenames.len());
+        for i in 0..max_len {
+            let p_hint = pl.track_paths.get(i).map(String::as_str);
+            let f_hint = pl.track_filenames.get(i).map(String::as_str);
+            if let Some(r) = resolve_track(p_hint, f_hint) {
+                if !resolved_tracks.contains(&r) {
+                    resolved_tracks.push(r);
+                }
+            }
+        }
+        if let Some(existing) = cfg
+            .music_playlists
+            .iter_mut()
+            .find(|e| e.name.eq_ignore_ascii_case(&pl.name))
+        {
+            for r in resolved_tracks {
+                if !existing.track_paths.contains(&r) {
+                    existing.track_paths.push(r);
+                }
+            }
+        } else {
+            let pid = if pl.id.trim().is_empty() {
+                format!("pl_{}", &uuid::Uuid::new_v4().to_string()[..8])
+            } else {
+                pl.id
+            };
+            cfg.music_playlists.push(MusicPlaylist {
+                id: pid,
+                name: pl.name,
+                track_paths: resolved_tracks,
+            });
+            playlists_merged += 1;
+        }
+    }
+
+    let history_added = crate::history::merge_history_entries(history, &backup.download_history);
+    *cfg = cfg.normalized();
+    (subs_added, playlists_merged, history_added)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,5 +861,53 @@ mod tests {
         assert_eq!(loaded.music_playlists[0].name, "Night Phonk");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_backup_restores_subscriptions_and_matches_filenames() {
+        let mut cfg = AppConfig::default();
+        let mut hist = Vec::new();
+        let lib = vec![crate::library::MediaLibraryTrack {
+            id: "lib_1".into(),
+            path: "C:\\Music\\Track One.mp3".into(),
+            filename: "Track One.mp3".into(),
+            title: "Track One".into(),
+            artist: "Artist".into(),
+            album: "".into(),
+            format: "MP3".into(),
+            duration_seconds: 180,
+            duration_label: "3:00".into(),
+            size_bytes: 1234,
+            modified_epoch: 100,
+            stream_url: String::new(),
+            cover_url: None,
+            is_video: false,
+            subtitle_paths: vec![],
+            has_lrc: false,
+            lrc_path: None,
+        }];
+        let mut backup = ProfileBackup::default();
+        backup.subscribed_channels.push(SubscribedChannel {
+            channel_id: "UC123".into(),
+            title: "Test Chan".into(),
+            handle: "@test".into(),
+            subscriber_count_text: "".into(),
+            avatar_url: None,
+            banner_url: None,
+            is_verified: true,
+            last_seen_video_id: None,
+            auto_download: true,
+        });
+        backup.playlists.push(PortablePlaylistBackup {
+            id: "pl_imp".into(),
+            name: "Imported".into(),
+            track_filenames: vec!["Track One.mp3".into()],
+            track_paths: vec!["/storage/emulated/0/Music/Track One.mp3".into()],
+        });
+
+        let (subs_added, pl_added, _) = apply_profile_backup(&mut cfg, &mut hist, &lib, backup);
+        assert_eq!(subs_added, 1);
+        assert_eq!(pl_added, 1);
+        assert_eq!(cfg.music_playlists[0].track_paths, vec!["C:\\Music\\Track One.mp3"]);
     }
 }

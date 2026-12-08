@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -73,6 +75,7 @@ import com.pontropy.ytplayer.EngineInitState
 import com.pontropy.ytplayer.data.AppSection
 import com.pontropy.ytplayer.data.AppSettings
 import com.pontropy.ytplayer.data.AudioLanguages
+import com.pontropy.ytplayer.data.DownloadHistoryEntry
 import com.pontropy.ytplayer.data.DownloadProgressState
 import com.pontropy.ytplayer.data.PreviewState
 import com.pontropy.ytplayer.data.QualityPreset
@@ -80,7 +83,10 @@ import com.pontropy.ytplayer.data.QueueItem
 import com.pontropy.ytplayer.data.QueueItemStatus
 import com.pontropy.ytplayer.data.UrlValidator
 import com.pontropy.ytplayer.ui.formatDurationSeconds
+import com.pontropy.ytplayer.ui.formatFileSize
 import com.pontropy.ytplayer.ui.theme.LocalExtraAppColors
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 
 @Composable
 fun DownloadTabScreen(
@@ -98,11 +104,27 @@ fun DownloadTabScreen(
     previewState: PreviewState,
     progressState: DownloadProgressState,
     queue: List<QueueItem>,
+    historyEntries: List<DownloadHistoryEntry> = emptyList(),
+    onRetryHistoryEntry: (DownloadHistoryEntry) -> Unit = {},
+    onRemoveHistoryEntry: (String) -> Unit = {},
+    onClearHistory: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val extraColors = LocalExtraAppColors.current
     var showLogs by rememberSaveable { mutableStateOf(false) }
+    var showHistory by rememberSaveable { mutableStateOf(false) }
+    var historySearch by rememberSaveable { mutableStateOf("") }
     val sectionQueue = queue.filter { it.section == activeSection }
+    val sectionHistory = historyEntries
+        .filter { it.section == activeSection.id }
+        .let { list ->
+            val q = historySearch.trim()
+            if (q.isBlank()) list else list.filter {
+                it.title.contains(q, ignoreCase = true) ||
+                    it.artist.contains(q, ignoreCase = true) ||
+                    it.quality.contains(q, ignoreCase = true)
+            }
+        }
     val activeOrPendingCount = sectionQueue.count {
         it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING
     }
@@ -423,51 +445,140 @@ fun DownloadTabScreen(
             }
         }
 
-        // Download Queue Header
-        if (sectionQueue.isNotEmpty() || otherSectionActive > 0) {
-            item {
+        // Download Queue vs History Switcher + Items
+        val totalSectionHistCount = historyEntries.count { it.section == activeSection.id }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (activeSection == AppSection.MUSIC) {
-                                "Очередь музыки ($activeOrPendingCount/${sectionQueue.size})"
-                            } else {
-                                "Очередь видео ($activeOrPendingCount/${sectionQueue.size})"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FilterChip(
+                            selected = !showHistory,
+                            onClick = { showHistory = false },
+                            label = { Text("Очередь ($activeOrPendingCount/${sectionQueue.size})", maxLines = 1, softWrap = false) },
                         )
-                        if (otherSectionActive > 0) {
-                            Text(
-                                text = "Активно в другом разделе: $otherSectionActive",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        FilterChip(
+                            selected = showHistory,
+                            onClick = { showHistory = true },
+                            label = { Text("История ($totalSectionHistCount)", maxLines = 1, softWrap = false) },
+                        )
                     }
-                    if (sectionQueue.isNotEmpty()) {
-                        TextButton(onClick = onClearQueue) {
-                            Icon(
-                                Icons.Default.DeleteSweep,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Очистить")
+                    val clearAction = when {
+                        !showHistory && sectionQueue.isNotEmpty() -> onClearQueue
+                        showHistory && totalSectionHistCount > 0 -> onClearHistory
+                        else -> null
+                    }
+                    if (clearAction != null) {
+                        TextButton(
+                            onClick = clearAction,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("Очистить", maxLines = 1, softWrap = false)
                         }
                     }
                 }
-            }
 
+                if (otherSectionActive > 0) {
+                    Text(
+                        text = "Активно в другом разделе: $otherSectionActive",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                if (showHistory && totalSectionHistCount > 0) {
+                    OutlinedTextField(
+                        value = historySearch,
+                        onValueChange = { historySearch = it },
+                        placeholder = { Text("Поиск по истории...") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (historySearch.isNotBlank()) {
+                                IconButton(onClick = { historySearch = "" }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Очистить")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
+        if (!showHistory) {
             items(sectionQueue, key = { it.id }) { item ->
                 QueueItemCard(
                     item = item,
                     onRemove = { onRemoveQueueItem(item.id) },
                 )
+            }
+        } else if (sectionHistory.isEmpty()) {
+            item {
+                Text(
+                    text = if (historySearch.isBlank()) "История этого раздела пока пуста" else "Совпадений не найдено",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            items(sectionHistory, key = { it.id }) { entry ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = entry.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val sub = listOfNotNull(
+                                entry.artist.takeIf { it.isNotBlank() },
+                                entry.quality.removePrefix("audio_").uppercase(),
+                                entry.fileSizeBytes.takeIf { it > 0L }?.let { formatFileSize(it) },
+                                entry.downloadedLabel.takeIf { it.isNotBlank() },
+                            ).joinToString(" • ")
+                            Text(
+                                text = sub,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = { onRetryHistoryEntry(entry) },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Скачать снова", modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(
+                            onClick = { onRemoveHistoryEntry(entry.id) },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Удалить из истории", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
             }
         }
     }

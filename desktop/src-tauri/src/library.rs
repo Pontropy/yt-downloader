@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::lyrics::lrc_sidecar_path;
 use crate::proxy_server::LocalMediaServer;
 use crate::youtube::format_duration_seconds;
 
@@ -26,6 +27,10 @@ pub struct MediaLibraryTrack {
     pub cover_url: Option<String>,
     pub is_video: bool,
     pub subtitle_paths: Vec<String>,
+    #[serde(default)]
+    pub has_lrc: bool,
+    #[serde(default)]
+    pub lrc_path: Option<String>,
 }
 
 fn hash_path_id(path: &Path) -> String {
@@ -141,6 +146,13 @@ pub fn scan_music_library(music_dir: &Path, server: &LocalMediaServer) -> Vec<Me
         if artist.is_empty() {
             artist = "Локальная медиатека".to_string();
         }
+        let lrc_sidecar = lrc_sidecar_path(&path);
+        let has_lrc = lrc_sidecar.is_file();
+        let lrc_path = if has_lrc {
+            Some(lrc_sidecar.to_string_lossy().to_string())
+        } else {
+            None
+        };
         let stream_url = server.register_file(path.clone());
         tracks.push(MediaLibraryTrack {
             id: hash_path_id(&path),
@@ -158,6 +170,8 @@ pub fn scan_music_library(music_dir: &Path, server: &LocalMediaServer) -> Vec<Me
             cover_url,
             is_video: false,
             subtitle_paths: Vec::new(),
+            has_lrc,
+            lrc_path,
         });
     }
 
@@ -238,6 +252,8 @@ pub fn scan_video_library(video_dir: &Path, server: &LocalMediaServer) -> Vec<Me
             cover_url: None,
             is_video: true,
             subtitle_paths: sub_urls,
+            has_lrc: false,
+            lrc_path: None,
         });
     }
 

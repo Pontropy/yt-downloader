@@ -1478,9 +1478,24 @@ class DownloadController(
     private val settingsRepository: AppSettingsRepository,
     private val libraryRepository: MediaLibraryRepository,
     private val appScope: CoroutineScope,
+    private val historyRepository: DownloadHistoryRepository = DownloadHistoryRepository(context),
 ) {
     private val _queue = MutableStateFlow<List<QueueItem>>(emptyList())
     val queue: StateFlow<List<QueueItem>> = _queue.asStateFlow()
+
+    private val _enqueueNotice = MutableStateFlow<Pair<Long, String>?>(null)
+    val enqueueNotice: StateFlow<Pair<Long, String>?> = _enqueueNotice.asStateFlow()
+
+    @Volatile
+    private var cachedSkipDuplicates: Boolean = true
+
+    init {
+        appScope.launch {
+            settingsRepository.settingsFlow.collect { s ->
+                cachedSkipDuplicates = s.skipDuplicates
+            }
+        }
+    }
 
     private val _progress = MutableStateFlow(DownloadProgressState())
     val progress: StateFlow<DownloadProgressState> = _progress.asStateFlow()
@@ -2462,12 +2477,13 @@ class DownloadController(
     fun enqueueSpecs(
         specs: List<PendingDownloadSpec>,
         startForegroundService: Boolean = true,
+        forceRedownload: Boolean = false,
         ensureReady: suspend () -> Boolean,
     ) {
         if (specs.isEmpty()) return
         val loadedMeta = (_preview.value as? PreviewState.Loaded)?.preview
 
-        val newItems = specs.map { spec ->
+        val candidateItems = specs.map { spec ->
             val matchedMeta = loadedMeta?.takeIf { it.url == spec.url }
             val derivedSource = when (UrlValidator.classifyUrl(spec.url)) {
                 UrlKind.SPOTIFY -> "Spotify"
@@ -2493,6 +2509,41 @@ class DownloadController(
                 formatSuffix = spec.formatSuffix,
             )
         }
+
+        val currentQueue = _queue.value
+        var skippedDups = 0
+        val newItems = candidateItems.filter { item ->
+            val mkey = MediaKeyNormalizer.extractCanonicalMediaKey(item.url, item.title, item.artist)
+            val dupActive = currentQueue.any { q ->
+                (q.status == QueueItemStatus.PENDING || q.status == QueueItemStatus.DOWNLOADING) &&
+                    q.section == item.section &&
+                    q.quality == item.quality &&
+                    MediaKeyNormalizer.extractCanonicalMediaKey(q.url, q.title, q.artist) == mkey
+            }
+            if (dupActive) {
+                skippedDups++
+                return@filter false
+            }
+            if (!forceRedownload && cachedSkipDuplicates) {
+                val existing = historyRepository.findExistingDuplicate(mkey, item.section.id)
+                if (existing != null) {
+                    skippedDups++
+                    appendLog("⏭ Пропущено (уже скачано): ${item.displayTitle}")
+                    return@filter false
+                }
+            }
+            true
+        }
+
+        if (skippedDups > 0 && newItems.isEmpty()) {
+            _enqueueNotice.value = System.currentTimeMillis() to "Уже скачано (пропущено по анти-дубликату)"
+            return
+        }
+        if (skippedDups > 0) {
+            _enqueueNotice.value = System.currentTimeMillis() to "Добавлено: ${newItems.size}, пропущено дубликатов: $skippedDups"
+        }
+        if (newItems.isEmpty()) return
+
         val wasRunning = _progress.value.isActive
         _queue.update { it + newItems }
         batchItemIds = if (wasRunning) {
@@ -2521,6 +2572,24 @@ class DownloadController(
         _queue.first { list ->
             list.none { it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING }
         }
+    }
+
+    fun retryHistoryEntry(entry: DownloadHistoryEntry, ensureReady: suspend () -> Boolean) {
+        val section = if (entry.section == AppSection.MUSIC.id) AppSection.MUSIC else AppSection.VIDEO
+        val preset = QualityPreset.fromIdOrNull(entry.quality)
+            ?: if (section == AppSection.MUSIC) QualityPreset.AUDIO_MP3 else QualityPreset.VIDEO_MAX
+        val spec = PendingDownloadSpec(
+            url = entry.url,
+            preset = preset,
+            audioCode = AudioLanguages.ORIGINAL,
+            title = entry.title,
+            artist = entry.artist,
+            album = entry.album,
+            section = section,
+            sourceLabel = "История",
+            metadataLocked = preset.isAudioOnly,
+        )
+        enqueueSpecs(listOf(spec), forceRedownload = true, ensureReady = ensureReady)
     }
 
     fun removeItem(itemId: String) {
@@ -2934,9 +3003,30 @@ class DownloadController(
                 currentSettings.videoTreeUri
             }
 
+            var lrcFile: File? = null
+            if (next.quality.isAudioOnly && currentSettings.autoFetchLyrics) {
+                val safeTitle = itemTitle.ifBlank { outputFile.nameWithoutExtension }
+                withTimeoutOrNull(6_000L) {
+                    LyricsClient.resolveForTrack(
+                        title = safeTitle,
+                        artist = itemArtist,
+                        album = itemAlbum,
+                        durationSeconds = itemDuration,
+                        localAudioFile = outputFile,
+                        saveToFile = true,
+                        forceRefresh = false,
+                    )
+                }?.onSuccess { res ->
+                    res.lrcPath?.let { p ->
+                        File(p).takeIf { it.isFile }?.let { lrcFile = it }
+                    }
+                }
+            }
+
             val entry = libraryRepository.importDownloadedFile(
                 stagedFile = outputFile,
                 subtitleFile = subFile,
+                lyricsFile = lrcFile,
                 title = itemTitle.ifBlank { outputFile.nameWithoutExtension },
                 artist = itemArtist,
                 album = itemAlbum,
@@ -2949,6 +3039,16 @@ class DownloadController(
                 exportPublic = currentSettings.exportToPublicDownloads,
                 customTreeUri = customTreeUri,
                 formatSuffix = next.formatSuffix,
+            )
+
+            historyRepository.recordCompletedDownload(
+                url = next.url,
+                title = entry.title,
+                artist = entry.artist,
+                album = entry.album,
+                section = next.section.id,
+                qualityId = next.quality.id,
+                file = File(entry.filePath),
             )
 
             _queue.update { list ->

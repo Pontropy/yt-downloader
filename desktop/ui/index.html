@@ -19,6 +19,7 @@
         <span id="pill-proxy" class="pill" title="Текущие настройки прокси">Прокси: auto</span>
         <span id="pill-cookies" class="pill" title="Текущие настройки cookies">Cookies: без</span>
         <span id="pill-js" class="pill" title="JS-движок для yt-dlp">JS: —</span>
+        <button id="btn-lan-sync" class="btn btn-secondary btn-mini" type="button" title="Перенести музыку и профиль на телефон по Wi-Fi (QR)">📱 На телефон</button>
         <button id="btn-settings" class="btn btn-secondary" type="button" title="Настройки (S)">
           <span>⚙</span> Настройки
         </button>
@@ -118,12 +119,20 @@
         <section class="lower-split">
           <div class="card queue-card">
             <div class="pane-header">
-              <span id="queue-title" class="section-title">Очередь (0)</span>
+              <div class="seg-mini-switch">
+                <button id="btn-vtab-queue" class="seg-mini-btn active" type="button"><span id="queue-title">Очередь (0)</span></button>
+                <button id="btn-vtab-history" class="seg-mini-btn" type="button">История (<span id="vhistory-count">0</span>)</button>
+              </div>
               <div class="pane-actions">
                 <button id="btn-clear-queue" class="btn btn-ghost btn-mini" type="button">Очистить</button>
+                <button id="btn-clear-vhistory" class="btn btn-ghost btn-mini hidden" type="button">Очистить историю</button>
               </div>
             </div>
             <div id="queue-list" class="queue-list"></div>
+            <div id="video-history-pane" class="history-pane hidden">
+              <input id="video-history-filter" type="text" class="text-input history-filter-input" placeholder="Поиск в истории видео..." />
+              <div id="video-history-list" class="queue-list"></div>
+            </div>
           </div>
           <div class="card log-card">
             <div class="pane-header">
@@ -293,13 +302,21 @@
         <section class="lower-split">
           <div class="card queue-card">
             <div class="pane-header">
-              <span id="mqueue-title" class="section-title">Очередь музыки (0)</span>
+              <div class="seg-mini-switch">
+                <button id="btn-mtab-queue" class="seg-mini-btn active" type="button"><span id="mqueue-title">Очередь музыки (0)</span></button>
+                <button id="btn-mtab-history" class="seg-mini-btn" type="button">История (<span id="mhistory-count">0</span>)</button>
+              </div>
               <div class="pane-actions">
                 <button id="btn-mcancel" class="btn btn-danger btn-mini hidden" type="button">✕ Отмена</button>
                 <button id="btn-mclear" class="btn btn-ghost btn-mini" type="button">Очистить</button>
+                <button id="btn-clear-mhistory" class="btn btn-ghost btn-mini hidden" type="button">Очистить историю</button>
               </div>
             </div>
             <div id="music-queue-list" class="queue-list"></div>
+            <div id="music-history-pane" class="history-pane hidden">
+              <input id="music-history-filter" type="text" class="text-input history-filter-input" placeholder="Поиск в истории музыки..." />
+              <div id="music-history-list" class="queue-list"></div>
+            </div>
           </div>
           <div class="card log-card">
             <div class="pane-header"><span class="section-title">Журнал</span></div>
@@ -354,6 +371,7 @@
         </div>
         <div class="mp-right">
           <button id="mp-fav" class="q-icon-btn" type="button" title="В избранное">☆</button>
+          <button id="mp-lyrics-btn" class="btn btn-secondary btn-mini" type="button" title="Синхронизированный текст (.lrc)">🎤 Текст</button>
           <button id="mp-eq-btn" class="btn btn-secondary btn-mini" type="button" title="10-полосный эквалайзер">🎚 EQ</button>
           <select id="mp-speed" class="select-input player-speed" title="Скорость">
             <option value="0.75">0.75x</option>
@@ -472,6 +490,9 @@
             <input id="cfg-music-dir" type="text" class="text-input" placeholder="По умолчанию: Рабочий стол\YouTube Music" />
             <button id="btn-browse-music" class="btn btn-secondary" type="button">Обзор…</button>
           </div>
+          <div class="setting-switch-card">
+            <label class="switch-row"><span>🎤 Автозагрузка текстов песен (.lrc через LRCLIB)</span><input id="cfg-auto-fetch-lyrics" type="checkbox" /></label>
+          </div>
         </div>
 
         <div class="tab-panel" data-panel="general">
@@ -542,6 +563,27 @@
                 <div class="hint-line">Добавление, удаление или сброс стандартных тегов (Музыка, Подкасты и др.).</div>
               </div>
               <button id="btn-open-tags-settings" class="btn btn-secondary btn-mini" type="button">⚙ Настроить теги</button>
+            </div>
+          </div>
+
+          <div class="setting-switch-card">
+            <div class="group-title">🛡 Очередь, трей и система</div>
+            <label class="switch-row"><span>⏭ Пропускать уже скачанные треки и видео (анти-дубликат)</span><input id="cfg-skip-duplicates" type="checkbox" /></label>
+            <label class="switch-row"><span>🗕 Сворачивать в системный трей при закрытии окна</span><input id="cfg-minimize-tray" type="checkbox" /></label>
+            <label class="switch-row"><span>⌨ Глобальные медиа-клавиши Windows (Play/Pause/Next/Prev)</span><input id="cfg-media-keys" type="checkbox" /></label>
+          </div>
+
+          <div class="setting-switch-card">
+            <div class="update-row-head">
+              <div>
+                <div class="group-title">💾 Профиль, плейлисты и перенос на телефон</div>
+                <div class="hint-line">Экспорт/импорт подписок, плейлистов, тегов и истории в JSON или передача на Android по Wi-Fi.</div>
+              </div>
+            </div>
+            <div class="pane-actions" style="flex-wrap:wrap">
+              <button id="btn-export-profile" class="btn btn-secondary btn-mini" type="button">📤 Экспорт JSON</button>
+              <button id="btn-import-profile" class="btn btn-secondary btn-mini" type="button">📥 Импорт JSON</button>
+              <button id="btn-open-lan-sync-settings" class="btn btn-accent-outline btn-mini" type="button">📱 Перенос на телефон (QR)</button>
             </div>
           </div>
 
@@ -739,6 +781,51 @@
         <div class="spacer"></div>
         <button id="btn-update-later" class="btn btn-ghost" type="button">Позже</button>
         <button id="btn-update-restart" class="btn btn-success" type="button">🔄 Перезапустить и обновить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Synced Lyrics (.lrc) Modal -->
+  <div id="lyrics-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:10px;min-width:0">
+          <img id="lyrics-cover" class="mp-cover" alt="" />
+          <div style="min-width:0">
+            <h2 id="lyrics-title" class="modal-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Текст песни</h2>
+            <div id="lyrics-sub" class="muted-note"></div>
+          </div>
+        </div>
+        <button id="lyrics-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <div class="probe-bar-row">
+        <span id="lyrics-status-badge" class="src-badge">LRCLIB</span>
+        <div class="pane-actions">
+          <button id="btn-lyrics-refresh" class="btn btn-secondary btn-mini" type="button">↻ Найти заново</button>
+          <button id="btn-lyrics-save" class="btn btn-primary btn-mini hidden" type="button">💾 Сохранить .lrc</button>
+        </div>
+      </div>
+      <div id="lyrics-body" class="lyrics-container modal-body-scroll">
+        <div class="empty-state">Загрузка текста...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wi-Fi Phone Sync (QR) Modal -->
+  <div id="lan-sync-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">📱 Перенос музыки и профиля на телефон (Wi-Fi)</h2>
+        <button id="lan-sync-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <div id="lan-sync-body" class="lan-sync-body">
+        <div class="empty-state">Подготовка локального сервера...</div>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-lan-sync-refresh" class="btn btn-secondary btn-mini" type="button">⟳ Обновить статус</button>
+        <div class="spacer"></div>
+        <button id="btn-lan-sync-stop" class="btn btn-danger btn-mini" type="button">⏹ Остановить раздачу</button>
+        <button id="btn-lan-sync-close" class="btn btn-ghost" type="button">Скрыть</button>
       </div>
     </div>
   </div>

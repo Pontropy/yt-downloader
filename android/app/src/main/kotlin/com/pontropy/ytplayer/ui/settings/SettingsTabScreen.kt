@@ -29,6 +29,8 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdateAlt
+import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -97,6 +99,12 @@ fun SettingsTabScreen(
     onPickCookiesFile: () -> Unit,
     onClearCookiesFile: () -> Unit,
     onUpdateYtDlp: suspend () -> Result<String>,
+    onSkipDuplicatesToggle: (Boolean) -> Unit = {},
+    onAutoFetchLyricsToggle: (Boolean) -> Unit = {},
+    onAutoCheckAppUpdatesToggle: (Boolean) -> Unit = {},
+    onExportProfileJson: () -> Unit = {},
+    onImportProfileJson: () -> Unit = {},
+    onOpenLanSync: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -206,6 +214,24 @@ fun SettingsTabScreen(
                 )
 
                 Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Автозагрузка текстов (.lrc)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Синхронизированные тексты песен через LRCLIB",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = settings.autoFetchLyrics, onCheckedChange = onAutoFetchLyricsToggle)
+                }
+
+                Spacer(Modifier.height(10.dp))
                 FolderPickerRow(
                     label = if (settings.musicTreeUri != null) "Папка музыки: выбрана своя папка" else "Папка музыки: Music/YT Downloader",
                     hasCustom = settings.musicTreeUri != null,
@@ -263,6 +289,31 @@ fun SettingsTabScreen(
                     Switch(
                         checked = settings.sponsorBlockEnabled,
                         onCheckedChange = onSponsorBlockToggle,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Пропускать уже скачанные",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            text = "Защита от дубликатов по истории и URL трека/видео",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = settings.skipDuplicates,
+                        onCheckedChange = onSkipDuplicatesToggle,
                     )
                 }
             }
@@ -494,9 +545,68 @@ fun SettingsTabScreen(
             }
         }
 
+        // 5.5 Profile Backup & PC Wi-Fi Sync
+        item {
+            SectionCard(title = "Профиль, бэкап и перенос с ПК") {
+                Text(
+                    text = "Экспорт и импорт подписок, плейлистов, быстрых тегов и истории (JSON совместим с ПК-версией) или перенос музыки по Wi-Fi.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onExportProfileJson,
+                        shape = MaterialTheme.shapes.small,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Экспорт JSON", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onImportProfileJson,
+                        shape = MaterialTheme.shapes.small,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Импорт JSON", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = onOpenLanSync,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Получить треки и профиль с ПК (Wi-Fi / QR)")
+                }
+            }
+        }
+
         // 6. App Self-Update (GitHub Releases)
         item {
             SectionCard(title = "Обновление приложения") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Автопроверка при запуске", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = settings.autoCheckAppUpdates,
+                        onCheckedChange = onAutoCheckAppUpdatesToggle,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
                 Text(
                     text = buildString {
                         append("Текущая версия: v$appVersion")

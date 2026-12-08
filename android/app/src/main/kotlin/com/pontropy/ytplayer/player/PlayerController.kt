@@ -20,6 +20,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.pontropy.ytplayer.data.LyricsClient
 import com.pontropy.ytplayer.data.MediaEntry
 import com.pontropy.ytplayer.data.MediaLibraryRepository
 import com.pontropy.ytplayer.data.SubtitleCue
@@ -72,6 +73,11 @@ data class PlayerUiState(
     val subtitlesAvailable: Boolean = false,
     val subtitlesEnabled: Boolean = true,
     val subtitleCues: List<SubtitleCue> = emptyList(),
+    val lyricsLoading: Boolean = false,
+    val lyricsError: String? = null,
+    val lyricsSource: String? = null,
+    val lyricsRawText: String? = null,
+    val lyricsSavedToFile: Boolean = false,
     val audioTracks: List<InternalAudioTrack> = emptyList(),
     val sleepTimerRemainingMs: Long? = null,
     val sleepAfterTrack: Boolean = false,
@@ -103,6 +109,11 @@ class PlayerController(
     private var subtitlesEnabled: Boolean = true
     private var loadedSubtitleEntryId: String? = null
     private var currentSubtitleCues: List<SubtitleCue> = emptyList()
+    private var lyricsLoading: Boolean = false
+    private var lyricsError: String? = null
+    private var lyricsSource: String? = null
+    private var lyricsRawText: String? = null
+    private var lyricsSavedToFile: Boolean = false
     private var sleepRemainingMs: Long? = null
     private var sleepAfterTrack: Boolean = false
     private var lastTransitionEntryId: String? = null
@@ -673,12 +684,87 @@ class PlayerController(
         if (entry == null) {
             loadedSubtitleEntryId = null
             currentSubtitleCues = emptyList()
-            _state.value = _state.value.copy(subtitleCues = emptyList())
+            lyricsLoading = false
+            lyricsError = null
+            lyricsSource = null
+            lyricsRawText = null
+            lyricsSavedToFile = false
+            _state.value = _state.value.copy(
+                subtitleCues = emptyList(),
+                lyricsLoading = false,
+                lyricsError = null,
+                lyricsSource = null,
+                lyricsRawText = null,
+                lyricsSavedToFile = false,
+            )
             return
         }
         if (loadedSubtitleEntryId == entry.id) return
         loadedSubtitleEntryId = entry.id
         subtitleLoadJob?.cancel()
+        lyricsLoading = false
+        lyricsError = null
+        lyricsSource = null
+        lyricsRawText = null
+        lyricsSavedToFile = false
+
+        if (entry.isAudioOnly) {
+            val lrcCandidate = entry.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)
+                ?: entry.filePath.takeIf { it.isNotBlank() && !entry.isRemoteStream }
+                    ?.let { LyricsClient.lrcSidecarForAudio(File(it)) }
+            if (lrcCandidate == null || !lrcCandidate.isFile) {
+                currentSubtitleCues = emptyList()
+                _state.value = _state.value.copy(
+                    subtitleCues = emptyList(),
+                    lyricsLoading = false,
+                    lyricsError = null,
+                    lyricsSource = null,
+                    lyricsRawText = null,
+                    lyricsSavedToFile = false,
+                )
+                return
+            }
+            subtitleLoadJob = scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    val audioF = File(entry.filePath)
+                    LyricsClient.readLocalLrc(audioF, entry.title, entry.artist)
+                        ?: runCatching {
+                            val raw = lrcCandidate.readText(Charsets.UTF_8)
+                            val parsed = LyricsClient.parseLrc(raw)
+                            com.pontropy.ytplayer.data.LyricsResult(
+                                source = "local",
+                                synced = parsed.isNotEmpty(),
+                                lines = parsed,
+                                plainText = raw,
+                                rawLrc = if (parsed.isNotEmpty()) raw else null,
+                                lrcPath = lrcCandidate.absolutePath,
+                                savedToFile = true,
+                                trackName = entry.title,
+                                artistName = entry.artist,
+                            )
+                        }.getOrNull()
+                }
+                if (loadedSubtitleEntryId == entry.id) {
+                    currentSubtitleCues = res?.let {
+                        if (it.synced) LyricsClient.toSubtitleCues(it.lines)
+                        else it.lines.mapIndexed { i, ln -> SubtitleCue(i * 1000L, i * 1000L + 900L, ln.text) }
+                    } ?: emptyList()
+                    lyricsSource = res?.source
+                    lyricsRawText = res?.rawLrc ?: res?.plainText
+                    lyricsSavedToFile = res?.savedToFile ?: false
+                    _state.value = _state.value.copy(
+                        subtitleCues = currentSubtitleCues,
+                        lyricsLoading = false,
+                        lyricsError = null,
+                        lyricsSource = lyricsSource,
+                        lyricsRawText = lyricsRawText,
+                        lyricsSavedToFile = lyricsSavedToFile,
+                    )
+                }
+            }
+            return
+        }
+
         val path = entry.subtitlePath
         if (path.isNullOrBlank()) {
             currentSubtitleCues = emptyList()
@@ -695,6 +781,59 @@ class PlayerController(
             if (loadedSubtitleEntryId == entry.id) {
                 currentSubtitleCues = cues
                 _state.value = _state.value.copy(subtitleCues = cues)
+            }
+        }
+    }
+
+    fun fetchLyricsForCurrentTrack(forceRefresh: Boolean = false) {
+        val entry = _state.value.currentEntry ?: return
+        if (!entry.isAudioOnly) return
+        subtitleLoadJob?.cancel()
+        lyricsLoading = true
+        lyricsError = null
+        _state.value = _state.value.copy(lyricsLoading = true, lyricsError = null)
+        val entryId = entry.id
+        subtitleLoadJob = scope.launch {
+            val localFile = entry.filePath.takeIf { it.isNotBlank() && !entry.isRemoteStream }
+                ?.let(::File)
+                ?.takeIf { it.isFile }
+            val result = LyricsClient.resolveForTrack(
+                title = entry.title,
+                artist = entry.artist,
+                album = entry.album,
+                durationSeconds = entry.durationSeconds,
+                localAudioFile = localFile,
+                saveToFile = localFile != null,
+                forceRefresh = forceRefresh,
+            )
+            if (loadedSubtitleEntryId != entryId) return@launch
+            lyricsLoading = false
+            result.onSuccess { res ->
+                val cues = if (res.synced) {
+                    LyricsClient.toSubtitleCues(res.lines)
+                } else {
+                    res.lines.mapIndexed { i, ln -> SubtitleCue(i * 1000L, i * 1000L + 900L, ln.text) }
+                }
+                currentSubtitleCues = cues
+                lyricsError = null
+                lyricsSource = if (res.synced) "${res.source} (синхр.)" else "${res.source} (текст)"
+                lyricsRawText = res.rawLrc ?: res.plainText
+                lyricsSavedToFile = res.savedToFile
+                res.lrcPath?.let { p -> libraryRepository.attachLyricsFile(entry.id, p) }
+                _state.value = _state.value.copy(
+                    subtitleCues = cues,
+                    lyricsLoading = false,
+                    lyricsError = null,
+                    lyricsSource = lyricsSource,
+                    lyricsRawText = lyricsRawText,
+                    lyricsSavedToFile = lyricsSavedToFile,
+                )
+            }.onFailure { err ->
+                lyricsError = err.message ?: "Текст не найден"
+                _state.value = _state.value.copy(
+                    lyricsLoading = false,
+                    lyricsError = lyricsError,
+                )
             }
         }
     }
@@ -751,6 +890,11 @@ class PlayerController(
             subtitlesAvailable = subsAvailable,
             subtitlesEnabled = subtitlesEnabled,
             subtitleCues = currentSubtitleCues,
+            lyricsLoading = lyricsLoading,
+            lyricsError = lyricsError,
+            lyricsSource = lyricsSource,
+            lyricsRawText = lyricsRawText,
+            lyricsSavedToFile = lyricsSavedToFile,
             audioTracks = audioTracks,
             sleepTimerRemainingMs = sleepRemainingMs,
             sleepAfterTrack = sleepAfterTrack,

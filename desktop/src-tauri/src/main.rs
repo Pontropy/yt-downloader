@@ -2,7 +2,11 @@
 
 mod config;
 mod downloader;
+mod history;
+mod lan_sync;
 mod library;
+mod lyrics;
+mod media_controls;
 mod music_discovery;
 mod presets;
 mod proxy_server;
@@ -13,7 +17,12 @@ mod state;
 mod updater;
 mod youtube;
 
+use tauri::Manager;
+
 fn main() {
+    if media_controls::try_wake_existing_instance() {
+        return;
+    }
     runtime_bundle::ensure_bundled_runtime_tools();
 
     let backend = tauri::async_runtime::block_on(state::SharedBackend::new())
@@ -28,6 +37,39 @@ fn main() {
                 let mut st = b.inner.lock().await;
                 st.app_handle = Some(handle);
             });
+
+            #[cfg(target_os = "windows")]
+            let bridge = {
+                let hwnd_ptr = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.hwnd().ok())
+                    .map(|h| h.0 as isize);
+                match hwnd_ptr {
+                    Some(ptr) => media_controls::MediaControlsBridge::start_windows(
+                        app.handle().clone(),
+                        ptr,
+                        backend.media_keys_flag.clone(),
+                    ),
+                    None => media_controls::MediaControlsBridge::disabled(
+                        backend.media_keys_flag.clone(),
+                    ),
+                }
+            };
+            #[cfg(not(target_os = "windows"))]
+            let bridge =
+                media_controls::MediaControlsBridge::disabled(backend.media_keys_flag.clone());
+
+            if let Ok(mut g) = backend.media_bridge.write() {
+                *g = Some(bridge.clone());
+            }
+            if let Err(e) = media_controls::setup_tray_and_close_handler(
+                app,
+                backend.minimize_to_tray_flag.clone(),
+                backend.exit_requested_flag.clone(),
+                bridge,
+            ) {
+                eprintln!("Tray setup warning: {e}");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -53,19 +95,6 @@ fn main() {
             state::probe_music_sources,
             state::close_music_probe,
             state::confirm_probed_music_download,
-            state::save_custom_search_presets,
-            state::reset_custom_search_presets,
-            state::remove_search_history,
-            state::clear_search_history,
-            state::open_channel_profile,
-            state::close_channel_profile,
-            state::load_channel_popular,
-            state::toggle_subscribe,
-            state::toggle_channel_auto_download,
-            state::check_subscriptions_now,
-            state::open_online_player,
-            state::close_online_player,
-            state::resolve_music_play_url,
             state::enqueue_music_track,
             state::enqueue_music_batch,
             state::refresh_libraries,
@@ -81,6 +110,16 @@ fn main() {
             state::apply_downloaded_update,
             state::dismiss_update_prompt,
             state::update_ytdlp_now,
+            state::retry_history_download,
+            state::remove_history_entry,
+            state::clear_download_history,
+            state::fetch_track_lyrics,
+            state::save_track_lyrics,
+            state::update_now_playing_smtc,
+            state::export_profile_backup,
+            state::import_profile_backup,
+            state::start_lan_sync,
+            state::stop_lan_sync,
         ])
         .run(tauri::generate_context!())
         .expect("error while running YT Downloader");
