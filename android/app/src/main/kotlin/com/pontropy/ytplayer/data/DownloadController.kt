@@ -642,6 +642,88 @@ object MetadataJsonParser {
         return out
     }
 
+    fun extractYouTubeVideoId(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return null
+        val idRegex = Regex("""^[A-Za-z0-9_-]{11}$""")
+        if (idRegex.matches(trimmed)) return trimmed
+        val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+        val qv = uri.rawQuery?.split('&')
+            ?.firstNotNullOfOrNull { pair ->
+                val eq = pair.indexOf('=')
+                if (eq > 0 && pair.substring(0, eq) == "v") pair.substring(eq + 1) else null
+            }?.takeIf { idRegex.matches(it) }
+        if (qv != null) return qv
+        val segs = uri.path.orEmpty().split('/').filter { it.isNotBlank() }
+        if (segs.size == 1 && (uri.host.orEmpty().contains("youtu.be")) && idRegex.matches(segs[0])) {
+            return segs[0]
+        }
+        if (segs.size >= 2 && segs[0] in setOf("shorts", "embed", "live") && idRegex.matches(segs[1])) {
+            return segs[1]
+        }
+        return null
+    }
+
+    fun parseYtMusicRadioJson(rawJson: String, excludeVideoId: String = "", limit: Int = 20): List<SearchResultEntry> {
+        val root = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
+        val renderers = mutableListOf<JsonObject>()
+        fun walk(elem: JsonElement) {
+            when (elem) {
+                is JsonObject -> {
+                    (elem["playlistPanelVideoRenderer"] as? JsonObject)?.let { renderers += it }
+                    elem.values.forEach(::walk)
+                }
+                is JsonArray -> elem.forEach(::walk)
+                else -> Unit
+            }
+        }
+        walk(root)
+
+        val seenIds = mutableSetOf<String>()
+        if (excludeVideoId.isNotBlank()) seenIds.add(excludeVideoId.trim())
+        val out = mutableListOf<SearchResultEntry>()
+        for (item in renderers) {
+            val vid = item.str("videoId")?.trim().orEmpty()
+            if (vid.isBlank() || !seenIds.add(vid)) continue
+            val title = extractRunsOrSimpleText(item["title"]).trim()
+            if (title.isBlank()) continue
+            val byline = extractRunsOrSimpleText(item["longBylineText"] ?: item["shortBylineText"]).trim()
+            var artist = ""
+            var album = "YouTube Music"
+            byline.split('•').map { it.trim() }.filter { it.isNotEmpty() }.forEach { part ->
+                if (RelativeDateFormatter.parseDurationText(part) > 0) return@forEach
+                if (part.length == 4 && part.all { it.isDigit() }) return@forEach
+                if (artist.isBlank()) artist = part else if (album == "YouTube Music") album = part
+            }
+            val durSec = RelativeDateFormatter.parseDurationText(extractRunsOrSimpleText(item["lengthText"]))
+            val thumb = RelativeDateFormatter.normalizeYouTubeImageUrl(
+                runCatching {
+                    item["thumbnail"]?.jsonObject
+                        ?.get("thumbnails")?.jsonArray
+                        ?.lastOrNull()?.jsonObject?.str("url")
+                }.getOrNull()
+            ) ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+
+            out.add(
+                SearchResultEntry(
+                    id = vid,
+                    url = "https://music.youtube.com/watch?v=$vid",
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    durationSeconds = durSec,
+                    thumbnailUrl = thumb,
+                    viewCountText = "Авто-волна",
+                    publishedAgo = "YT Music",
+                    isMusic = true,
+                    source = MediaPlatform.YOUTUBE_MUSIC,
+                )
+            )
+            if (out.size >= limit) break
+        }
+        return out
+    }
+
     private val initialDataRegex = Regex("""ytInitialData\s*=\s*\{""")
     private val plainNumericTokenRegex = Regex("""^\d[\d.,]*[KkMmBb]?\s*$""")
 
@@ -1896,6 +1978,197 @@ class DownloadController(
         }
     }
 
+    suspend fun resolveSearchEntryToMediaEntry(
+        entry: SearchResultEntry,
+        ensureReady: suspend () -> Boolean,
+    ): MediaEntry = withContext(Dispatchers.IO) {
+        // 1. Direct SoundCloud progressive HTTP stream (no Python / yt-dlp wait!)
+        if (entry.source == MediaPlatform.SOUNDCLOUD || UrlValidator.isSoundCloudUrl(entry.url)) {
+            val scBundle = SoundCloudApiClient.resolveDirectStreamBundle(
+                entryUrl = entry.url,
+                trackId = entry.id,
+                streamHint = entry.streamHint,
+            )
+            if (scBundle != null) {
+                return@withContext MediaEntry(
+                    id = "stream_${entry.id}",
+                    title = entry.title,
+                    artist = entry.artist,
+                    album = entry.album.ifBlank { "SoundCloud" },
+                    sourcePlatform = MediaPlatform.SOUNDCLOUD.id,
+                    sourceUrl = entry.url,
+                    filePath = "",
+                    streamUrl = scBundle.streamUrl,
+                    audioStreamUrl = null,
+                    streamUserAgent = scBundle.userAgent,
+                    fileName = "SOUNDCLOUD.mp3",
+                    thumbnailUrl = entry.thumbnailUrl,
+                    durationSeconds = entry.durationSeconds,
+                    qualityLabel = "SoundCloud",
+                    audioLabel = "Онлайн",
+                    isAudioOnly = true,
+                    fileSizeBytes = 0L,
+                    createdAtMillis = System.currentTimeMillis(),
+                    isRemoteStream = true,
+                )
+            }
+        }
+
+        // 2. Spotify / Catalog track -> resolve full YT Music or SoundCloud audio source
+        var targetEntry = entry
+        val isSpotify = entry.source == MediaPlatform.SPOTIFY || UrlValidator.isSpotifyUrl(entry.url)
+        if (isSpotify) {
+            val matched = SpotifyApiClient.resolveMatchingAudioSource(
+                title = entry.title,
+                artist = entry.artist,
+                expectedDurationSec = entry.durationSeconds,
+            )
+            if (matched.source == MediaPlatform.SOUNDCLOUD) {
+                val scBundle = SoundCloudApiClient.resolveDirectStreamBundle(
+                    entryUrl = matched.url,
+                    trackId = matched.id,
+                    streamHint = matched.streamHint,
+                )
+                if (scBundle != null) {
+                    return@withContext MediaEntry(
+                        id = "stream_${entry.id}",
+                        title = entry.title,
+                        artist = entry.artist,
+                        album = entry.album,
+                        sourcePlatform = MediaPlatform.SPOTIFY.id,
+                        sourceUrl = entry.url,
+                        filePath = "",
+                        streamUrl = scBundle.streamUrl,
+                        audioStreamUrl = null,
+                        streamUserAgent = scBundle.userAgent,
+                        fileName = "SPOTIFY_SC.mp3",
+                        thumbnailUrl = entry.thumbnailUrl ?: matched.thumbnailUrl,
+                        durationSeconds = if (entry.durationSeconds > 0) entry.durationSeconds else matched.durationSeconds,
+                        qualityLabel = "Spotify · SC",
+                        audioLabel = "Онлайн",
+                        isAudioOnly = true,
+                        fileSizeBytes = 0L,
+                        createdAtMillis = System.currentTimeMillis(),
+                        isRemoteStream = true,
+                    )
+                }
+            }
+            targetEntry = matched
+        }
+
+        if (!ensureReady()) {
+            error("Движок yt-dlp ещё не готов")
+        }
+
+        val audioMode = targetEntry.isMusic || entry.isMusic
+        val formatExpr = if (audioMode) {
+            "bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[protocol!*=m3u8]/bestaudio/best"
+        } else {
+            "bv*[height<=1080][fps<=60][vcodec^=avc1][protocol!*=m3u8]+ba[ext=m4a][protocol!*=m3u8]/" +
+                "bv*[height<=1080][fps<=60][vcodec!*=av01][protocol!*=m3u8]+ba[protocol!*=m3u8]/" +
+                "best[ext=mp4][height<=1080][vcodec!*=av01][protocol!*=m3u8]/" +
+                "best[ext=mp4][protocol!*=m3u8]/best"
+        }
+        val req = YoutubeDLRequest(targetEntry.url).apply {
+            addOption("-f", formatExpr)
+            addOption("--no-playlist")
+            addOption("--dump-single-json")
+            addOption("--skip-download")
+            addOption("--no-warnings")
+            addOption("--retries", "1")
+            addOption("--extractor-retries", "1")
+            addOption("--socket-timeout", "10")
+            applyCookiesIfPresent(this)
+        }
+        val resp = YoutubeDL.getInstance().execute(req, "stream_${UUID.randomUUID()}")
+        val streamBundle = MetadataJsonParser.parseDirectStreamBundle(
+            rawJson = resp.out,
+            isAudioOnly = audioMode,
+        ) ?: error("Не удалось получить прямой поток для просмотра")
+        val parsedMeta = MetadataJsonParser.parseSingleVideo(resp.out, targetEntry.url)
+        val qualityLabel = if (audioMode) {
+            if (isSpotify) "Spotify · YTM" else "Онлайн аудио"
+        } else {
+            val heightPart = streamBundle.height?.takeIf { it > 0 }?.let { "${it}p" }
+            val fpsRounded = streamBundle.fps?.roundToInt()?.takeIf { it > 0 }
+            val fpsPart = fpsRounded?.takeIf { it > 30 }?.let { "${it}fps" }
+            listOfNotNull(heightPart, fpsPart).joinToString(" ").ifBlank { "Онлайн видео" }
+        }
+
+        MediaEntry(
+            id = "stream_${entry.id}",
+            title = if (isSpotify) entry.title else (parsedMeta?.title?.takeIf { it.isNotBlank() } ?: entry.title),
+            artist = if (isSpotify) entry.artist else (parsedMeta?.artist?.takeIf { it.isNotBlank() } ?: entry.artist),
+            album = entry.album,
+            sourcePlatform = entry.source.id,
+            sourceUrl = entry.url,
+            filePath = "",
+            streamUrl = streamBundle.streamUrl,
+            audioStreamUrl = streamBundle.audioStreamUrl,
+            streamUserAgent = streamBundle.userAgent,
+            fileName = if (audioMode) "STREAM_AUDIO.m4a" else "STREAM_ONLINE.mp4",
+            thumbnailUrl = (if (isSpotify) entry.thumbnailUrl else parsedMeta?.thumbnailUrl) ?: entry.thumbnailUrl,
+            durationSeconds = parsedMeta?.durationSeconds?.takeIf { it > 0 } ?: entry.durationSeconds,
+            qualityLabel = qualityLabel,
+            audioLabel = if (streamBundle.audioStreamUrl != null) "DASH" else "Поток",
+            isAudioOnly = audioMode,
+            fileSizeBytes = 0L,
+            createdAtMillis = System.currentTimeMillis(),
+            isRemoteStream = true,
+        )
+    }
+
+    suspend fun fetchRadioWaveEntries(
+        seedEntry: MediaEntry,
+        ensureReady: suspend () -> Boolean,
+    ): List<MediaEntry> = withContext(Dispatchers.IO) {
+        var seedId = MetadataJsonParser.extractYouTubeVideoId(seedEntry.sourceUrl)
+        if (seedId == null) {
+            val query = "${seedEntry.artist} ${seedEntry.title}".trim()
+            if (query.isNotBlank()) {
+                val found = YoutubeApiClient.searchYtMusic(query, limit = 3)
+                seedId = found.firstOrNull()?.let { MetadataJsonParser.extractYouTubeVideoId(it.url) ?: it.id }
+            }
+        }
+        val cleanSeed = seedId ?: return@withContext emptyList()
+        val radioList = YoutubeApiClient.fetchYtMusicRadio(cleanSeed, limit = 12)
+        if (radioList.isEmpty()) return@withContext emptyList()
+        // Pre-resolve first 3 wave tracks in parallel/fast sequence so PlayerController can advance immediately
+        val out = mutableListOf<MediaEntry>()
+        for ((idx, item) in radioList.take(5).withIndex()) {
+            val resolved = if (idx < 2) {
+                runCatching { resolveSearchEntryToMediaEntry(item, ensureReady) }.getOrNull()
+            } else null
+            if (resolved != null) {
+                out.add(resolved)
+            } else {
+                // Keep SearchResult-backed entry with null streamUrl so PlayerController resolves lazily if needed
+                out.add(
+                    MediaEntry(
+                        id = "stream_${item.id}",
+                        title = item.title,
+                        artist = item.artist,
+                        album = item.album,
+                        sourcePlatform = MediaPlatform.YOUTUBE_MUSIC.id,
+                        sourceUrl = item.url,
+                        filePath = "",
+                        fileName = "WAVE_${item.id}.m4a",
+                        thumbnailUrl = item.thumbnailUrl,
+                        durationSeconds = item.durationSeconds,
+                        qualityLabel = "Волна YTM",
+                        audioLabel = "Онлайн",
+                        isAudioOnly = true,
+                        fileSizeBytes = 0L,
+                        createdAtMillis = System.currentTimeMillis(),
+                        isRemoteStream = true,
+                        streamUrl = null,
+                    )
+                )
+            }
+        }
+        out
+    }
+
     fun resolveAndPlayOnline(
         entry: SearchResultEntry,
         ensureReady: suspend () -> Boolean,
@@ -1904,144 +2177,7 @@ class DownloadController(
         streamResolveJob?.cancel()
         streamResolveJob = appScope.launch {
             _streamResolveState.value = StreamResolveState.Loading(entry)
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    // 1. Direct SoundCloud progressive HTTP stream (no Python / yt-dlp wait!)
-                    if (entry.source == MediaPlatform.SOUNDCLOUD || UrlValidator.isSoundCloudUrl(entry.url)) {
-                        val scBundle = SoundCloudApiClient.resolveDirectStreamBundle(
-                            entryUrl = entry.url,
-                            trackId = entry.id,
-                            streamHint = entry.streamHint,
-                        )
-                        if (scBundle != null) {
-                            return@runCatching MediaEntry(
-                                id = "stream_${entry.id}",
-                                title = entry.title,
-                                artist = entry.artist,
-                                album = entry.album.ifBlank { "SoundCloud" },
-                                sourcePlatform = MediaPlatform.SOUNDCLOUD.id,
-                                sourceUrl = entry.url,
-                                filePath = "",
-                                streamUrl = scBundle.streamUrl,
-                                audioStreamUrl = null,
-                                streamUserAgent = scBundle.userAgent,
-                                fileName = "SOUNDCLOUD.mp3",
-                                thumbnailUrl = entry.thumbnailUrl,
-                                durationSeconds = entry.durationSeconds,
-                                qualityLabel = "SoundCloud",
-                                audioLabel = "Онлайн",
-                                isAudioOnly = true,
-                                fileSizeBytes = 0L,
-                                createdAtMillis = System.currentTimeMillis(),
-                                isRemoteStream = true,
-                            )
-                        }
-                    }
-
-                    // 2. Spotify / Catalog track -> resolve full YT Music or SoundCloud audio source
-                    var targetEntry = entry
-                    val isSpotify = entry.source == MediaPlatform.SPOTIFY || UrlValidator.isSpotifyUrl(entry.url)
-                    if (isSpotify) {
-                        val matched = SpotifyApiClient.resolveMatchingAudioSource(
-                            title = entry.title,
-                            artist = entry.artist,
-                            expectedDurationSec = entry.durationSeconds,
-                        )
-                        if (matched.source == MediaPlatform.SOUNDCLOUD) {
-                            val scBundle = SoundCloudApiClient.resolveDirectStreamBundle(
-                                entryUrl = matched.url,
-                                trackId = matched.id,
-                                streamHint = matched.streamHint,
-                            )
-                            if (scBundle != null) {
-                                return@runCatching MediaEntry(
-                                    id = "stream_${entry.id}",
-                                    title = entry.title,
-                                    artist = entry.artist,
-                                    album = entry.album,
-                                    sourcePlatform = MediaPlatform.SPOTIFY.id,
-                                    sourceUrl = entry.url,
-                                    filePath = "",
-                                    streamUrl = scBundle.streamUrl,
-                                    audioStreamUrl = null,
-                                    streamUserAgent = scBundle.userAgent,
-                                    fileName = "SPOTIFY_SC.mp3",
-                                    thumbnailUrl = entry.thumbnailUrl ?: matched.thumbnailUrl,
-                                    durationSeconds = if (entry.durationSeconds > 0) entry.durationSeconds else matched.durationSeconds,
-                                    qualityLabel = "Spotify · SC",
-                                    audioLabel = "Онлайн",
-                                    isAudioOnly = true,
-                                    fileSizeBytes = 0L,
-                                    createdAtMillis = System.currentTimeMillis(),
-                                    isRemoteStream = true,
-                                )
-                            }
-                        }
-                        targetEntry = matched
-                    }
-
-                    if (!ensureReady()) {
-                        error("Движок yt-dlp ещё не готов")
-                    }
-
-                    val audioMode = targetEntry.isMusic || entry.isMusic
-                    val formatExpr = if (audioMode) {
-                        "bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[protocol!*=m3u8]/bestaudio/best"
-                    } else {
-                        "bv*[height<=1080][fps<=60][vcodec^=avc1][protocol!*=m3u8]+ba[ext=m4a][protocol!*=m3u8]/" +
-                            "bv*[height<=1080][fps<=60][vcodec!*=av01][protocol!*=m3u8]+ba[protocol!*=m3u8]/" +
-                            "best[ext=mp4][height<=1080][vcodec!*=av01][protocol!*=m3u8]/" +
-                            "best[ext=mp4][protocol!*=m3u8]/best"
-                    }
-                    val req = YoutubeDLRequest(targetEntry.url).apply {
-                        addOption("-f", formatExpr)
-                        addOption("--no-playlist")
-                        addOption("--dump-single-json")
-                        addOption("--skip-download")
-                        addOption("--no-warnings")
-                        addOption("--retries", "1")
-                        addOption("--extractor-retries", "1")
-                        addOption("--socket-timeout", "10")
-                        applyCookiesIfPresent(this)
-                    }
-                    val resp = YoutubeDL.getInstance().execute(req, "stream_${UUID.randomUUID()}")
-                    val streamBundle = MetadataJsonParser.parseDirectStreamBundle(
-                        rawJson = resp.out,
-                        isAudioOnly = audioMode,
-                    ) ?: error("Не удалось получить прямой поток для просмотра")
-                    val parsedMeta = MetadataJsonParser.parseSingleVideo(resp.out, targetEntry.url)
-                    val qualityLabel = if (audioMode) {
-                        if (isSpotify) "Spotify · YTM" else "Онлайн аудио"
-                    } else {
-                        val heightPart = streamBundle.height?.takeIf { it > 0 }?.let { "${it}p" }
-                        val fpsRounded = streamBundle.fps?.roundToInt()?.takeIf { it > 0 }
-                        val fpsPart = fpsRounded?.takeIf { it > 30 }?.let { "${it}fps" }
-                        listOfNotNull(heightPart, fpsPart).joinToString(" ").ifBlank { "Онлайн видео" }
-                    }
-
-                    MediaEntry(
-                        id = "stream_${entry.id}",
-                        title = if (isSpotify) entry.title else (parsedMeta?.title?.takeIf { it.isNotBlank() } ?: entry.title),
-                        artist = if (isSpotify) entry.artist else (parsedMeta?.artist?.takeIf { it.isNotBlank() } ?: entry.artist),
-                        album = entry.album,
-                        sourcePlatform = entry.source.id,
-                        sourceUrl = entry.url,
-                        filePath = "",
-                        streamUrl = streamBundle.streamUrl,
-                        audioStreamUrl = streamBundle.audioStreamUrl,
-                        streamUserAgent = streamBundle.userAgent,
-                        fileName = if (audioMode) "STREAM_AUDIO.m4a" else "STREAM_ONLINE.mp4",
-                        thumbnailUrl = (if (isSpotify) entry.thumbnailUrl else parsedMeta?.thumbnailUrl) ?: entry.thumbnailUrl,
-                        durationSeconds = parsedMeta?.durationSeconds?.takeIf { it > 0 } ?: entry.durationSeconds,
-                        qualityLabel = qualityLabel,
-                        audioLabel = if (streamBundle.audioStreamUrl != null) "DASH" else "Поток",
-                        isAudioOnly = audioMode,
-                        fileSizeBytes = 0L,
-                        createdAtMillis = System.currentTimeMillis(),
-                        isRemoteStream = true,
-                    )
-                }
-            }
+            val result = runCatching { resolveSearchEntryToMediaEntry(entry, ensureReady) }
             result.onSuccess { remoteEntry ->
                 _streamResolveState.value = StreamResolveState.Idle
                 onReadyToPlay(remoteEntry)
@@ -3039,6 +3175,7 @@ class DownloadController(
                 exportPublic = currentSettings.exportToPublicDownloads,
                 customTreeUri = customTreeUri,
                 formatSuffix = next.formatSuffix,
+                smartFolders = currentSettings.smartMusicFolders,
             )
 
             historyRepository.recordCompletedDownload(

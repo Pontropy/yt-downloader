@@ -1,6 +1,7 @@
 package com.pontropy.ytplayer.ui.settings
 
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,12 +19,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +38,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +48,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -52,9 +59,11 @@ import com.journeyapps.barcodescanner.ScanOptions
 import com.pontropy.ytplayer.data.AppSettings
 import com.pontropy.ytplayer.data.AppSettingsRepository
 import com.pontropy.ytplayer.data.DownloadHistoryRepository
+import com.pontropy.ytplayer.data.LanServerUiState
 import com.pontropy.ytplayer.data.LanSyncClient
 import com.pontropy.ytplayer.data.LanSyncImportReport
 import com.pontropy.ytplayer.data.LanSyncManifest
+import com.pontropy.ytplayer.data.LanSyncServer
 import com.pontropy.ytplayer.data.MediaLibraryRepository
 import com.pontropy.ytplayer.data.ParsedLanTarget
 import com.pontropy.ytplayer.ui.formatFileSize
@@ -67,11 +76,16 @@ fun LanSyncDialog(
     libraryRepository: MediaLibraryRepository,
     settingsRepository: AppSettingsRepository,
     historyRepository: DownloadHistoryRepository,
+    lanSyncServer: LanSyncServer? = null,
     onDismiss: () -> Unit,
     onCompleted: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    var syncDirection by remember { mutableIntStateOf(0) } // 0 = pull from PC, 1 = send to PC (QR)
+    var serverState by remember { mutableStateOf(LanServerUiState()) }
+    var serverStarting by remember { mutableStateOf(false) }
 
     var addressInput by remember { mutableStateOf("") }
     var pinInput by remember { mutableStateOf("") }
@@ -87,6 +101,22 @@ fun LanSyncDialog(
     var progressLabel by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var doneReport by remember { mutableStateOf<LanSyncImportReport?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            lanSyncServer?.stop()
+        }
+    }
+
+    LaunchedEffect(syncDirection, lanSyncServer) {
+        if (syncDirection == 1 && lanSyncServer != null && !serverState.active && !serverStarting) {
+            serverStarting = true
+            serverState = lanSyncServer.start(scope) { movedCount ->
+                serverState = serverState.copy(transferredTracks = movedCount)
+            }
+            serverStarting = false
+        }
+    }
 
     fun connectWithTarget(parsed: ParsedLanTarget) {
         connecting = true
@@ -131,7 +161,7 @@ fun LanSyncDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(Icons.Default.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Text("Перенос с ПК (Wi-Fi / QR)")
+                Text("Wi-Fi Синхронизация")
             }
         },
         text = {
@@ -139,6 +169,122 @@ fun LanSyncDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (lanSyncServer != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = syncDirection == 0,
+                            onClick = { syncDirection = 0 },
+                            label = { Text("📥 С ПК") },
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilterChip(
+                            selected = syncDirection == 1,
+                            onClick = { syncDirection = 1 },
+                            label = { Text("📤 На ПК (QR)") },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                if (syncDirection == 1 && lanSyncServer != null) {
+                    if (serverStarting) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Запуск раздачи по Wi-Fi...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    } else if (serverState.active) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            serverState.qrBitmap?.let { bmp ->
+                                Surface(
+                                    color = androidx.compose.ui.graphics.Color.White,
+                                    shape = MaterialTheme.shapes.medium,
+                                ) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "QR Wi-Fi",
+                                        modifier = Modifier.size(185.dp).padding(8.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Адрес: ${serverState.primaryIp}:${serverState.port}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "PIN-код: ${serverState.token}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "Треков: ${serverState.trackCount} • Плейлистов: ${serverState.playlistCount} • Передано: ${serverState.transferredTracks}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = "На ПК откройте: 📱 На телефон → 📥 Забрать с телефона",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        serverStarting = true
+                                        scope.launch {
+                                            serverState = lanSyncServer.start(scope) { c ->
+                                                serverState = serverState.copy(transferredTracks = c)
+                                            }
+                                            serverStarting = false
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Обновить")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        lanSyncServer.stop()
+                                        serverState = LanServerUiState()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Стоп")
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = serverState.error ?: "Раздача остановлена.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Button(
+                            onClick = {
+                                serverStarting = true
+                                scope.launch {
+                                    serverState = lanSyncServer.start(scope) { c ->
+                                        serverState = serverState.copy(transferredTracks = c)
+                                    }
+                                    serverStarting = false
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.QrCode2, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Запустить раздачу на ПК")
+                        }
+                    }
+                } else {
                 val m = manifest
                 if (m == null) {
                     Text(
@@ -153,7 +299,8 @@ fun LanSyncDialog(
                                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                                 setPrompt("Наведите камеру на QR-код YT Downloader")
                                 setBeepEnabled(false)
-                                setOrientationLocked(false)
+                                setCaptureActivity(PortraitCaptureActivity::class.java)
+                                setOrientationLocked(true)
                             }
                             qrLauncher.launch(opts)
                         },
@@ -383,6 +530,7 @@ fun LanSyncDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
+                }
                 }
             }
         },

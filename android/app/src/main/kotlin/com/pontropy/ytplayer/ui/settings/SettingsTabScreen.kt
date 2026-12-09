@@ -41,6 +41,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -101,6 +102,11 @@ fun SettingsTabScreen(
     onUpdateYtDlp: suspend () -> Result<String>,
     onSkipDuplicatesToggle: (Boolean) -> Unit = {},
     onAutoFetchLyricsToggle: (Boolean) -> Unit = {},
+    onCrossfadeChanged: (Int) -> Unit = {},
+    onAutoMixWaveToggle: (Boolean) -> Unit = {},
+    onSmartFoldersToggle: (Boolean) -> Unit = {},
+    onReorganizeMusicLibrary: suspend () -> Result<Pair<Int, Int>> = { Result.success(0 to 0) },
+    onClipboardPromptToggle: (Boolean) -> Unit = {},
     onAutoCheckAppUpdatesToggle: (Boolean) -> Unit = {},
     onExportProfileJson: () -> Unit = {},
     onImportProfileJson: () -> Unit = {},
@@ -231,6 +237,90 @@ fun SettingsTabScreen(
                     Switch(checked = settings.autoFetchLyrics, onCheckedChange = onAutoFetchLyricsToggle)
                 }
 
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Авто-волна YT Music", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Подбирать похожие треки после конца очереди",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = settings.autoMixWave, onCheckedChange = onAutoMixWaveToggle)
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = if (settings.crossfadeSeconds > 0) "Кроссфейд: ${settings.crossfadeSeconds} сек" else "Кроссфейд: Выкл",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Slider(
+                        value = settings.crossfadeSeconds.toFloat(),
+                        onValueChange = { onCrossfadeChanged(it.toInt().coerceIn(0, 8)) },
+                        valueRange = 0f..8f,
+                        steps = 7,
+                    )
+                }
+
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Умные папки (Артист / Альбом)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Сортировать скачанную музыку по подпапкам",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = settings.smartMusicFolders, onCheckedChange = onSmartFoldersToggle)
+                }
+
+                var reorgBusy by remember { mutableStateOf(false) }
+                var reorgMsg by remember { mutableStateOf<String?>(null) }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        if (!reorgBusy) {
+                            reorgBusy = true
+                            reorgMsg = null
+                            scope.launch {
+                                val r = onReorganizeMusicLibrary()
+                                reorgMsg = r.fold(
+                                    onSuccess = { (m, tot) -> "Перемещено треков: $m из $tot" },
+                                    onFailure = { e -> "Ошибка: ${e.message}" },
+                                )
+                                reorgBusy = false
+                            }
+                        }
+                    },
+                    enabled = !reorgBusy,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (reorgBusy) "Сортировка..." else "✨ Рассортировать медиатеку по Артист/Альбом")
+                }
+                reorgMsg?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+
                 Spacer(Modifier.height(10.dp))
                 FolderPickerRow(
                     label = if (settings.musicTreeUri != null) "Папка музыки: выбрана своя папка" else "Папка музыки: Music/YT Downloader",
@@ -314,6 +404,31 @@ fun SettingsTabScreen(
                     Switch(
                         checked = settings.skipDuplicates,
                         onCheckedChange = onSkipDuplicatesToggle,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Ссылки из буфера обмена",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            text = "Предлагать быстрое скачивание при возврате в приложение",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = settings.clipboardQuickPrompt,
+                        onCheckedChange = onClipboardPromptToggle,
                     )
                 }
             }

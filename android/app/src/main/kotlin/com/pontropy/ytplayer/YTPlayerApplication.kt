@@ -7,8 +7,11 @@ import com.pontropy.ytplayer.data.AppUpdateManager
 import com.pontropy.ytplayer.data.AppUpdateUiState
 import com.pontropy.ytplayer.data.DownloadController
 import com.pontropy.ytplayer.data.DownloadHistoryRepository
+import com.pontropy.ytplayer.data.LanSyncServer
 import com.pontropy.ytplayer.data.MediaLibraryRepository
+import com.pontropy.ytplayer.data.MediaPlatform
 import com.pontropy.ytplayer.data.ReleaseUpdateInfo
+import com.pontropy.ytplayer.data.SearchResultEntry
 import com.pontropy.ytplayer.data.SubscriptionSyncScheduler
 import com.pontropy.ytplayer.player.PlayerController
 import com.yausername.ffmpeg.FFmpeg
@@ -45,6 +48,8 @@ class YTPlayerApplication : Application() {
         private set
     lateinit var playerController: PlayerController
         private set
+    lateinit var lanSyncServer: LanSyncServer
+        private set
     lateinit var appUpdateManager: AppUpdateManager
         private set
 
@@ -66,8 +71,45 @@ class YTPlayerApplication : Application() {
             appScope = appScope,
             historyRepository = historyRepository,
         )
-        playerController = PlayerController(this, appScope, libraryRepository)
+        playerController = PlayerController(
+            context = this,
+            scope = appScope,
+            libraryRepository = libraryRepository,
+            waveFetcher = { seed ->
+                downloadController.fetchRadioWaveEntries(seed) { ensureEngineReady() }
+            },
+            streamResolver = { item ->
+                runCatching {
+                    val sr = SearchResultEntry(
+                        id = item.id.removePrefix("stream_"),
+                        url = item.sourceUrl,
+                        title = item.title,
+                        artist = item.artist,
+                        album = item.album,
+                        durationSeconds = item.durationSeconds,
+                        thumbnailUrl = item.thumbnailUrl,
+                        isMusic = true,
+                        source = MediaPlatform.YOUTUBE_MUSIC,
+                    )
+                    downloadController.resolveSearchEntryToMediaEntry(sr) { ensureEngineReady() }
+                }.getOrNull()
+            },
+        )
+        lanSyncServer = LanSyncServer(
+            context = this,
+            libraryRepository = libraryRepository,
+            settingsRepository = settingsRepository,
+            historyRepository = historyRepository,
+        )
         appUpdateManager = AppUpdateManager(this)
+
+        appScope.launch {
+            settingsRepository.settingsFlow
+                .distinctUntilChangedBy { listOf(it.crossfadeSeconds, it.autoMixWave) }
+                .collect { s ->
+                    playerController.updateSettings(s.crossfadeSeconds, s.autoMixWave)
+                }
+        }
 
         appScope.launch(Dispatchers.IO) {
             initializeEngines()

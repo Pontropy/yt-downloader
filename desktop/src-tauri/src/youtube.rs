@@ -821,6 +821,155 @@ pub async fn search_ytmusic(
     Ok(results)
 }
 
+pub fn extract_youtube_video_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() == 11 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Some(trimmed.to_string());
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        for (k, v) in parsed.query_pairs() {
+            if k == "v" && v.len() == 11 {
+                return Some(v.to_string());
+            }
+        }
+        if let Some(segs) = parsed.path_segments() {
+            let parts: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+            if parts.len() == 1 && parsed.host_str().unwrap_or("").contains("youtu.be") && parts[0].len() == 11 {
+                return Some(parts[0].to_string());
+            }
+            if parts.len() >= 2 && matches!(parts[0], "shorts" | "embed" | "live") && parts[1].len() == 11 {
+                return Some(parts[1].to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_ytmusic_radio_payload(
+    raw: &str,
+    exclude_video_id: &str,
+    limit: usize,
+) -> Vec<SearchResultEntry> {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    fn walk(v: &Value, items: &mut Vec<Value>) {
+        if let Some(obj) = v.as_object() {
+            if let Some(m) = obj.get("playlistPanelVideoRenderer") {
+                items.push(m.clone());
+            }
+            for c in obj.values() {
+                walk(c, items);
+            }
+        } else if let Some(arr) = v.as_array() {
+            for c in arr {
+                walk(c, items);
+            }
+        }
+    }
+    walk(&root, &mut items);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if !exclude_video_id.trim().is_empty() {
+        seen.insert(exclude_video_id.trim().to_string());
+    }
+
+    for item in items {
+        let vid = item
+            .get("videoId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if vid.is_empty() || !seen.insert(vid.clone()) {
+            continue;
+        }
+        let title = runs_text(item.get("title"));
+        if title.is_empty() {
+            continue;
+        }
+        let byline = runs_text(item.get("longBylineText").or_else(|| item.get("shortBylineText")));
+        let mut artist = String::new();
+        let mut album = "YouTube Music".to_string();
+        for part in byline.split('•').map(str::trim).filter(|s| !s.is_empty()) {
+            if parse_duration_text(part) > 0 {
+                continue;
+            }
+            if part.chars().all(|c| c.is_ascii_digit()) && part.len() == 4 {
+                continue;
+            }
+            if artist.is_empty() {
+                artist = part.to_string();
+            } else if album == "YouTube Music" {
+                album = part.to_string();
+            }
+        }
+        let dur_sec = parse_duration_text(&runs_text(item.get("lengthText")));
+        let thumb = last_thumb_url(item.pointer("/thumbnail/thumbnails"))
+            .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")));
+
+        out.push(SearchResultEntry {
+            id: vid.clone(),
+            url: format!("https://music.youtube.com/watch?v={vid}"),
+            title,
+            artist,
+            album,
+            duration_seconds: dur_sec,
+            duration_label: format_duration_seconds(dur_sec),
+            thumbnail_url: thumb,
+            view_count_text: "Авто-волна".into(),
+            published_ago: String::new(),
+            is_music: true,
+            source: "ytmusic".into(),
+            stream_hint: None,
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+pub async fn fetch_ytmusic_radio(
+    video_id: &str,
+    proxy_setting: &str,
+) -> Result<Vec<SearchResultEntry>, String> {
+    let clean_id = extract_youtube_video_id(video_id)
+        .unwrap_or_else(|| video_id.trim().to_string());
+    if clean_id.is_empty() {
+        return Err("Не удалось определить ID трека для авто-волны.".into());
+    }
+    let radio_raw = post_ytmusic_innertube(
+        "next",
+        json!({
+            "videoId": clean_id,
+            "playlistId": format!("RDAMVM{clean_id}"),
+            "isAudioOnly": true
+        }),
+        proxy_setting,
+    )
+    .await?;
+    let mut tracks = parse_ytmusic_radio_payload(&radio_raw, &clean_id, 20);
+    if tracks.is_empty() {
+        let fallback_raw = post_ytmusic_innertube(
+            "next",
+            json!({
+                "videoId": clean_id,
+                "isAudioOnly": true
+            }),
+            proxy_setting,
+        )
+        .await?;
+        tracks = parse_ytmusic_radio_payload(&fallback_raw, &clean_id, 20);
+    }
+    Ok(tracks)
+}
+
 pub async fn fetch_channel_profile(channel: &ChannelSearchEntry, proxy_setting: &str) -> Result<ChannelProfile, String> {
     let raw = post_innertube(
         "browse",
@@ -1220,5 +1369,52 @@ mod tests {
         assert_eq!(items[0].artist, "ArtistX");
         assert_eq!(items[0].duration_seconds, 225);
         assert_eq!(items[0].source, "ytmusic");
+    }
+
+    #[test]
+    fn parses_ytmusic_next_radio_payload() {
+        let raw = r#"{
+          "contents": {
+            "singleColumnMusicWatchNextResultsRenderer": {
+              "tabbedRenderer": {
+                "watchNextTabbedResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "musicQueueRenderer": {
+                          "content": {
+                            "playlistPanelRenderer": {
+                              "contents": [
+                                {"playlistPanelVideoRenderer": {"videoId": "seed1111111", "title": {"runs": [{"text": "Seed Song"}]}, "longBylineText": {"runs": [{"text": "Artist A • Album A • 2024"}]}, "lengthText": {"runs": [{"text": "2:30"}]}}},
+                                {"playlistPanelVideoRenderer": {"videoId": "next2222222", "title": {"runs": [{"text": "Wave Track"}]}, "longBylineText": {"runs": [{"text": "Artist B • Night LP • 3:12"}]}, "lengthText": {"runs": [{"text": "3:12"}]}}}
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+          }
+        }"#;
+        let out = parse_ytmusic_radio_payload(raw, "seed1111111", 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "next2222222");
+        assert_eq!(out[0].title, "Wave Track");
+        assert_eq!(out[0].artist, "Artist B");
+        assert_eq!(out[0].album, "Night LP");
+        assert_eq!(out[0].duration_seconds, 192);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access"]
+    async fn live_ytmusic_radio_wave_smoke() {
+        let tracks = fetch_ytmusic_radio("https://music.youtube.com/watch?v=dQw4w9WgXcQ", "auto")
+            .await
+            .expect("Live fetch_ytmusic_radio failed");
+        println!("[LIVE WAVE] count={} first={:?}", tracks.len(), tracks.first().map(|t| (&t.title, &t.artist, &t.id)));
+        assert!(!tracks.is_empty(), "Expected live YT Music Wave radio tracks, got 0");
     }
 }

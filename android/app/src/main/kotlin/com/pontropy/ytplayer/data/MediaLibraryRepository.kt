@@ -117,6 +117,24 @@ class MediaLibraryRepository(private val context: Context) {
         playlistsFile.writeText(json.encodeToString(list))
     }
 
+    companion object {
+        fun sanitizeFolderSegment(raw: String, fallback: String): String {
+            val cleaned = raw.trim()
+                .replace(Regex("""[<>:"/\\|?*\u0000-\u001F]"""), "_")
+                .replace(Regex("""\s+"""), " ")
+                .trim('.', ' ')
+                .take(80)
+                .trim('.', ' ')
+            return cleaned.ifBlank { fallback }
+        }
+
+        fun smartMusicTargetDir(musicRoot: File, artist: String, album: String): File {
+            val artistDir = sanitizeFolderSegment(artist, "Неизвестный исполнитель")
+            val albumDir = sanitizeFolderSegment(album, "Синглы")
+            return File(File(musicRoot, artistDir), albumDir)
+        }
+    }
+
     suspend fun importDownloadedFile(
         stagedFile: File,
         subtitleFile: File? = null,
@@ -133,6 +151,7 @@ class MediaLibraryRepository(private val context: Context) {
         exportPublic: Boolean,
         customTreeUri: String? = null,
         formatSuffix: String? = null,
+        smartFolders: Boolean = false,
     ): MediaEntry = withContext(Dispatchers.IO) {
         mutex.withLock {
             mediaDir.mkdirs()
@@ -157,10 +176,17 @@ class MediaLibraryRepository(private val context: Context) {
                 }
             }
 
-            var targetFile = File(mediaDir, "$safeBase.$ext")
+            val isAudioTarget = preset.isAudioOnly || ext in setOf("mp3", "flac", "m4a", "opus")
+            val destParentDir = if (smartFolders && isAudioTarget) {
+                smartMusicTargetDir(mediaDir, artist, album).apply { mkdirs() }
+            } else {
+                mediaDir
+            }
+
+            var targetFile = File(destParentDir, "$safeBase.$ext")
             var counter = 1
             while (targetFile.exists()) {
-                targetFile = File(mediaDir, "${safeBase}_$counter.$ext")
+                targetFile = File(destParentDir, "${safeBase}_$counter.$ext")
                 counter++
             }
 
@@ -300,6 +326,55 @@ class MediaLibraryRepository(private val context: Context) {
             }
             _entries.value = updated
             saveToDisk(updated)
+        }
+    }
+
+    suspend fun reorganizeMusicLibrary(): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            mediaDir.mkdirs()
+            val list = _entries.value.toMutableList()
+            var moved = 0
+            var total = 0
+            for (i in list.indices) {
+                val item = list[i]
+                if (!item.isAudioOnly || item.isRemoteStream) continue
+                val src = File(item.filePath)
+                if (!src.isFile) continue
+                total++
+                val targetDir = smartMusicTargetDir(mediaDir, item.artist, item.album).apply { mkdirs() }
+                if (src.parentFile?.canonicalPath == targetDir.canonicalPath) continue
+
+                var dest = File(targetDir, src.name)
+                var c = 2
+                while (dest.exists()) {
+                    dest = File(targetDir, "${src.nameWithoutExtension} ($c).${src.extension}")
+                    c++
+                }
+                val copied = runCatching {
+                    src.copyTo(dest, overwrite = false)
+                    src.delete()
+                }.isSuccess
+                if (!copied) continue
+
+                var newLrcPath = item.lyricsPath
+                val oldLrc = item.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                    ?: LyricsClient.lrcSidecarForAudio(src).takeIf { it.isFile }
+                if (oldLrc != null) {
+                    val destLrc = LyricsClient.lrcSidecarForAudio(dest)
+                    runCatching {
+                        oldLrc.copyTo(destLrc, overwrite = true)
+                        oldLrc.delete()
+                        newLrcPath = destLrc.absolutePath
+                    }
+                }
+                list[i] = item.copy(filePath = dest.absolutePath, fileName = dest.name, lyricsPath = newLrcPath)
+                moved++
+            }
+            if (moved > 0) {
+                _entries.value = list
+                saveToDisk(list)
+            }
+            moved to total
         }
     }
 

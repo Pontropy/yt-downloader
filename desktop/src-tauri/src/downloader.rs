@@ -101,6 +101,8 @@ pub struct QueueItem {
     pub auto_fetch_lyrics: bool,
     #[serde(default)]
     pub metadata_overrides: Option<MetadataOverrides>,
+    #[serde(default)]
+    pub smart_folders: bool,
 }
 
 pub fn format_duration(secs_raw: Option<f64>) -> String {
@@ -1179,7 +1181,7 @@ pub async fn run_download_task<F>(
 
     if let Some(src_main) = chosen_stage_main {
         if src_main.is_file() {
-            let dest = find_unique_target(&target_dir, &src_main);
+            let mut dest = find_unique_target(&target_dir, &src_main);
             if fs::rename(&src_main, &dest).or_else(|_| fs::copy(&src_main, &dest).map(|_| ())).is_ok() {
                 let src_stem = src_main.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 if let Some(dest_stem) = dest.file_stem().and_then(|s| s.to_str()) {
@@ -1267,6 +1269,35 @@ pub async fn run_download_task<F>(
                             )
                             .await;
                         }
+                    }
+                }
+                if is_audio_quality(&item.quality) && item.smart_folders {
+                    let mut sf_artist = item
+                        .metadata_overrides
+                        .as_ref()
+                        .and_then(|o| o.artist.clone())
+                        .or_else(|| item.artist.clone())
+                        .unwrap_or_default();
+                    let mut sf_album = item
+                        .metadata_overrides
+                        .as_ref()
+                        .and_then(|o| o.album.clone())
+                        .unwrap_or_default();
+                    if let Ok(probe) = Probe::open(&dest) {
+                        if let Ok(tagged) = probe.read() {
+                            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                                if let Some(a) = tag.artist().filter(|s| !s.trim().is_empty()) {
+                                    sf_artist = a.trim().to_string();
+                                }
+                                if let Some(al) = tag.album().filter(|s| !s.trim().is_empty()) {
+                                    sf_album = al.trim().to_string();
+                                }
+                            }
+                        }
+                    }
+                    let smart_dir = crate::library::smart_music_target_dir(&target_dir, &sf_artist, &sf_album);
+                    if let Ok(relocated) = crate::library::move_track_with_lrc(&dest, &smart_dir) {
+                        dest = relocated;
                     }
                 }
                 moved_main = Some(dest);
@@ -1436,6 +1467,7 @@ mod tests {
             sponsorblock: true,
             auto_fetch_lyrics: false,
             metadata_overrides: None,
+            smart_folders: false,
         };
 
         let cancel_notify = Arc::new(Notify::new());

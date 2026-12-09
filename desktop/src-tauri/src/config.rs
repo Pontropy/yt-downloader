@@ -183,6 +183,15 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub media_keys_enabled: bool,
+    // v1.2.0 features: crossfade, infinite wave, smart folders, clipboard watch
+    #[serde(default)]
+    pub crossfade_seconds: u32,
+    #[serde(default = "default_true")]
+    pub auto_mix_wave: bool,
+    #[serde(default)]
+    pub smart_folders: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_watch: bool,
 }
 
 impl Default for AppConfig {
@@ -220,6 +229,10 @@ impl Default for AppConfig {
             auto_fetch_lyrics: true,
             minimize_to_tray: true,
             media_keys_enabled: true,
+            crossfade_seconds: 0,
+            auto_mix_wave: true,
+            smart_folders: false,
+            clipboard_watch: true,
         }
     }
 }
@@ -357,6 +370,10 @@ impl AppConfig {
             auto_fetch_lyrics: self.auto_fetch_lyrics,
             minimize_to_tray: self.minimize_to_tray,
             media_keys_enabled: self.media_keys_enabled,
+            crossfade_seconds: self.crossfade_seconds.min(8),
+            auto_mix_wave: self.auto_mix_wave,
+            smart_folders: self.smart_folders,
+            clipboard_watch: self.clipboard_watch,
         }
     }
 }
@@ -569,6 +586,14 @@ pub struct ProfileBackup {
     #[serde(default = "default_true")]
     pub media_keys_enabled: bool,
     #[serde(default)]
+    pub crossfade_seconds: u32,
+    #[serde(default = "default_true")]
+    pub auto_mix_wave: bool,
+    #[serde(default)]
+    pub smart_folders: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_watch: bool,
+    #[serde(default)]
     pub auto_check_subscriptions: bool,
     #[serde(default = "default_sub_interval")]
     pub auto_check_interval_hours: u32,
@@ -615,6 +640,10 @@ impl Default for ProfileBackup {
             auto_fetch_lyrics: true,
             minimize_to_tray: true,
             media_keys_enabled: true,
+            crossfade_seconds: 0,
+            auto_mix_wave: true,
+            smart_folders: false,
+            clipboard_watch: true,
             auto_check_subscriptions: false,
             auto_check_interval_hours: 12,
             auto_download_subscriptions: false,
@@ -668,6 +697,10 @@ pub fn build_profile_backup(
         auto_fetch_lyrics: cfg.auto_fetch_lyrics,
         minimize_to_tray: cfg.minimize_to_tray,
         media_keys_enabled: cfg.media_keys_enabled,
+        crossfade_seconds: cfg.crossfade_seconds,
+        auto_mix_wave: cfg.auto_mix_wave,
+        smart_folders: cfg.smart_folders,
+        clipboard_watch: cfg.clipboard_watch,
         auto_check_subscriptions: cfg.auto_check_subscriptions,
         auto_check_interval_hours: cfg.auto_check_interval_hours,
         auto_download_subscriptions: cfg.auto_download_subscriptions,
@@ -706,6 +739,10 @@ pub fn apply_profile_backup(
     cfg.auto_fetch_lyrics = backup.auto_fetch_lyrics;
     cfg.minimize_to_tray = backup.minimize_to_tray;
     cfg.media_keys_enabled = backup.media_keys_enabled;
+    cfg.crossfade_seconds = backup.crossfade_seconds.min(8);
+    cfg.auto_mix_wave = backup.auto_mix_wave;
+    cfg.smart_folders = backup.smart_folders;
+    cfg.clipboard_watch = backup.clipboard_watch;
     cfg.auto_check_subscriptions = backup.auto_check_subscriptions;
     cfg.auto_check_interval_hours = backup.auto_check_interval_hours;
     cfg.auto_download_subscriptions = backup.auto_download_subscriptions;

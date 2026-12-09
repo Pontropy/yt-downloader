@@ -102,6 +102,7 @@ fun LibraryTabScreen(
     activeMediaId: String?,
     onPlayFromList: (List<MediaEntry>, Int) -> Unit,
     onPlayNext: (MediaEntry) -> Unit,
+    onEnqueueEnd: (MediaEntry) -> Unit = {},
     onToggleFavorite: (MediaEntry) -> Unit,
     onEditEntryTags: (entry: MediaEntry, title: String, artist: String, album: String) -> Unit,
     onOpenEqualizer: () -> Unit,
@@ -301,6 +302,7 @@ fun LibraryTabScreen(
                                 isPlayingCurrent = entry.id == activeMediaId,
                                 onClick = { onPlayFromList(plEntries, index) },
                                 onPlayNext = { onPlayNext(entry) },
+                                onEnqueueEnd = { onEnqueueEnd(entry) },
                                 onToggleFavorite = { onToggleFavorite(entry) },
                                 onAddToPlaylist = { addToPlaylistTarget = entry },
                                 onEditTags = if (entry.isAudioOnly) {
@@ -540,6 +542,7 @@ fun LibraryTabScreen(
                             isPlayingCurrent = isCurrent,
                             onClick = { onPlayFromList(filtered, index) },
                             onPlayNext = { onPlayNext(entry) },
+                            onEnqueueEnd = { onEnqueueEnd(entry) },
                             onToggleFavorite = { onToggleFavorite(entry) },
                             onAddToPlaylist = { addToPlaylistTarget = entry },
                             onEditTags = if (entry.isAudioOnly) {
@@ -725,6 +728,7 @@ private fun MediaEntryCard(
     isPlayingCurrent: Boolean,
     onClick: () -> Unit,
     onPlayNext: () -> Unit,
+    onEnqueueEnd: () -> Unit = {},
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onEditTags: (() -> Unit)? = null,
@@ -905,6 +909,14 @@ private fun MediaEntryCard(
                             onClick = {
                                 showMenu = false
                                 onPlayNext()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("В конец очереди") },
+                            leadingIcon = { Icon(Icons.Default.QueueMusic, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                onEnqueueEnd()
                             },
                         )
                         DropdownMenuItem(

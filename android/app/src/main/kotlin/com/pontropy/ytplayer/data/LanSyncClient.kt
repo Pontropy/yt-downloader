@@ -204,6 +204,7 @@ object LanSyncClient {
                         audioCode = AudioLanguages.ORIGINAL,
                         exportPublic = settings.exportToPublicDownloads,
                         customTreeUri = settings.musicTreeUri,
+                        smartFolders = settings.smartMusicFolders,
                     )
                     existingFiles.add(tr.filename.lowercase(Locale.ROOT))
                     importedCount++

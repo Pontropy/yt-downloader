@@ -36,6 +36,14 @@
       <button id="btn-banner-apply-update" class="btn btn-success btn-mini" type="button">🔄 Перезапустить и обновить</button>
     </div>
 
+    <!-- Clipboard quick-download banner (3.3) -->
+    <div id="clipboard-banner" class="clipboard-banner hidden">
+      <span id="clipboard-banner-text">📋 Найдена ссылка в буфере обмена</span>
+      <div class="spacer"></div>
+      <button id="btn-clip-download" class="btn btn-primary btn-mini" type="button">⬇ Скачать</button>
+      <button id="btn-clip-dismiss" class="btn btn-ghost btn-mini" type="button">✕</button>
+    </div>
+
     <!-- Two Main Clickable Section Switcher Cards (Video vs Music) -->
     <section class="section-switcher-grid">
       <button id="section-btn-video" class="card section-switch-card active" type="button" data-section="video">
@@ -328,6 +336,7 @@
       <!-- Persistent Bottom Music Mini-Player + 10-Band Equalizer Launcher -->
       <footer id="music-miniplayer" class="card mini-player hidden">
         <audio id="music-audio-el" crossorigin="anonymous" preload="auto"></audio>
+        <audio id="music-audio-xfade" crossorigin="anonymous" preload="auto"></audio>
         <div class="mp-left">
           <img id="mp-cover" class="mp-cover" alt="" />
           <div class="mp-meta">
@@ -371,7 +380,9 @@
         </div>
         <div class="mp-right">
           <button id="mp-fav" class="q-icon-btn" type="button" title="В избранное">☆</button>
-          <button id="mp-lyrics-btn" class="btn btn-secondary btn-mini" type="button" title="Синхронизированный текст (.lrc)">🎤 Текст</button>
+          <button id="mp-wave-btn" class="btn btn-secondary btn-mini" type="button" title="Авто-волна YT Music после конца очереди">🌊 Волна</button>
+          <button id="mp-queue-btn" class="btn btn-secondary btn-mini" type="button" title="Активная очередь воспроизведения (Up Next)">≡ 0</button>
+          <button id="mp-lyrics-btn" class="btn btn-secondary btn-mini" type="button" title="Синхронизированный текст (.lrc) и редактор">🎤 Текст</button>
           <button id="mp-eq-btn" class="btn btn-secondary btn-mini" type="button" title="10-полосный эквалайзер">🎚 EQ</button>
           <select id="mp-speed" class="select-input player-speed" title="Скорость">
             <option value="0.75">0.75x</option>
@@ -381,6 +392,7 @@
             <option value="2">2.0x</option>
           </select>
           <input id="mp-vol" type="range" class="mp-vol" min="0" max="1" step="0.02" value="0.9" title="Громкость" />
+          <button id="mp-compact-btn" class="btn btn-ghost btn-mini" type="button" title="Компактный мини-плеер поверх окон">🗕</button>
         </div>
       </footer>
     </section>
@@ -492,6 +504,15 @@
           </div>
           <div class="setting-switch-card">
             <label class="switch-row"><span>🎤 Автозагрузка текстов песен (.lrc через LRCLIB)</span><input id="cfg-auto-fetch-lyrics" type="checkbox" /></label>
+            <label class="switch-row"><span>🌊 Авто-волна похожих треков (когда очередь закончилась)</span><input id="cfg-auto-mix-wave" type="checkbox" /></label>
+            <label class="switch-row"><span>📂 Умные папки (Артист / Альбом) при загрузке музыки</span><input id="cfg-smart-folders" type="checkbox" /></label>
+            <div style="display:flex;align-items:center;gap:10px;padding:6px 0">
+              <span style="flex:1">🎚 Плавный кроссфейд между треками: <strong id="cfg-crossfade-val">Выкл</strong></span>
+              <input id="cfg-crossfade-sec" type="range" min="0" max="8" step="1" value="0" style="width:140px" />
+            </div>
+            <div style="display:flex;justify-content:flex-end;margin-top:4px">
+              <button id="btn-reorganize-music" class="btn btn-secondary btn-mini" type="button">✨ Рассортировать медиатеку по Артист/Альбом</button>
+            </div>
           </div>
         </div>
 
@@ -571,6 +592,7 @@
             <label class="switch-row"><span>⏭ Пропускать уже скачанные треки и видео (анти-дубликат)</span><input id="cfg-skip-duplicates" type="checkbox" /></label>
             <label class="switch-row"><span>🗕 Сворачивать в системный трей при закрытии окна</span><input id="cfg-minimize-tray" type="checkbox" /></label>
             <label class="switch-row"><span>⌨ Глобальные медиа-клавиши Windows (Play/Pause/Next/Prev)</span><input id="cfg-media-keys" type="checkbox" /></label>
+            <label class="switch-row"><span>📋 Быстрое предложение скачать ссылку из буфера обмена</span><input id="cfg-clipboard-watch" type="checkbox" /></label>
           </div>
 
           <div class="setting-switch-card">
@@ -801,6 +823,7 @@
       <div class="probe-bar-row">
         <span id="lyrics-status-badge" class="src-badge">LRCLIB</span>
         <div class="pane-actions">
+          <button id="btn-lyrics-edit-toggle" class="btn btn-secondary btn-mini" type="button">✎ Редактор .lrc</button>
           <button id="btn-lyrics-refresh" class="btn btn-secondary btn-mini" type="button">↻ Найти заново</button>
           <button id="btn-lyrics-save" class="btn btn-primary btn-mini hidden" type="button">💾 Сохранить .lrc</button>
         </div>
@@ -808,24 +831,81 @@
       <div id="lyrics-body" class="lyrics-container modal-body-scroll">
         <div class="empty-state">Загрузка текста...</div>
       </div>
+      <div id="lyrics-editor-pane" class="lyrics-editor-pane hidden">
+        <div class="lrc-editor-toolbar">
+          <button id="btn-lrc-stamp-next" class="btn btn-primary btn-mini" type="button">⏱ Привязать текущую строку</button>
+          <button id="btn-lrc-stamp-prev" class="btn btn-ghost btn-mini" type="button">↑ Пред.</button>
+          <button id="btn-lrc-clear-ts" class="btn btn-ghost btn-mini" type="button">🧹 Без таймингов</button>
+          <div class="spacer"></div>
+          <span id="lyrics-sync-curtime" class="pin-badge" style="font-size:13px;padding:3px 9px;letter-spacing:1px">00:00.00</span>
+        </div>
+        <div id="lyrics-editor-active-line" class="muted-note" style="font-size:12.5px">Вставьте текст построчно и нажимайте «Привязать» во время воспроизведения:</div>
+        <textarea id="lyrics-editor-textarea" class="text-input lrc-textarea" rows="12" placeholder="[00:12.50] Первая строка текста&#10;[00:16.00] Вторая строка..."></textarea>
+      </div>
     </div>
   </div>
 
-  <!-- Wi-Fi Phone Sync (QR) Modal -->
+  <!-- Up Next Playback Queue Modal (2.1) -->
+  <div id="upnext-backdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">🎶 Очередь воспроизведения (Up Next)</h2>
+        <button id="upnext-close-x" class="modal-close" type="button">✕</button>
+      </div>
+      <div class="probe-bar-row">
+        <span id="upnext-count-badge" class="src-badge">0 треков</span>
+        <div class="pane-actions">
+          <button id="btn-upnext-wave" class="btn btn-secondary btn-mini" type="button">🌊 Добавить волну</button>
+          <button id="btn-upnext-clear-tail" class="btn btn-ghost btn-mini" type="button">🧹 Очистить следующие</button>
+        </div>
+      </div>
+      <div id="upnext-list" class="upnext-list modal-body-scroll">
+        <div class="empty-state">Очередь воспроизведения пуста.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Wi-Fi Phone Sync (Bidirectional QR / PIN) Modal (3.1) -->
   <div id="lan-sync-backdrop" class="modal-backdrop hidden" aria-hidden="true">
     <div class="modal modal-wide" role="dialog" aria-modal="true">
       <div class="modal-header">
-        <h2 class="modal-title">📱 Перенос музыки и профиля на телефон (Wi-Fi)</h2>
+        <h2 class="modal-title">📱 Wi-Fi Синхронизация ПК ⇄ Телефон</h2>
         <button id="lan-sync-close-x" class="modal-close" type="button">✕</button>
       </div>
-      <div id="lan-sync-body" class="lan-sync-body">
-        <div class="empty-state">Подготовка локального сервера...</div>
+      <div class="seg-mini-switch" style="margin-bottom:10px;align-self:flex-start">
+        <button id="tab-lan-send" class="seg-mini-btn active" data-lan-tab="send" type="button">📤 Отдать на телефон (QR)</button>
+        <button id="tab-lan-pull" class="seg-mini-btn" data-lan-tab="pull" type="button">📥 Забрать с телефона</button>
       </div>
-      <div class="modal-actions">
-        <button id="btn-lan-sync-refresh" class="btn btn-secondary btn-mini" type="button">⟳ Обновить статус</button>
-        <div class="spacer"></div>
-        <button id="btn-lan-sync-stop" class="btn btn-danger btn-mini" type="button">⏹ Остановить раздачу</button>
-        <button id="btn-lan-sync-close" class="btn btn-ghost" type="button">Скрыть</button>
+      <div id="lan-send-pane">
+        <div id="lan-sync-body" class="lan-sync-body">
+          <div class="empty-state">Подготовка локального сервера...</div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-lan-sync-refresh" class="btn btn-secondary btn-mini" type="button">⟳ Обновить статус</button>
+          <div class="spacer"></div>
+          <button id="btn-lan-sync-stop" class="btn btn-danger btn-mini" type="button">⏹ Остановить раздачу</button>
+          <button id="btn-lan-sync-close" class="btn btn-ghost" type="button">Скрыть</button>
+        </div>
+      </div>
+      <div id="lan-pull-pane" class="hidden" style="display:flex;flex-direction:column;gap:10px">
+        <div class="muted-note">Запустите «Отдать на ПК (QR)» на телефоне (Настройки → Перенос по Wi-Fi) и введите адрес/PIN:</div>
+        <div class="two-col">
+          <div>
+            <label class="field-label">Адрес (IP:порт или ytdl-sync://...)</label>
+            <input id="lan-pull-target" type="text" class="text-input" placeholder="192.168.1.25:8765 или ytdl-sync://..." />
+          </div>
+          <div>
+            <label class="field-label">6-значный PIN-код</label>
+            <input id="lan-pull-pin" type="text" class="text-input" placeholder="123456" maxlength="6" />
+          </div>
+        </div>
+        <label class="switch-row"><span>Импортировать также плейлисты, избранное, подписки и историю</span><input id="lan-pull-profile" type="checkbox" checked /></label>
+        <div id="lan-pull-status" class="probe-spotify-box hidden"></div>
+        <div class="modal-actions">
+          <button id="btn-lan-pull-probe" class="btn btn-secondary btn-mini" type="button">🔍 Проверить телефон</button>
+          <div class="spacer"></div>
+          <button id="btn-lan-pull-start" class="btn btn-primary" type="button">⬇ Загрузить треки на ПК</button>
+        </div>
       </div>
     </div>
   </div>

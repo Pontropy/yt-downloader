@@ -91,6 +91,14 @@ data class PortableProfileBackup(
     val skipDuplicates: Boolean = true,
     @SerialName("auto_fetch_lyrics")
     val autoFetchLyrics: Boolean = true,
+    @SerialName("crossfade_seconds")
+    val crossfadeSeconds: Int = 0,
+    @SerialName("auto_mix_wave")
+    val autoMixWave: Boolean = true,
+    @SerialName("smart_folders")
+    val smartFolders: Boolean = false,
+    @SerialName("clipboard_watch")
+    val clipboardWatch: Boolean = true,
     @SerialName("auto_check_subscriptions")
     val autoCheckSubscriptions: Boolean = false,
     @SerialName("auto_check_interval_hours")
@@ -161,6 +169,10 @@ object ProfileBackupManager {
             sponsorBlockEnabled = settings.sponsorBlockEnabled,
             skipDuplicates = settings.skipDuplicates,
             autoFetchLyrics = settings.autoFetchLyrics,
+            crossfadeSeconds = settings.crossfadeSeconds,
+            autoMixWave = settings.autoMixWave,
+            smartFolders = settings.smartMusicFolders,
+            clipboardWatch = settings.clipboardQuickPrompt,
             autoCheckSubscriptions = settings.autoCheckSubscriptions,
             autoCheckIntervalHours = settings.autoCheckIntervalHours,
             autoDownloadSubscriptions = settings.autoDownloadSubscriptions,
@@ -212,6 +224,10 @@ object ProfileBackupManager {
             sponsorBlockEnabled = backup.sponsorBlockEnabled,
             skipDuplicates = backup.skipDuplicates,
             autoFetchLyrics = backup.autoFetchLyrics,
+            crossfadeSeconds = backup.crossfadeSeconds,
+            autoMixWave = backup.autoMixWave,
+            smartMusicFolders = backup.smartFolders,
+            clipboardQuickPrompt = backup.clipboardWatch,
             autoCheckSubscriptions = backup.autoCheckSubscriptions,
             autoCheckIntervalHours = backup.autoCheckIntervalHours,
             autoDownloadSubscriptions = backup.autoDownloadSubscriptions,

@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.provider.Settings
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
@@ -28,10 +29,12 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -42,17 +45,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BrightnessHigh
+import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Replay10
@@ -64,6 +72,7 @@ import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
@@ -72,6 +81,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -82,6 +93,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -108,6 +120,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
+import com.pontropy.ytplayer.data.LyricsClient
 import com.pontropy.ytplayer.data.MediaEntry
 import com.pontropy.ytplayer.data.SubtitleCue
 import com.pontropy.ytplayer.data.SubtitleParser
@@ -252,6 +265,8 @@ fun FullPlayerOverlay(
     var showEqDialog by remember { mutableStateOf(false) }
     var showAudioTracksDialog by remember { mutableStateOf(false) }
     var showSyncedLyrics by remember { mutableStateOf(false) }
+    var showQueueDialog by remember { mutableStateOf(false) }
+    var showLyricsEditorDialog by remember { mutableStateOf(false) }
 
     DisposableEffect(activity) {
         onDispose {
@@ -486,6 +501,20 @@ fun FullPlayerOverlay(
                         }
                     }
                     IconButton(
+                        onClick = { showQueueDialog = true },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.QueueMusic,
+                            contentDescription = "Очередь воспроизведения",
+                            tint = if (state.queueEntries.size > 1) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                    IconButton(
                         onClick = { showEqDialog = true },
                         modifier = Modifier.size(36.dp),
                     ) {
@@ -607,11 +636,25 @@ fun FullPlayerOverlay(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                 )
-                                TextButton(
-                                    onClick = { controller.fetchLyricsForCurrentTrack(forceRefresh = true) },
-                                    enabled = !state.lyricsLoading,
-                                ) {
-                                    Text("Найти заново")
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (!entry.isRemoteStream && entry.filePath.isNotBlank()) {
+                                        IconButton(
+                                            onClick = { showLyricsEditorDialog = true },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Edit,
+                                                contentDescription = "Редактор .lrc",
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = { controller.fetchLyricsForCurrentTrack(forceRefresh = true) },
+                                        enabled = !state.lyricsLoading,
+                                    ) {
+                                        Text("Найти заново")
+                                    }
                                 }
                             }
                             when {
@@ -864,6 +907,29 @@ fun FullPlayerOverlay(
             state = state,
             controller = controller,
             onDismiss = { showEqDialog = false },
+        )
+    }
+
+    if (showQueueDialog) {
+        UpNextQueueDialog(
+            state = state,
+            controller = controller,
+            onDismiss = { showQueueDialog = false },
+        )
+    }
+
+    if (showLyricsEditorDialog) {
+        LyricsEditorDialog(
+            initialText = state.lyricsRawText
+                ?: state.subtitleCues.joinToString("\n") { "${LyricsClient.formatLrcTimestamp(it.startMs)} ${it.text}" },
+            positionMsFlow = positionMsFlow,
+            onSave = { rawLrc ->
+                controller.saveManualLyrics(rawLrc) { ok, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    if (ok) showLyricsEditorDialog = false
+                }
+            },
+            onDismiss = { showLyricsEditorDialog = false },
         )
     }
 
@@ -1454,6 +1520,215 @@ fun AudioEqualizerDialog(
         confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text("Готово")
+            }
+        },
+    )
+}
+
+@Composable
+private fun UpNextQueueDialog(
+    state: PlayerUiState,
+    controller: PlayerController,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Очередь (${state.queueEntries.size})", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (state.queueEntries.size > 1) {
+                    IconButton(
+                        onClick = { controller.clearUpcomingQueue() },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(Icons.Default.ClearAll, contentDescription = "Очистить следующие")
+                    }
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (state.currentEntry?.isAudioOnly == true) {
+                    OutlinedButton(
+                        onClick = { controller.requestMoreWaveTracks(autoAdvance = false) },
+                        enabled = !state.waveLoading,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text(if (state.waveLoading) "Подбираем похожие треки..." else "🌊 Добавить авто-волну YT Music")
+                    }
+                }
+                if (state.queueEntries.isEmpty()) {
+                    Text(
+                        text = "Очередь воспроизведения пуста.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        itemsIndexed(state.queueEntries) { idx, qItem ->
+                            val isNow = idx == state.currentQueueIndex
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = if (isNow) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { controller.playQueueItemAt(idx) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = (if (isNow) "▶ " else "") + qItem.title,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = if (isNow) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (qItem.artist.isNotBlank()) {
+                                            Text(
+                                                text = qItem.artist,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (idx > 0) {
+                                        IconButton(
+                                            onClick = { controller.moveQueueItem(idx, idx - 1) },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Выше", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    if (idx + 1 < state.queueEntries.size) {
+                                        IconButton(
+                                            onClick = { controller.moveQueueItem(idx, idx + 1) },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Ниже", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { controller.removeQueueItem(idx) },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = "Убрать", modifier = Modifier.size(15.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Готово")
+            }
+        },
+    )
+}
+
+@Composable
+private fun LyricsEditorDialog(
+    initialText: String,
+    positionMsFlow: StateFlow<Long>,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var editorText by remember(initialText) { mutableStateOf(initialText) }
+    var activeLineIdx by remember { mutableIntStateOf(0) }
+    val tsPrefixRegex = remember { Regex("""^(\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+""") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Редактор текста и таймингов (.lrc)") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = {
+                            val exactMs = positionMsFlow.value
+                            val lines = editorText.split('\n').toMutableList()
+                            while (activeLineIdx < lines.size && lines[activeLineIdx].isBlank()) {
+                                activeLineIdx++
+                            }
+                            if (activeLineIdx < lines.size) {
+                                val ts = LyricsClient.formatLrcTimestamp(exactMs)
+                                val clean = tsPrefixRegex.replace(lines[activeLineIdx], "").trim()
+                                lines[activeLineIdx] = "$ts $clean".trim()
+                                editorText = lines.joinToString("\n")
+                                activeLineIdx++
+                                while (activeLineIdx < lines.size && lines[activeLineIdx].isBlank()) {
+                                    activeLineIdx++
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("⏱ Строка #${activeLineIdx + 1}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            editorText = editorText.split('\n')
+                                .joinToString("\n") { tsPrefixRegex.replace(it, "").trim() }
+                            activeLineIdx = 0
+                        },
+                    ) {
+                        Text("Сброс")
+                    }
+                }
+                OutlinedTextField(
+                    value = editorText,
+                    onValueChange = { editorText = it },
+                    placeholder = { Text("[00:12.50] Первая строка...") },
+                    minLines = 7,
+                    maxLines = 11,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Отмена")
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(editorText) },
+                enabled = editorText.isNotBlank(),
+            ) {
+                Text("Сохранить .lrc")
             }
         },
     )

@@ -127,6 +127,38 @@ object YoutubeApiClient {
         return MetadataJsonParser.parseYtMusicInnerTubeJson(respJson, limit = limit)
     }
 
+    fun fetchYtMusicRadio(videoIdOrUrl: String, limit: Int = 20): List<SearchResultEntry> {
+        val cleanId = MetadataJsonParser.extractYouTubeVideoId(videoIdOrUrl) ?: return emptyList()
+        val radioJson = runCatching {
+            postYtMusicInnerTube(
+                endpoint = "next",
+                payload = buildJsonObject {
+                    put("videoId", cleanId)
+                    put("playlistId", "RDAMVM$cleanId")
+                    put("isAudioOnly", true)
+                },
+            )
+        }.getOrNull().orEmpty()
+        val firstPass = if (radioJson.isNotBlank()) {
+            MetadataJsonParser.parseYtMusicRadioJson(radioJson, excludeVideoId = cleanId, limit = limit)
+        } else {
+            emptyList()
+        }
+        if (firstPass.isNotEmpty()) return firstPass
+
+        val fallbackJson = runCatching {
+            postYtMusicInnerTube(
+                endpoint = "next",
+                payload = buildJsonObject {
+                    put("videoId", cleanId)
+                    put("isAudioOnly", true)
+                },
+            )
+        }.getOrNull().orEmpty()
+        if (fallbackJson.isBlank()) return emptyList()
+        return MetadataJsonParser.parseYtMusicRadioJson(fallbackJson, excludeVideoId = cleanId, limit = limit)
+    }
+
     internal fun postYtMusicInnerTube(
         endpoint: String = "search",
         payload: JsonObject,

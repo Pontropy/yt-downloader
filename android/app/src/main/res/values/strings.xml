@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">YT Downloader</string>
+    <string name="widget_music_desc">Управление музыкой и живые тексты .lrc в стиле Nothing OS</string>
 </resources>

@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::config::{MusicPlaylist, ProfileBackup};
-use crate::library::MediaLibraryTrack;
+use crate::library::{sanitize_folder_segment, smart_music_target_dir, MediaLibraryTrack};
 use crate::lyrics::lrc_sidecar_path;
 use crate::proxy_server::parse_http_range;
 
@@ -593,6 +593,191 @@ async fn handle_lan_connection(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhonePullResult {
+    pub host_name: String,
+    pub total_remote_tracks: usize,
+    pub downloaded_tracks: usize,
+    pub skipped_existing: usize,
+    pub lyrics_downloaded: usize,
+    pub imported_paths: Vec<String>,
+}
+
+pub fn parse_lan_sync_target(target: &str, pin_override: Option<&str>) -> Result<(String, String), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Введите адрес, код подключения или ссылку ytdl-sync:// с телефона.".into());
+    }
+    let normalized = if trimmed.starts_with("ytdl-sync://") {
+        trimmed.replacen("ytdl-sync://", "http://", 1)
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = url::Url::parse(&normalized)
+        .map_err(|e| format!("Некорректный адрес синхронизации: {e}"))?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "В адресе отсутствует IP или хост.".to_string())?;
+    let port = parsed.port().unwrap_or(8765);
+    let mut token = String::new();
+    for (k, v) in parsed.query_pairs() {
+        if k == "token" && !v.trim().is_empty() {
+            token = v.trim().to_string();
+            break;
+        }
+    }
+    if let Some(pin) = pin_override.map(str::trim).filter(|s| !s.is_empty()) {
+        token = pin.to_string();
+    }
+    if token.is_empty() {
+        return Err("Укажите 6-значный PIN-код подключения.".into());
+    }
+    let scheme = if parsed.scheme() == "https" { "https" } else { "http" };
+    Ok((format!("{scheme}://{host}:{port}"), token))
+}
+
+fn build_lan_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| format!("HTTP клиент LAN: {e}"))
+}
+
+pub async fn fetch_phone_lan_manifest(
+    target: &str,
+    pin_override: Option<&str>,
+) -> Result<(String, String, LanSyncManifest), String> {
+    let (base_url, token) = parse_lan_sync_target(target, pin_override)?;
+    let client = build_lan_http_client(12)?;
+    let url = format!("{base_url}/api/manifest?token={}", urlencoding::encode(&token));
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось подключиться к {base_url}: {e}"))?;
+    if resp.status().as_u16() == 401 {
+        return Err("Неверный PIN-код (HTTP 401).".into());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Телефон вернул HTTP {}", resp.status().as_u16()));
+    }
+    let manifest = resp
+        .json::<LanSyncManifest>()
+        .await
+        .map_err(|e| format!("Ошибка чтения манифеста телефона: {e}"))?;
+    Ok((base_url, token, manifest))
+}
+
+pub async fn pull_tracks_from_phone_lan(
+    base_url: &str,
+    token: &str,
+    manifest: &LanSyncManifest,
+    music_dir: &std::path::Path,
+    smart_folders: bool,
+    existing_filenames: &HashSet<String>,
+) -> Result<PhonePullResult, String> {
+    std::fs::create_dir_all(music_dir).map_err(|e| format!("Ошибка создания папки музыки: {e}"))?;
+    let client = build_lan_http_client(120)?;
+    let mut downloaded_tracks = 0usize;
+    let mut skipped_existing = 0usize;
+    let mut lyrics_downloaded = 0usize;
+    let mut imported_paths = Vec::new();
+    let mut seen_names: HashSet<String> = existing_filenames
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    for item in &manifest.tracks {
+        let raw_name = std::path::Path::new(&item.filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("track.mp3");
+        let safe_name = sanitize_folder_segment(
+            std::path::Path::new(raw_name).file_stem().and_then(|s| s.to_str()).unwrap_or("track"),
+            "track",
+        );
+        let ext = std::path::Path::new(raw_name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mp3");
+        let final_filename = format!("{safe_name}.{ext}");
+
+        let target_folder = if smart_folders {
+            smart_music_target_dir(music_dir, &item.artist, &item.album)
+        } else {
+            music_dir.to_path_buf()
+        };
+        std::fs::create_dir_all(&target_folder).map_err(|e| format!("Ошибка папки назначения: {e}"))?;
+        let dest = target_folder.join(&final_filename);
+
+        if seen_names.contains(&final_filename.to_ascii_lowercase()) || dest.is_file() {
+            skipped_existing += 1;
+            if item.has_lrc && dest.is_file() {
+                let lrc_dest = lrc_sidecar_path(&dest);
+                if !lrc_dest.is_file() {
+                    let lrc_url = format!("{base_url}/api/lrc/{}?token={}", item.index, urlencoding::encode(token));
+                    if let Ok(r) = client.get(&lrc_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                if !txt.trim().is_empty() && std::fs::write(&lrc_dest, txt).is_ok() {
+                                    lyrics_downloaded += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let dl_url = format!("{base_url}/api/track/{}?token={}", item.index, urlencoding::encode(token));
+        let resp = client
+            .get(&dl_url)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка загрузки трека {}: {e}", item.title))?;
+        if !resp.status().is_success() {
+            continue;
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Ошибка чтения потока трека {}: {e}", item.title))?;
+        std::fs::write(&dest, &bytes).map_err(|e| format!("Не удалось записать файл {}: {e}", dest.display()))?;
+        seen_names.insert(final_filename.to_ascii_lowercase());
+        downloaded_tracks += 1;
+        imported_paths.push(dest.to_string_lossy().to_string());
+
+        if item.has_lrc {
+            let lrc_url = format!("{base_url}/api/lrc/{}?token={}", item.index, urlencoding::encode(token));
+            if let Ok(r) = client.get(&lrc_url).send().await {
+                if r.status().is_success() {
+                    if let Ok(txt) = r.text().await {
+                        if !txt.trim().is_empty() && std::fs::write(lrc_sidecar_path(&dest), txt).is_ok() {
+                            lyrics_downloaded += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PhonePullResult {
+        host_name: manifest.host_name.clone(),
+        total_remote_tracks: manifest.tracks.len(),
+        downloaded_tracks,
+        skipped_existing,
+        lyrics_downloaded,
+        imported_paths,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,5 +869,59 @@ mod tests {
         mgr.stop();
         assert!(!mgr.snapshot().active);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phone_pull_downloads_missing_tracks_and_lrc_into_music_dir() {
+        let src_dir = std::env::temp_dir().join(format!("ytdl_lansrc_{}", uuid::Uuid::new_v4()));
+        let dst_dir = std::env::temp_dir().join(format!("ytdl_landst_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let mp3 = src_dir.join("Phone Track.mp3");
+        let lrc = src_dir.join("Phone Track.lrc");
+        std::fs::write(&mp3, b"PHONE_MP3_DATA_999").unwrap();
+        std::fs::write(&lrc, b"[00:02.50]Phone lyric\n").unwrap();
+
+        let track = MediaLibraryTrack {
+            id: "ph_1".into(),
+            path: mp3.to_string_lossy().to_string(),
+            filename: "Phone Track.mp3".into(),
+            title: "Phone Track".into(),
+            artist: "Mobile Artist".into(),
+            album: "On The Go".into(),
+            format: "MP3".into(),
+            duration_seconds: 90,
+            duration_label: "1:30".into(),
+            size_bytes: 18,
+            modified_epoch: 200,
+            stream_url: String::new(),
+            cover_url: None,
+            is_video: false,
+            subtitle_paths: vec![],
+            has_lrc: true,
+            lrc_path: Some(lrc.to_string_lossy().to_string()),
+        };
+
+        let mgr = LanSyncManager::new();
+        let snap = mgr.start(&[track], &[], &[], ProfileBackup::default()).await.unwrap();
+        let url_input = format!("ytdl-sync://127.0.0.1:{}?token={}", snap.port, snap.token);
+        let (base_url, token, manifest) = fetch_phone_lan_manifest(&url_input, None).await.unwrap();
+        assert_eq!(manifest.tracks.len(), 1);
+
+        let existing = HashSet::new();
+        let pull = pull_tracks_from_phone_lan(&base_url, &token, &manifest, &dst_dir, true, &existing)
+            .await
+            .unwrap();
+        assert_eq!(pull.downloaded_tracks, 1);
+        assert_eq!(pull.lyrics_downloaded, 1);
+        let expected_mp3 = dst_dir.join("Mobile Artist").join("On The Go").join("Phone Track.mp3");
+        let expected_lrc = dst_dir.join("Mobile Artist").join("On The Go").join("Phone Track.lrc");
+        assert_eq!(std::fs::read(&expected_mp3).unwrap(), b"PHONE_MP3_DATA_999");
+        assert_eq!(std::fs::read_to_string(&expected_lrc).unwrap(), "[00:02.50]Phone lyric\n");
+
+        mgr.stop();
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

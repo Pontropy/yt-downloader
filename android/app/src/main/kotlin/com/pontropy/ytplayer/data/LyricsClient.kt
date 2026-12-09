@@ -56,6 +56,14 @@ object LyricsClient {
         return File(parent, "${audioFile.nameWithoutExtension}.lrc")
     }
 
+    fun formatLrcTimestamp(timeMs: Long): String {
+        val safe = timeMs.coerceAtLeast(0L)
+        val mins = (safe / 60_000L)
+        val secs = (safe % 60_000L) / 1_000L
+        val centis = (safe % 1_000L) / 10L
+        return "[%02d:%02d.%02d]".format(java.util.Locale.US, mins, secs, centis)
+    }
+
     fun parseLrc(raw: String): List<LyricLine> {
         var offsetMs = 0L
         val parsed = ArrayList<LyricLine>()

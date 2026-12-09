@@ -133,6 +133,11 @@ fn main() {
             state::import_profile_backup,
             state::start_lan_sync,
             state::stop_lan_sync,
+            state::fetch_radio_tracks,
+            state::reorganize_music_library_cmd,
+            state::probe_phone_lan_sync,
+            state::pull_phone_lan_sync,
+            state::set_compact_mini_mode,
         ])
         .run(tauri::generate_context!())
         .expect("error while running YT Downloader");

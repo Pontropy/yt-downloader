@@ -72,6 +72,10 @@ data class AppSettings(
     val autoDownloadSubscriptions: Boolean = false,
     val skipDuplicates: Boolean = true,
     val autoFetchLyrics: Boolean = true,
+    val crossfadeSeconds: Int = 0,
+    val autoMixWave: Boolean = true,
+    val smartMusicFolders: Boolean = false,
+    val clipboardQuickPrompt: Boolean = true,
     val autoCheckAppUpdates: Boolean = true,
     val dismissedUpdateTag: String? = null,
 ) {
@@ -113,6 +117,10 @@ class AppSettingsRepository(private val context: Context) {
         val AUTO_DOWNLOAD_SUBS = booleanPreferencesKey("auto_download_subscriptions")
         val SKIP_DUPLICATES = booleanPreferencesKey("skip_duplicates")
         val AUTO_FETCH_LYRICS = booleanPreferencesKey("auto_fetch_lyrics")
+        val CROSSFADE_SECONDS = intPreferencesKey("crossfade_seconds")
+        val AUTO_MIX_WAVE = booleanPreferencesKey("auto_mix_wave")
+        val SMART_MUSIC_FOLDERS = booleanPreferencesKey("smart_music_folders")
+        val CLIPBOARD_QUICK_PROMPT = booleanPreferencesKey("clipboard_quick_prompt")
         val AUTO_CHECK_APP_UPDATES = booleanPreferencesKey("auto_check_app_updates")
         val DISMISSED_UPDATE_TAG = stringPreferencesKey("dismissed_update_tag")
     }
@@ -173,6 +181,10 @@ class AppSettingsRepository(private val context: Context) {
             autoDownloadSubscriptions = prefs[Keys.AUTO_DOWNLOAD_SUBS] ?: false,
             skipDuplicates = prefs[Keys.SKIP_DUPLICATES] ?: true,
             autoFetchLyrics = prefs[Keys.AUTO_FETCH_LYRICS] ?: true,
+            crossfadeSeconds = (prefs[Keys.CROSSFADE_SECONDS] ?: 0).coerceIn(0, 8),
+            autoMixWave = prefs[Keys.AUTO_MIX_WAVE] ?: true,
+            smartMusicFolders = prefs[Keys.SMART_MUSIC_FOLDERS] ?: false,
+            clipboardQuickPrompt = prefs[Keys.CLIPBOARD_QUICK_PROMPT] ?: true,
             autoCheckAppUpdates = prefs[Keys.AUTO_CHECK_APP_UPDATES] ?: true,
             dismissedUpdateTag = prefs[Keys.DISMISSED_UPDATE_TAG]?.takeIf { it.isNotBlank() },
         )
@@ -361,6 +373,22 @@ class AppSettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.AUTO_FETCH_LYRICS] = enabled }
     }
 
+    suspend fun setCrossfadeSeconds(seconds: Int) {
+        context.settingsDataStore.edit { it[Keys.CROSSFADE_SECONDS] = seconds.coerceIn(0, 8) }
+    }
+
+    suspend fun setAutoMixWave(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.AUTO_MIX_WAVE] = enabled }
+    }
+
+    suspend fun setSmartMusicFolders(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.SMART_MUSIC_FOLDERS] = enabled }
+    }
+
+    suspend fun setClipboardQuickPrompt(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.CLIPBOARD_QUICK_PROMPT] = enabled }
+    }
+
     suspend fun setAutoCheckAppUpdates(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.AUTO_CHECK_APP_UPDATES] = enabled }
     }
@@ -382,6 +410,10 @@ class AppSettingsRepository(private val context: Context) {
         sponsorBlockEnabled: Boolean,
         skipDuplicates: Boolean,
         autoFetchLyrics: Boolean,
+        crossfadeSeconds: Int = 0,
+        autoMixWave: Boolean = true,
+        smartMusicFolders: Boolean = false,
+        clipboardQuickPrompt: Boolean = true,
         autoCheckSubscriptions: Boolean,
         autoCheckIntervalHours: Int,
         autoDownloadSubscriptions: Boolean,
@@ -399,6 +431,10 @@ class AppSettingsRepository(private val context: Context) {
             prefs[Keys.SPONSOR_BLOCK] = sponsorBlockEnabled
             prefs[Keys.SKIP_DUPLICATES] = skipDuplicates
             prefs[Keys.AUTO_FETCH_LYRICS] = autoFetchLyrics
+            prefs[Keys.CROSSFADE_SECONDS] = crossfadeSeconds.coerceIn(0, 8)
+            prefs[Keys.AUTO_MIX_WAVE] = autoMixWave
+            prefs[Keys.SMART_MUSIC_FOLDERS] = smartMusicFolders
+            prefs[Keys.CLIPBOARD_QUICK_PROMPT] = clipboardQuickPrompt
             prefs[Keys.AUTO_CHECK_SUBS] = autoCheckSubscriptions
             prefs[Keys.AUTO_CHECK_INTERVAL_HOURS] = if (autoCheckIntervalHours == 12) 12 else 24
             prefs[Keys.AUTO_DOWNLOAD_SUBS] = autoDownloadSubscriptions

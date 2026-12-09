@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,8 +20,13 @@ use crate::history::{
     default_history_path, extract_canonical_media_key, find_existing_duplicate, load_history,
     record_completed_download, save_history, DownloadHistoryEntry,
 };
-use crate::lan_sync::{LanSyncManager, LanSyncStateSnapshot};
-use crate::library::{scan_music_library, scan_video_library, MediaLibraryTrack};
+use crate::lan_sync::{
+    fetch_phone_lan_manifest, pull_tracks_from_phone_lan, LanSyncManager, LanSyncManifest,
+    LanSyncStateSnapshot,
+};
+use crate::library::{
+    reorganize_music_library, scan_music_library, scan_video_library, MediaLibraryTrack,
+};
 use crate::lyrics::{resolve_lyrics_for_track, save_local_lrc, LyricsResponse};
 use crate::media_controls::MediaControlsBridge;
 use crate::music_discovery::{
@@ -47,10 +52,10 @@ use crate::updater::{
     validate_pe_executable, MIN_VALID_EXE_BYTES,
 };
 use crate::youtube::{
-    check_latest_github_release, fetch_channel_popular, fetch_channel_profile,
-    find_new_videos_since, resolve_online_streams, search_ytmusic, search_youtube_authors,
-    search_youtube_videos, ChannelProfile, ChannelSearchEntry, ReleaseUpdateInfo,
-    SearchResultEntry, DEFAULT_DESKTOP_REPO_SLUG,
+    check_latest_github_release, extract_youtube_video_id, fetch_channel_popular,
+    fetch_channel_profile, fetch_ytmusic_radio, find_new_videos_since, resolve_online_streams,
+    search_youtube_authors, search_youtube_videos, search_ytmusic, ChannelProfile,
+    ChannelSearchEntry, ReleaseUpdateInfo, SearchResultEntry, DEFAULT_DESKTOP_REPO_SLUG,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -358,6 +363,7 @@ impl InnerState {
             sponsorblock: false,
             auto_fetch_lyrics: self.config.auto_fetch_lyrics,
             metadata_overrides: eff_overrides,
+            smart_folders: self.config.smart_folders,
         };
         self.try_enqueue_item(item, false)
     }
@@ -949,6 +955,7 @@ impl SharedBackend {
                     sponsorblock: sb_on,
                     auto_fetch_lyrics: false,
                     metadata_overrides: None,
+                    smart_folders: false,
                 };
                 st.try_enqueue_item(item, false);
             }
@@ -1052,6 +1059,18 @@ pub async fn save_settings(
     }
     if let Some(v) = payload.get("media_keys_enabled").and_then(|x| x.as_bool()) {
         st.config.media_keys_enabled = v;
+    }
+    if let Some(v) = payload.get("crossfade_seconds").and_then(|x| x.as_u64()) {
+        st.config.crossfade_seconds = (v as u32).min(8);
+    }
+    if let Some(v) = payload.get("auto_mix_wave").and_then(|x| x.as_bool()) {
+        st.config.auto_mix_wave = v;
+    }
+    if let Some(v) = payload.get("smart_folders").and_then(|x| x.as_bool()) {
+        st.config.smart_folders = v;
+    }
+    if let Some(v) = payload.get("clipboard_watch").and_then(|x| x.as_bool()) {
+        st.config.clipboard_watch = v;
     }
     st.config = st.config.normalized();
     state
@@ -1510,6 +1529,7 @@ pub async fn confirm_download(
                     sponsorblock: sponsorblock && !is_aud,
                     auto_fetch_lyrics: st.config.auto_fetch_lyrics && is_aud,
                     metadata_overrides: None,
+                    smart_folders: is_aud && st.config.smart_folders,
                 };
                 if st.try_enqueue_item(item, false) {
                     enqueued_cnt += 1;
@@ -2924,6 +2944,7 @@ pub async fn retry_history_download(
             } else {
                 None
             },
+            smart_folders: is_aud && st.config.smart_folders,
         };
         st.try_enqueue_item(item, true);
         st.notify(format!("Повторная загрузка: {}", entry.title), "info");
@@ -3148,6 +3169,179 @@ pub async fn stop_lan_sync(state: State<'_, SharedBackend>) -> Result<RuntimeSna
     st.lan_sync.stop();
     st.bump();
     Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn fetch_radio_tracks(
+    video_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    state: State<'_, SharedBackend>,
+) -> Result<Vec<SearchResultEntry>, String> {
+    let (proxy, cookies_browser, cookies_file) = {
+        let st = state.inner.lock().await;
+        (
+            st.config.proxy.clone(),
+            st.config.cookies_browser.clone(),
+            st.config.cookies_file.clone(),
+        )
+    };
+    let mut seed_id = extract_youtube_video_id(&video_id).unwrap_or_default();
+    if seed_id.is_empty() {
+        let q_title = title.as_deref().unwrap_or("").trim();
+        let q_artist = artist.as_deref().unwrap_or("").trim();
+        let query = format!("{q_artist} {q_title}").trim().to_string();
+        if !query.is_empty() {
+            if let Ok(found) =
+                search_ytmusic(&query, &proxy, &cookies_browser, cookies_file.as_deref()).await
+            {
+                if let Some(first) = found.first() {
+                    seed_id = extract_youtube_video_id(&first.id)
+                        .or_else(|| extract_youtube_video_id(&first.url))
+                        .unwrap_or_else(|| first.id.clone());
+                }
+            }
+        }
+    }
+    if seed_id.is_empty() {
+        return Err("Не удалось подобрать похожие треки для авто-волны.".into());
+    }
+    fetch_ytmusic_radio(&seed_id, &proxy).await
+}
+
+#[tauri::command]
+pub async fn reorganize_music_library_cmd(
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let mut st = state.inner.lock().await;
+    let m_dir = resolve_music_dir(&st.config).0;
+    let mut playlists = st.config.music_playlists.clone();
+    let mut favorites = st.config.music_favorites.clone();
+    let mut history = st.download_history.clone();
+
+    let (moved, total) = reorganize_music_library(&m_dir, &mut playlists, &mut favorites, &mut history)?;
+    st.config.music_playlists = playlists;
+    st.config.music_favorites = favorites;
+    st.download_history = history;
+
+    save_config(&st.config, Some(&st.config_path))?;
+    save_history(&st.download_history, Some(&st.history_path))?;
+    st.music_library = scan_music_library(&m_dir, &state.media_server);
+    st.notify(
+        format!("Умная сортировка: перемещено {moved} из {total} треков"),
+        if moved > 0 { "success" } else { "info" },
+    );
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn probe_phone_lan_sync(
+    target: String,
+    pin: Option<String>,
+) -> Result<LanSyncManifest, String> {
+    let (_, _, manifest) = fetch_phone_lan_manifest(&target, pin.as_deref()).await?;
+    Ok(manifest)
+}
+
+#[tauri::command]
+pub async fn pull_phone_lan_sync(
+    target: String,
+    pin: Option<String>,
+    import_profile: bool,
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let (base_url, token, manifest) = fetch_phone_lan_manifest(&target, pin.as_deref()).await?;
+    let (m_dir, smart_folders, existing_filenames) = {
+        let st = state.inner.lock().await;
+        let m_dir = resolve_music_dir(&st.config).0;
+        let names: HashSet<String> = st
+            .music_library
+            .iter()
+            .map(|t| t.filename.to_ascii_lowercase())
+            .collect();
+        (m_dir, st.config.smart_folders, names)
+    };
+
+    let pull = pull_tracks_from_phone_lan(
+        &base_url,
+        &token,
+        &manifest,
+        &m_dir,
+        smart_folders,
+        &existing_filenames,
+    )
+    .await?;
+
+    let mut st = state.inner.lock().await;
+    st.music_library = scan_music_library(&m_dir, &state.media_server);
+    let mut subs_added = 0usize;
+    let mut pls_added = 0usize;
+    let mut hist_added = 0usize;
+    if import_profile {
+        let lib_snapshot = st.music_library.clone();
+        let mut cfg_clone = st.config.clone();
+        let mut hist_clone = st.download_history.clone();
+        let (sa, pa, ha) = apply_profile_backup(
+            &mut cfg_clone,
+            &mut hist_clone,
+            &lib_snapshot,
+            manifest.profile,
+        );
+        // Preserve desktop video & folder organization preferences when pulling from Android
+        cfg_clone.video_formats = st.config.video_formats.clone();
+        cfg_clone.video_audio = st.config.video_audio.clone();
+        cfg_clone.smart_folders = st.config.smart_folders;
+        st.config = cfg_clone;
+        st.download_history = hist_clone;
+        subs_added = sa;
+        pls_added = pa;
+        hist_added = ha;
+    }
+    let _ = save_config(&st.config, Some(&st.config_path));
+    let _ = save_history(&st.download_history, Some(&st.history_path));
+    st.add_log(
+        format!(
+            "Синхронизация с {}: скачано треков {}, .lrc {}, подписок +{}, плейлистов +{}",
+            pull.host_name, pull.downloaded_tracks, pull.lyrics_downloaded, subs_added, pls_added
+        ),
+        "success",
+    );
+    st.notify(
+        format!(
+            "С телефона {}: треков +{}, текстов +{}, плейлистов +{}, подписок +{} (история +{})",
+            pull.host_name, pull.downloaded_tracks, pull.lyrics_downloaded, pls_added, subs_added, hist_added
+        ),
+        "success",
+    );
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn set_compact_mini_mode(
+    compact: bool,
+    window: tauri::WebviewWindow,
+) -> Result<bool, String> {
+    if compact {
+        let _ = window.unmaximize();
+        window
+            .set_min_size(Some(tauri::LogicalSize::new(380.0, 148.0)))
+            .map_err(|e| format!("Ошибка min_size: {e}"))?;
+        window
+            .set_size(tauri::LogicalSize::new(430.0, 168.0))
+            .map_err(|e| format!("Ошибка resize: {e}"))?;
+        let _ = window.set_always_on_top(true);
+    } else {
+        let _ = window.set_always_on_top(false);
+        window
+            .set_min_size(Some(tauri::LogicalSize::new(960.0, 640.0)))
+            .map_err(|e| format!("Ошибка min_size: {e}"))?;
+        window
+            .set_size(tauri::LogicalSize::new(1240.0, 840.0))
+            .map_err(|e| format!("Ошибка resize: {e}"))?;
+    }
+    Ok(compact)
 }
 
 #[cfg(test)]

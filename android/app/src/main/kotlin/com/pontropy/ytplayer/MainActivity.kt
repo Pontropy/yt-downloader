@@ -134,6 +134,7 @@ class MainActivity : ComponentActivity() {
     private var isInPipState by mutableStateOf(false)
     private var activeVideoInFullPlayer = false
     private var pendingSnackbarMessage by mutableStateOf<Pair<Long, String>?>(null)
+    private var windowFocusTick by mutableStateOf(0)
 
     private val exportProfileLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -297,6 +298,24 @@ class MainActivity : ComponentActivity() {
             var autoUpdateDialogDismissed by rememberSaveable { mutableStateOf(false) }
             var autoUpdateInDialog by remember { mutableStateOf(false) }
             var pickerUrls by remember { mutableStateOf<List<String>?>(null) }
+            var clipboardPromptUrl by remember { mutableStateOf<String?>(null) }
+            var lastPromptedClipboardUrl by remember { mutableStateOf<String?>(null) }
+
+            LaunchedEffect(windowFocusTick, settings.clipboardQuickPrompt) {
+                if (!settings.clipboardQuickPrompt) {
+                    clipboardPromptUrl = null
+                    return@LaunchedEffect
+                }
+                delay(180L)
+                val rawClip = readClipboardText(this@MainActivity).orEmpty()
+                val clipUrl = UrlValidator.parseUrls(rawClip).firstOrNull()
+                if (clipUrl != null &&
+                    clipUrl != lastPromptedClipboardUrl &&
+                    clipUrl != urlInput.trim()
+                ) {
+                    clipboardPromptUrl = clipUrl
+                }
+            }
 
             val activeSection = settings.activeSection
             LaunchedEffect(activeSection) {
@@ -539,6 +558,57 @@ class MainActivity : ComponentActivity() {
                                     .fillMaxSize()
                                     .padding(innerPadding),
                             ) {
+                                clipboardPromptUrl?.let { clipUrl ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = MaterialTheme.shapes.medium,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Ссылка из буфера обмена",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                )
+                                                Text(
+                                                    text = clipUrl,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Button(
+                                                onClick = {
+                                                    lastPromptedClipboardUrl = clipUrl
+                                                    clipboardPromptUrl = null
+                                                    urlInput = clipUrl
+                                                    currentTab = AppTab.DOWNLOAD
+                                                    app.downloadController.fetchPreview(clipUrl) { app.ensureEngineReady() }
+                                                    pickerUrls = listOf(clipUrl)
+                                                },
+                                            ) {
+                                                Text("Скачать")
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    lastPromptedClipboardUrl = clipUrl
+                                                    clipboardPromptUrl = null
+                                                },
+                                                modifier = Modifier.size(28.dp),
+                                            ) {
+                                                Icon(Icons.Default.Clear, contentDescription = "Скрыть", modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
                                 if (currentTab != AppTab.SETTINGS && overlayHeaderTitle == null) {
                                     SectionSwitcherBar(
                                         activeSection = activeSection,
@@ -770,6 +840,12 @@ class MainActivity : ComponentActivity() {
                                                         snackbarHostState.showSnackbar("Добавлено следующим: ${entry.title}")
                                                     }
                                                 },
+                                                onEnqueueEnd = { entry ->
+                                                    app.playerController.enqueueToEnd(entry)
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar("В конец очереди: ${entry.title}")
+                                                    }
+                                                },
                                                 onToggleFavorite = { entry ->
                                                     scope.launch { app.libraryRepository.toggleFavorite(entry.id) }
                                                 },
@@ -894,6 +970,21 @@ class MainActivity : ComponentActivity() {
                                                 onAutoFetchLyricsToggle = { enabled ->
                                                     scope.launch { app.settingsRepository.setAutoFetchLyrics(enabled) }
                                                 },
+                                                onCrossfadeChanged = { sec ->
+                                                    scope.launch { app.settingsRepository.setCrossfadeSeconds(sec) }
+                                                },
+                                                onAutoMixWaveToggle = { enabled ->
+                                                    scope.launch { app.settingsRepository.setAutoMixWave(enabled) }
+                                                },
+                                                onSmartFoldersToggle = { enabled ->
+                                                    scope.launch { app.settingsRepository.setSmartMusicFolders(enabled) }
+                                                },
+                                                onReorganizeMusicLibrary = {
+                                                    runCatching { app.libraryRepository.reorganizeMusicLibrary() }
+                                                },
+                                                onClipboardPromptToggle = { enabled ->
+                                                    scope.launch { app.settingsRepository.setClipboardQuickPrompt(enabled) }
+                                                },
                                                 onAutoCheckAppUpdatesToggle = { enabled ->
                                                     scope.launch { app.settingsRepository.setAutoCheckAppUpdates(enabled) }
                                                 },
@@ -978,6 +1069,7 @@ class MainActivity : ComponentActivity() {
                             libraryRepository = app.libraryRepository,
                             settingsRepository = app.settingsRepository,
                             historyRepository = app.historyRepository,
+                            lanSyncServer = app.lanSyncServer,
                             onDismiss = { isLanSyncDialogOpen = false },
                             onCompleted = { msg ->
                                 pendingSnackbarMessage = System.currentTimeMillis() to msg
@@ -1133,6 +1225,7 @@ class MainActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applyPreferredHighRefreshRate()
+            windowFocusTick++
         }
     }
 
