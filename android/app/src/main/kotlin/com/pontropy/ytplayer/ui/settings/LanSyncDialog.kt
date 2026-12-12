@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,6 +33,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -86,6 +90,15 @@ fun LanSyncDialog(
     var syncDirection by remember { mutableIntStateOf(0) } // 0 = pull from PC, 1 = send to PC (QR)
     var serverState by remember { mutableStateOf(LanServerUiState()) }
     var serverStarting by remember { mutableStateOf(false) }
+    var sendIncludeVideos by remember { mutableStateOf(false) }
+    var selectedSendIds by remember {
+        mutableStateOf(
+            libraryRepository.entries.value
+                .filter { !it.isRemoteStream && it.isAudioOnly }
+                .map { it.id }
+                .toSet(),
+        )
+    }
 
     var addressInput by remember { mutableStateOf("") }
     var pinInput by remember { mutableStateOf("") }
@@ -111,10 +124,17 @@ fun LanSyncDialog(
     LaunchedEffect(syncDirection, lanSyncServer) {
         if (syncDirection == 1 && lanSyncServer != null && !serverState.active && !serverStarting) {
             serverStarting = true
-            serverState = lanSyncServer.start(scope) { movedCount ->
+            serverState = lanSyncServer.start(
+                scope = scope,
+                selectedIds = selectedSendIds,
+                includeVideos = sendIncludeVideos,
+            ) { movedCount ->
                 serverState = serverState.copy(transferredTracks = movedCount)
             }
             serverStarting = false
+        } else if (syncDirection != 1 && serverState.active) {
+            lanSyncServer?.stop()
+            serverState = LanServerUiState()
         }
     }
 
@@ -166,7 +186,9 @@ fun LanSyncDialog(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (lanSyncServer != null) {
@@ -233,12 +255,44 @@ fun LanSyncDialog(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Включая видеофайлы", style = MaterialTheme.typography.bodySmall)
+                                Switch(
+                                    checked = sendIncludeVideos,
+                                    onCheckedChange = { include ->
+                                        sendIncludeVideos = include
+                                        selectedSendIds = libraryRepository.entries.value
+                                            .filter { !it.isRemoteStream && (it.isAudioOnly || include) }
+                                            .map { it.id }
+                                            .toSet()
+                                        serverStarting = true
+                                        scope.launch {
+                                            serverState = lanSyncServer.start(
+                                                scope = scope,
+                                                selectedIds = selectedSendIds,
+                                                includeVideos = include,
+                                            ) { c ->
+                                                serverState = serverState.copy(transferredTracks = c)
+                                            }
+                                            serverStarting = false
+                                        }
+                                    },
+                                )
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = {
                                         serverStarting = true
                                         scope.launch {
-                                            serverState = lanSyncServer.start(scope) { c ->
+                                            serverState = lanSyncServer.start(
+                                                scope = scope,
+                                                selectedIds = selectedSendIds,
+                                                includeVideos = sendIncludeVideos,
+                                            ) { c ->
                                                 serverState = serverState.copy(transferredTracks = c)
                                             }
                                             serverStarting = false
@@ -271,7 +325,11 @@ fun LanSyncDialog(
                             onClick = {
                                 serverStarting = true
                                 scope.launch {
-                                    serverState = lanSyncServer.start(scope) { c ->
+                                    serverState = lanSyncServer.start(
+                                        scope = scope,
+                                        selectedIds = selectedSendIds,
+                                        includeVideos = sendIncludeVideos,
+                                    ) { c ->
                                         serverState = serverState.copy(transferredTracks = c)
                                     }
                                     serverStarting = false
@@ -292,6 +350,28 @@ fun LanSyncDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (settings.savedLanPeers.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            settings.savedLanPeers.take(3).forEach { peer ->
+                                OutlinedButton(
+                                    onClick = { addressInput = "${peer.ip}:${peer.port}" },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        peer.name.ifBlank { "${peer.ip}:${peer.port}" },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     Button(
                         onClick = {
@@ -376,7 +456,10 @@ fun LanSyncDialog(
                             if (rep.tracksSkippedExisting > 0) {
                                 Text("Пропущено (уже были): ${rep.tracksSkippedExisting}", style = MaterialTheme.typography.bodySmall)
                             }
-                            Text("Текстов .lrc: ${rep.lyricsImported} • Плейлистов: +${rep.playlistsUpdated} • Подписок: +${rep.subscriptionsAdded}", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "Обложек: ${rep.coversImported} • Текстов .lrc: ${rep.lyricsImported} • Плейлистов: +${rep.playlistsUpdated} • Подписок: +${rep.subscriptionsAdded}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
                         }
                     }
                 } else {
@@ -443,6 +526,7 @@ fun LanSyncDialog(
                                             tr.artist.takeIf { it.isNotBlank() },
                                             tr.format,
                                             formatFileSize(tr.sizeBytes),
+                                            if (tr.hasCover) "🖼" else null,
                                             if (tr.hasLrc) ".lrc" else null,
                                         ).joinToString(" • "),
                                         style = MaterialTheme.typography.labelSmall,

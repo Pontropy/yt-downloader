@@ -10,7 +10,8 @@ use crate::spotify::{
     fetch_spotify_collection, parse_spotify_target, search_spotify_catalog, SpotifyCollection,
 };
 use crate::youtube::{
-    parse_duration_text, post_ytmusic_innertube, search_ytmusic, SearchResultEntry,
+    parse_duration_text, post_ytmusic_innertube, post_ytmusic_innertube_with_cookies, search_ytmusic,
+    SearchResultEntry,
 };
 
 const YTM_ARTISTS_PARAMS: &str = "EgWKAQIgAWoMEAMQBBAJEAoQBRAV";
@@ -1237,12 +1238,13 @@ pub async fn search_music_unified(
     match mode {
         "music_artists" => {
             let (filtered_raw, top_raw) = tokio::join!(
-                post_ytmusic_innertube(
+                post_ytmusic_innertube_with_cookies(
                     "search",
                     json!({ "query": cleaned, "params": YTM_ARTISTS_PARAMS }),
-                    proxy
+                    proxy,
+                    cf
                 ),
-                post_ytmusic_innertube("search", json!({ "query": cleaned }), proxy),
+                post_ytmusic_innertube_with_cookies("search", json!({ "query": cleaned }), proxy, cf),
             );
             let filtered_page = filtered_raw
                 .map(|r| parse_unified_music_search_json(&r))
@@ -1258,10 +1260,11 @@ pub async fn search_music_unified(
             }
         }
         "music_albums" => {
-            let raw = post_ytmusic_innertube(
+            let raw = post_ytmusic_innertube_with_cookies(
                 "search",
                 json!({ "query": cleaned, "params": YTM_ALBUMS_PARAMS }),
                 proxy,
+                cf,
             )
             .await
             .unwrap_or_default();
@@ -1287,7 +1290,7 @@ pub async fn search_music_unified(
         _ => {
             // "music_all"
             let (ov_res, ytm_res, sc_res) = tokio::join!(
-                post_ytmusic_innertube("search", json!({ "query": cleaned }), proxy),
+                post_ytmusic_innertube_with_cookies("search", json!({ "query": cleaned }), proxy, cf),
                 search_ytmusic(cleaned, proxy, cb, cf),
                 search_soundcloud(cleaned, proxy),
             );

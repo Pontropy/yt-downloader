@@ -1,0 +1,413 @@
+package com.pontropy.ytplayer.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class V07FeaturesTest {
+
+    @Test
+    fun cleansPotokJunkArtistsAndScoresCandidates() {
+        val cleanedLocal = YoutubeApiClient.cleanPotokSeedQuery(
+            artist = "Локальная медиатека",
+            title = "Мой Трек (Official Music Video) [dQw4w9WgXcQ] feat. Guest",
+        )
+        assertEquals("Мой Трек", cleanedLocal)
+
+        val cleanedWithArtist = YoutubeApiClient.cleanPotokSeedQuery(
+            artist = "Scriptonite",
+            title = "Polozhenie [Official Audio]",
+        )
+        assertEquals("Scriptonite Polozhenie", cleanedWithArtist)
+
+        val candidates = listOf(
+            SearchResultEntry(
+                id = "mix999",
+                url = "https://youtube.com/watch?v=mix999",
+                title = "Scriptonite Polozhenie 1 Hour Mix",
+                artist = "Mix Channel",
+                durationSeconds = 3600,
+                isMusic = false,
+                source = MediaPlatform.YOUTUBE,
+            ),
+            SearchResultEntry(
+                id = "ytm123",
+                url = "https://music.youtube.com/watch?v=ytm123",
+                title = "Polozhenie",
+                artist = "Scriptonite",
+                durationSeconds = 215,
+                isMusic = true,
+                source = MediaPlatform.YOUTUBE_MUSIC,
+            ),
+        )
+        val best = YoutubeApiClient.pickBestPotokCandidate(candidates, "Scriptonite Polozhenie")
+        assertNotNull(best)
+        assertEquals("ytm123", best?.id)
+    }
+
+    @Test
+    fun parsesNetscapeCookiesHeaderForYouTubeDomains() {
+        val sample = """
+            # Netscape HTTP Cookie File
+            .youtube.com	TRUE	/	TRUE	1800000000	SID	abc123
+            #HttpOnly_.google.com	TRUE	/	TRUE	1800000000	SAPISID	xyz789
+            .example.com	TRUE	/	FALSE	1800000000	OTHER	ignored
+            music.youtube.com	FALSE	/	TRUE	1800000000	VISITOR_INFO1_LIVE	vinfo42
+        """.trimIndent()
+        val header = CookiesParser.parseNetscapeCookiesHeader(sample)
+        assertTrue(header.contains("SID=abc123"))
+        assertTrue(header.contains("SAPISID=xyz789"))
+        assertTrue(header.contains("VISITOR_INFO1_LIVE=vinfo42"))
+        assertFalse(header.contains("ignored"))
+    }
+
+    @Test
+    fun buildsSponsorBlockCategoriesChaptersAndPoTokenArgs() {
+        val args = PresetFlagBuilder.buildArgs(
+            quality = QualityPreset.VIDEO_1080P,
+            audioCode = "ru",
+            downloadSubtitles = false,
+            sponsorBlockRemoveSponsor = true,
+            sponsorBlockCategories = listOf("sponsor", "INVALID_CAT", "intro", "music_offtopic"),
+            embedChapters = true,
+            splitChapters = true,
+            poToken = "web.gvs+token123",
+        )
+        assertTrue(args.any { it.first == "--sponsorblock-remove" && it.second == "sponsor,intro,music_offtopic" })
+        assertTrue(args.any { it.first == "--embed-chapters" })
+        assertTrue(args.any { it.first == "--split-chapters" })
+        assertTrue(args.any { it.first == "--extractor-args" && it.second == "youtube:po_token=web.gvs+token123" })
+    }
+
+    @Test
+    fun audioCodeForRespectsMusicAudioCodeAndVideoAudioCode() {
+        val settings = AppSettings(
+            videoAudioCode = "ru",
+            musicAudioCode = "en",
+        )
+        assertEquals("ru", settings.audioCodeFor(QualityPreset.VIDEO_1080P))
+        assertEquals("en", settings.audioCodeFor(QualityPreset.AUDIO_MP3))
+    }
+
+    @Test
+    fun portableProfileBackupRoundtripsV07Fields() {
+        val orig = PortableProfileBackup(
+            schemaVersion = 1,
+            sourcePlatform = "android",
+            normalizeVolume = true,
+            sponsorBlockCategories = listOf("sponsor", "outro"),
+            embedChapters = true,
+            splitChapters = true,
+            poToken = "tok-xyz",
+            customEqPresets = listOf(CustomEqPreset("id1", "Club", listOf(200, 100, 0, 100, 300), 400)),
+            onlineFavorites = listOf(OnlineTrackBookmark("tr1", "https://music.youtube.com/watch?v=abc", "Song", "Artist", isFavorite = true)),
+            savedLanPeers = listOf(SavedLanPeer("192.168.1.50", 48123, "MyPC")),
+        )
+        val encoded = ProfileBackupManager.encodeBackup(orig)
+        val decoded = ProfileBackupManager.decodeBackup(encoded)
+        assertTrue(decoded.normalizeVolume)
+        assertEquals(listOf("sponsor", "outro"), decoded.sponsorBlockCategories)
+        assertTrue(decoded.embedChapters)
+        assertTrue(decoded.splitChapters)
+        assertEquals("tok-xyz", decoded.poToken)
+        assertEquals(1, decoded.customEqPresets.size)
+        assertEquals("Club", decoded.customEqPresets.first().name)
+        assertEquals(1, decoded.onlineFavorites.size)
+        assertEquals("192.168.1.50", decoded.savedLanPeers.first().ip)
+    }
+
+    @Test
+    fun buildsSponsorBlockDisabledOnAudioExcludesFlag() {
+        val args = PresetFlagBuilder.buildArgs(
+            quality = QualityPreset.AUDIO_MP3,
+            audioCode = "ru",
+            downloadSubtitles = false,
+            sponsorBlockRemoveSponsor = false,
+            sponsorBlockCategories = listOf("sponsor", "music_offtopic"),
+            embedChapters = false,
+            splitChapters = false,
+            poToken = "",
+        )
+        assertFalse(args.any { it.first == "--sponsorblock-remove" })
+    }
+
+    @Test
+    fun cookiesParserBlocksLookalikeDomainsAndExpiredCookies() {
+        val sample = """
+            notyoutube.com	TRUE	/	TRUE	1800000000	SPOOF1	bad
+            evilfakegoogle.com	TRUE	/	TRUE	1800000000	SPOOF2	bad
+            .youtube.com	TRUE	/	TRUE	1000	EXPIRED_SID	old
+            #httponly_.youtube.com	TRUE	/	TRUE	1800000000	SID	valid123
+            music.youtube.com	FALSE	/	TRUE	1800000000	EMPTY_VAL	
+        """.trimIndent()
+        val header = CookiesParser.parseNetscapeCookiesHeader(sample)
+        assertTrue(header.contains("SID=valid123"))
+        assertFalse(header.contains("SPOOF1"))
+        assertFalse(header.contains("SPOOF2"))
+        assertFalse(header.contains("EXPIRED_SID"))
+        assertFalse(header.contains("EMPTY_VAL"))
+    }
+
+    @Test
+    fun subtitleParserSortsOutOfOrderCuesAndStripsAssTags() {
+        val srt = """
+            2
+            00:00:08,000 --> 00:00:10,500
+            <b>Second line</b>
+
+            1
+            00:00:02,000 --> 00:00:04,000
+            {\an8}First line
+        """.trimIndent()
+        val cues = SubtitleParser.parse(srt)
+        assertEquals(2, cues.size)
+        assertEquals("First line", cues[0].text)
+        assertEquals(2_000L, cues[0].startMs)
+        assertEquals("Second line", cues[1].text)
+        assertEquals(8_000L, cues[1].startMs)
+    }
+
+    @Test
+    fun lyricsClientReadLocalLrcIgnoresMetadataOnlyFile() {
+        val tmpDir = kotlin.io.path.createTempDirectory("lrc_meta_test").toFile()
+        try {
+            val audio = File(tmpDir, "demo.mp3").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            val lrc = File(tmpDir, "demo.lrc").apply {
+                writeText("[ti:Demo Title]\n[ar:Demo Artist]\n[al:Album]\n", Charsets.UTF_8)
+            }
+            assertTrue(lrc.isFile)
+            assertNull(LyricsClient.readLocalLrc(audio, "Demo Title", "Demo Artist"))
+            lrc.writeText("[00:05.00]Hello line\n[00:10.00]World line\n", Charsets.UTF_8)
+            val parsed = LyricsClient.readLocalLrc(audio, "Demo Title", "Demo Artist")
+            assertNotNull(parsed)
+            assertTrue(parsed!!.synced)
+            assertEquals(2, parsed.lines.size)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun profileBackupDecodesDesktopNullFieldsGracefully() {
+        val raw = """
+            {
+              "schema_version": 1,
+              "source_platform": "desktop",
+              "sponsorblock_categories": null,
+              "po_token": null,
+              "custom_eq_presets": null,
+              "online_favorites": null,
+              "saved_lan_peers": null,
+              "play_stats": null
+            }
+        """.trimIndent()
+        val decoded = ProfileBackupManager.decodeBackup(raw)
+        assertEquals("desktop", decoded.sourcePlatform)
+        assertNotNull(decoded.sponsorBlockCategories)
+        assertEquals("", decoded.poToken)
+        assertTrue(decoded.customEqPresets.isEmpty())
+        assertTrue(decoded.playStats.isEmpty())
+    }
+
+    @Test
+    fun lanSyncClientParsesQrAndManualTargets() {
+        val qr = LanSyncClient.parseTarget("ytdl-sync://192.168.1.10:54321?token=123456&name=PC")
+        assertNotNull(qr)
+        assertEquals("http://192.168.1.10:54321", qr?.baseUrl)
+        assertEquals("123456", qr?.token)
+        assertEquals("PC", qr?.hostLabel)
+
+        val manual = LanSyncClient.parseTarget("192.168.1.10:54321", fallbackPin = "654321")
+        assertNotNull(manual)
+        assertEquals("http://192.168.1.10:54321", manual?.baseUrl)
+        assertEquals("654321", manual?.token)
+
+        assertNull(LanSyncClient.parseTarget("192.168.1.10:54321", fallbackPin = ""))
+    }
+
+    @Test
+    fun cleanPotokSeedQueryPreservesNonIdBracketsAndMatchesWholeWord() {
+        val acoustic = YoutubeApiClient.cleanPotokSeedQuery(
+            artist = "Artist",
+            title = "Song [Acoustic] [dQw4w9WgXcQ] [feat. Friend]",
+        )
+        assertTrue(acoustic.contains("[Acoustic]"))
+        assertFalse(acoustic.contains("dQw4w9WgXcQ"))
+        assertFalse(acoustic.contains("feat."))
+
+        val wrongMix = SearchResultEntry(
+            id = "mix1",
+            url = "https://youtube.com/watch?v=mix1",
+            title = "Track Remix",
+            artist = "Unknown",
+            durationSeconds = 200,
+            isMusic = true,
+            source = MediaPlatform.YOUTUBE_MUSIC,
+        )
+        val exactSong = SearchResultEntry(
+            id = "ok1",
+            url = "https://music.youtube.com/watch?v=ok1",
+            title = "Mi Amor",
+            artist = "Artist",
+            durationSeconds = 200,
+            isMusic = true,
+            source = MediaPlatform.YOUTUBE_MUSIC,
+        )
+        val chosen = YoutubeApiClient.pickBestPotokCandidate(listOf(wrongMix, exactSong), "Artist Mi Amor")
+        assertEquals("ok1", chosen?.id)
+    }
+
+    @Test
+    fun parsesUnifiedGitHubReleaseJsonForAndroidUpdate() {
+        val rawJson = """
+            {
+              "tag_name": "v1.3.0",
+              "name": "YT Downloader — Desktop v1.3.0 & Android v0.7.0",
+              "body": "Поток (Beta) and Cover LAN sync",
+              "html_url": "https://github.com/Pontropy/yt-downloader/releases/tag/v1.3.0",
+              "assets": [
+                {
+                  "name": "YT.Downloader.exe",
+                  "browser_download_url": "https://example.com/YT.Downloader.exe",
+                  "size": 104857600
+                },
+                {
+                  "name": "YT-Downloader.apk",
+                  "browser_download_url": "https://example.com/YT-Downloader.apk",
+                  "size": 218000000
+                }
+              ]
+            }
+        """.trimIndent()
+        val newer = VersionComparator.parseGitHubReleaseJson(rawJson, currentVersion = "0.6.0")
+        assertNotNull(newer)
+        assertEquals("v0.7.0", newer?.tagName)
+        assertEquals("YT-Downloader.apk", newer?.apkName)
+        assertEquals("https://example.com/YT-Downloader.apk", newer?.apkUrl)
+        assertEquals(218000000L, newer?.apkSizeBytes)
+        assertTrue(newer?.isNewerThanCurrent == true)
+
+        val same = VersionComparator.parseGitHubReleaseJson(rawJson, currentVersion = "0.7.0")
+        assertNotNull(same)
+        assertFalse(same?.isNewerThanCurrent == true)
+    }
+
+    @Test
+    fun buildsFlacAudioFlagsWithoutSubsAndFiltersMusicOfftopicSponsorBlock() {
+        val withoutOfftopic = PresetFlagBuilder.buildArgs(
+            quality = QualityPreset.AUDIO_FLAC,
+            audioCode = "en",
+            downloadSubtitles = true,
+            sponsorBlockRemoveSponsor = true,
+            sponsorBlockCategories = listOf("sponsor", "intro"),
+            embedChapters = true,
+            splitChapters = false,
+            poToken = "",
+        )
+        assertTrue(withoutOfftopic.any { it.first == "--audio-format" && it.second == "flac" })
+        assertFalse(withoutOfftopic.any { it.first == "--write-subs" })
+        assertFalse(withoutOfftopic.any { it.first == "--sponsorblock-remove" })
+        assertTrue(withoutOfftopic.any { it.first == "--embed-chapters" })
+
+        val withOfftopic = PresetFlagBuilder.buildArgs(
+            quality = QualityPreset.AUDIO_FLAC,
+            audioCode = "ru",
+            downloadSubtitles = true,
+            sponsorBlockRemoveSponsor = true,
+            sponsorBlockCategories = listOf("sponsor", "music_offtopic", "outro"),
+            embedChapters = false,
+            splitChapters = false,
+            poToken = "",
+        )
+        assertTrue(withOfftopic.any { it.first == "--sponsorblock-remove" && it.second == "music_offtopic" })
+    }
+
+    @Test
+    fun canonicalMediaKeyNormalizesYoutubeAndSpotifyUrls() {
+        assertEquals(
+            "yt:dQw4w9WgXcQ",
+            MediaKeyNormalizer.extractCanonicalMediaKey("https://youtu.be/dQw4w9WgXcQ?t=42", null, null),
+        )
+        assertEquals(
+            "yt:jNQXAC9IVRw",
+            MediaKeyNormalizer.extractCanonicalMediaKey("https://music.youtube.com/watch?v=jNQXAC9IVRw&list=RD123", null, null),
+        )
+        assertEquals(
+            "sp:track:4uLU6hMCjMI75M1A2tKUQC",
+            MediaKeyNormalizer.extractCanonicalMediaKey("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc", null, null),
+        )
+    }
+
+    @Test
+    fun buildBackupCollectsSettingsPlaylistsFavoritesAndHistory() {
+        val settings = AppSettings(
+            themeMode = AppThemeMode.CRIMSON_BLACK,
+            crossfadeSeconds = 4,
+            subscribedChannels = listOf(SubscribedChannel("UC_1", "Chan", "@chan", autoDownloadNew = true)),
+        )
+        val entries = listOf(
+            MediaEntry(
+                id = "e1",
+                title = "Track One",
+                artist = "Artist",
+                sourceUrl = "https://youtu.be/dQw4w9WgXcQ",
+                filePath = "/storage/Music/track1.mp3",
+                fileName = "track1.mp3",
+                qualityLabel = "MP3",
+                audioLabel = "orig",
+                isAudioOnly = true,
+                fileSizeBytes = 1234L,
+                createdAtMillis = 1000L,
+                isFavorite = true,
+            )
+        )
+        val playlists = listOf(UserPlaylist("pl1", "Driving", listOf("e1"), 1000L))
+        val history = listOf(
+            DownloadHistoryEntry("h1", "yt:dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ", "Track One")
+        )
+        val backup = ProfileBackupManager.buildBackup(settings, entries, playlists, history)
+        val decoded = ProfileBackupManager.decodeBackup(ProfileBackupManager.encodeBackup(backup))
+        assertEquals("crimson-black", decoded.theme)
+        assertEquals(4, decoded.crossfadeSeconds)
+        assertEquals(1, decoded.subscribedChannels.size)
+        assertEquals(listOf("track1.mp3"), decoded.favoriteFilenames)
+        assertEquals(listOf("track1.mp3"), decoded.playlists.first().trackFilenames)
+        assertEquals(1, decoded.downloadHistory.size)
+    }
+
+    @Test
+    fun potokSeedCleanerHandlesUnknownArtistAndAvoidsKaraokeCover() {
+        val cleaned = YoutubeApiClient.cleanPotokSeedQuery(
+            artist = "Unknown Artist",
+            title = "Starboy (2024 Remaster) [Official Video] [prod. Daft Punk]",
+        )
+        assertFalse(cleaned.contains("Unknown", ignoreCase = true))
+        assertFalse(cleaned.contains("Official Video", ignoreCase = true))
+        assertTrue(cleaned.contains("Starboy"))
+
+        val karaoke = SearchResultEntry(
+            id = "k1",
+            url = "https://youtube.com/watch?v=k1",
+            title = "Starboy (Karaoke Version)",
+            artist = "Karaoke Studio",
+            durationSeconds = 230,
+            isMusic = false,
+            source = MediaPlatform.YOUTUBE,
+        )
+        val orig = SearchResultEntry(
+            id = "o1",
+            url = "https://music.youtube.com/watch?v=o1",
+            title = "Starboy",
+            artist = "The Weeknd",
+            durationSeconds = 230,
+            isMusic = true,
+            source = MediaPlatform.YOUTUBE_MUSIC,
+        )
+        val picked = YoutubeApiClient.pickBestPotokCandidate(listOf(karaoke, orig), "The Weeknd Starboy")
+        assertEquals("o1", picked?.id)
+    }
+}

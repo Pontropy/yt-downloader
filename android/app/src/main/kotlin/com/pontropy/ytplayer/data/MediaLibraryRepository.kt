@@ -46,6 +46,9 @@ data class MediaEntry(
     val audioStreamUrl: String? = null,
     val streamUserAgent: String? = null,
     val isRemoteStream: Boolean = false,
+    val genre: String = "",
+    val year: String = "",
+    val trackNumber: String = "",
 ) {
     val extension: String
         get() = if (isRemoteStream) {
@@ -73,6 +76,7 @@ class MediaLibraryRepository(private val context: Context) {
     private val mutex = Mutex()
 
     val mediaDir: File = File(context.filesDir, "media").apply { mkdirs() }
+    val coversDir: File = File(context.filesDir, "covers").apply { mkdirs() }
     private val subsDir: File = File(mediaDir, "subs").apply { mkdirs() }
     private val indexFile: File = File(context.filesDir, "library.json")
     private val playlistsFile: File = File(context.filesDir, "playlists.json")
@@ -110,11 +114,50 @@ class MediaLibraryRepository(private val context: Context) {
     }
 
     private fun saveToDisk(list: List<MediaEntry>) {
-        indexFile.writeText(json.encodeToString(list))
+        val tmp = File(indexFile.parentFile, ".library.json.tmp")
+        tmp.writeText(json.encodeToString(list))
+        if (!tmp.renameTo(indexFile)) {
+            indexFile.writeText(tmp.readText())
+            tmp.delete()
+        }
     }
 
     private fun savePlaylistsToDisk(list: List<UserPlaylist>) {
-        playlistsFile.writeText(json.encodeToString(list))
+        val tmp = File(playlistsFile.parentFile, ".playlists.json.tmp")
+        tmp.writeText(json.encodeToString(list))
+        if (!tmp.renameTo(playlistsFile)) {
+            playlistsFile.writeText(tmp.readText())
+            tmp.delete()
+        }
+    }
+
+    fun persistCoverFile(sourceFile: File, key: String): File? {
+        if (!sourceFile.isFile || sourceFile.length() < 256L) return null
+        coversDir.mkdirs()
+        val safeKey = key.replace(Regex("""[^A-Za-z0-9_-]"""), "_").take(56).ifBlank { "cover_${System.currentTimeMillis()}" }
+        val ext = sourceFile.extension.lowercase().takeIf { it in setOf("jpg", "jpeg", "png", "webp") } ?: "jpg"
+        coversDir.listFiles()?.filter { it.isFile && (it.name.startsWith("${safeKey}_") || it.nameWithoutExtension == safeKey) }
+            ?.forEach { if (it.absolutePath != sourceFile.absolutePath) it.delete() }
+        val dest = File(coversDir, "${safeKey}_${System.currentTimeMillis()}.$ext")
+        return runCatching {
+            sourceFile.copyTo(dest, overwrite = true)
+            dest
+        }.getOrNull()
+    }
+
+    fun persistCoverUri(uri: Uri, key: String): File? {
+        coversDir.mkdirs()
+        val safeKey = key.replace(Regex("""[^A-Za-z0-9_-]"""), "_").take(64).ifBlank { "cover_${System.currentTimeMillis()}" }
+        val dest = File(coversDir, "${safeKey}_${System.currentTimeMillis()}.jpg")
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                dest.outputStream().use { out -> input.copyTo(out) }
+            }
+            if (dest.isFile && dest.length() > 256L) dest else {
+                dest.delete()
+                null
+            }
+        }.getOrNull()
     }
 
     companion object {
@@ -152,6 +195,9 @@ class MediaLibraryRepository(private val context: Context) {
         customTreeUri: String? = null,
         formatSuffix: String? = null,
         smartFolders: Boolean = false,
+        genre: String = "",
+        year: String = "",
+        trackNumber: String = "",
     ): MediaEntry = withContext(Dispatchers.IO) {
         mutex.withLock {
             mediaDir.mkdirs()
@@ -195,7 +241,8 @@ class MediaLibraryRepository(private val context: Context) {
 
             var importedSubPath: String? = null
             if (subtitleFile != null && subtitleFile.exists()) {
-                val targetSub = File(subsDir, "$id.srt")
+                val subExt = subtitleFile.extension.lowercase().takeIf { it in setOf("srt", "vtt") } ?: "srt"
+                val targetSub = File(subsDir, "$id.$subExt")
                 runCatching {
                     subtitleFile.copyTo(targetSub, overwrite = true)
                     subtitleFile.delete()
@@ -244,6 +291,9 @@ class MediaLibraryRepository(private val context: Context) {
                 subtitlePath = importedSubPath,
                 lyricsPath = importedLyricsPath,
                 presetId = preset.id,
+                genre = genre,
+                year = year,
+                trackNumber = trackNumber,
             )
 
             val updated = listOf(entry) + _entries.value.filter { it.filePath != entry.filePath }
@@ -258,13 +308,31 @@ class MediaLibraryRepository(private val context: Context) {
         title: String,
         artist: String,
         album: String,
-    ) = withContext(Dispatchers.IO) {
+        genre: String = "",
+        year: String = "",
+        trackNumber: String = "",
+        coverUrl: String? = null,
+        coverLocalPath: String? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val persistedCoverFile = coverLocalPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }?.let { src ->
+            persistCoverFile(src, "edit_$entryId")
+        }
+        val nextThumb = when {
+            persistedCoverFile != null -> Uri.fromFile(persistedCoverFile).toString()
+            !coverUrl.isNullOrBlank() -> coverUrl.trim()
+            else -> null
+        }
+
         val updatedEntry = mutex.withLock {
-            val target = _entries.value.firstOrNull { it.id == entryId } ?: return@withContext
+            val target = _entries.value.firstOrNull { it.id == entryId } ?: return@withContext false
             val next = target.copy(
                 title = title.trim().ifBlank { target.title },
                 artist = artist.trim(),
                 album = album.trim(),
+                genre = genre.trim(),
+                year = year.trim(),
+                trackNumber = trackNumber.trim(),
+                thumbnailUrl = nextThumb ?: target.thumbnailUrl,
             )
             val updated = _entries.value.map { if (it.id == entryId) next else it }
             _entries.value = updated
@@ -278,7 +346,12 @@ class MediaLibraryRepository(private val context: Context) {
                 title = updatedEntry.title,
                 artist = updatedEntry.artist,
                 album = updatedEntry.album,
-                coverUrl = null,
+                coverUrl = nextThumb ?: updatedEntry.thumbnailUrl,
+                genre = updatedEntry.genre,
+                year = updatedEntry.year,
+                trackNumber = updatedEntry.trackNumber,
+                coverLocalPath = persistedCoverFile?.absolutePath,
+                clearEmptyOptional = true,
             )
             if (retagged) {
                 val newSize = File(updatedEntry.filePath).length()
@@ -292,7 +365,55 @@ class MediaLibraryRepository(private val context: Context) {
                     }
                 }
             }
+            retagged
+        } else {
+            true
         }
+    }
+
+    suspend fun attachCoverToEntry(
+        entryId: String,
+        coverFile: File,
+        retagAudio: Boolean = true,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val persisted = persistCoverFile(coverFile, "lan_$entryId") ?: return@withContext false
+        val thumbUri = Uri.fromFile(persisted).toString()
+        val target = mutex.withLock {
+            val existing = _entries.value.firstOrNull { it.id == entryId } ?: return@withContext false
+            val updated = _entries.value.map {
+                if (it.id == entryId) it.copy(thumbnailUrl = thumbUri) else it
+            }
+            _entries.value = updated
+            saveToDisk(updated)
+            existing.copy(thumbnailUrl = thumbUri)
+        }
+        if (retagAudio && target.isAudioOnly) {
+            val retagged = AudioTagger.retagAudioFile(
+                context = context,
+                audioFile = File(target.filePath),
+                title = target.title,
+                artist = target.artist,
+                album = target.album,
+                coverUrl = thumbUri,
+                genre = target.genre,
+                year = target.year,
+                trackNumber = target.trackNumber,
+                coverLocalPath = persisted.absolutePath,
+            )
+            if (retagged) {
+                val newSize = File(target.filePath).length()
+                if (newSize > 0L) {
+                    mutex.withLock {
+                        val updated = _entries.value.map {
+                            if (it.id == entryId) it.copy(fileSizeBytes = newSize) else it
+                        }
+                        _entries.value = updated
+                        saveToDisk(updated)
+                    }
+                }
+            }
+        }
+        true
     }
 
     suspend fun toggleFavorite(entryId: String) = withContext(Dispatchers.IO) {
@@ -329,8 +450,11 @@ class MediaLibraryRepository(private val context: Context) {
         }
     }
 
-    suspend fun reorganizeMusicLibrary(): Pair<Int, Int> = withContext(Dispatchers.IO) {
-        mutex.withLock {
+    suspend fun reorganizeMusicLibrary(
+        onMovedPaths: suspend (Map<String, String>) -> Unit = {},
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val movedMap = LinkedHashMap<String, String>()
+        val result = mutex.withLock {
             mediaDir.mkdirs()
             val list = _entries.value.toMutableList()
             var moved = 0
@@ -352,9 +476,13 @@ class MediaLibraryRepository(private val context: Context) {
                 }
                 val copied = runCatching {
                     src.copyTo(dest, overwrite = false)
-                    src.delete()
+                    check(dest.isFile && dest.length() == src.length()) { "Copy size mismatch" }
+                    check(src.delete()) { "Source delete failed" }
                 }.isSuccess
-                if (!copied) continue
+                if (!copied) {
+                    runCatching { dest.delete() }
+                    continue
+                }
 
                 var newLrcPath = item.lyricsPath
                 val oldLrc = item.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
@@ -363,10 +491,11 @@ class MediaLibraryRepository(private val context: Context) {
                     val destLrc = LyricsClient.lrcSidecarForAudio(dest)
                     runCatching {
                         oldLrc.copyTo(destLrc, overwrite = true)
-                        oldLrc.delete()
+                        if (destLrc.isFile) oldLrc.delete()
                         newLrcPath = destLrc.absolutePath
                     }
                 }
+                movedMap[item.filePath] = dest.absolutePath
                 list[i] = item.copy(filePath = dest.absolutePath, fileName = dest.name, lyricsPath = newLrcPath)
                 moved++
             }
@@ -376,6 +505,10 @@ class MediaLibraryRepository(private val context: Context) {
             }
             moved to total
         }
+        if (movedMap.isNotEmpty()) {
+            runCatching { onMovedPaths(movedMap) }
+        }
+        result
     }
 
     suspend fun deleteEntry(entryId: String) = withContext(Dispatchers.IO) {
@@ -385,6 +518,14 @@ class MediaLibraryRepository(private val context: Context) {
             target.subtitlePath?.let { File(it).delete() }
             target.lyricsPath?.let { File(it).delete() }
             LyricsClient.lrcSidecarForAudio(File(target.filePath)).takeIf { it.exists() }?.delete()
+            target.thumbnailUrl?.takeIf { it.startsWith("file://", ignoreCase = true) }?.let { uriStr ->
+                runCatching {
+                    val f = Uri.parse(uriStr).path?.let(::File)
+                    if (f != null && f.parentFile?.canonicalPath == coversDir.canonicalPath) {
+                        f.delete()
+                    }
+                }
+            }
             val updated = _entries.value.filterNot { it.id == entryId }
             _entries.value = updated
             saveToDisk(updated)
@@ -419,6 +560,94 @@ class MediaLibraryRepository(private val context: Context) {
             val updated = _playlists.value.filterNot { it.id == playlistId }
             _playlists.value = updated
             savePlaylistsToDisk(updated)
+        }
+    }
+
+    suspend fun renamePlaylist(playlistId: String, newName: String): Boolean = withContext(Dispatchers.IO) {
+        val cleaned = newName.trim()
+        if (cleaned.isEmpty()) return@withContext false
+        mutex.withLock {
+            val updated = _playlists.value.map { pl ->
+                if (pl.id == playlistId) pl.copy(name = cleaned) else pl
+            }
+            _playlists.value = updated
+            savePlaylistsToDisk(updated)
+            true
+        }
+    }
+
+    suspend fun reorderPlaylistEntry(playlistId: String, fromIndex: Int, toIndex: Int) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val updated = _playlists.value.map { pl ->
+                if (pl.id == playlistId && fromIndex in pl.entryIds.indices && toIndex in pl.entryIds.indices && fromIndex != toIndex) {
+                    val list = pl.entryIds.toMutableList()
+                    val moved = list.removeAt(fromIndex)
+                    list.add(toIndex, moved)
+                    pl.copy(entryIds = list)
+                } else {
+                    pl
+                }
+            }
+            _playlists.value = updated
+            savePlaylistsToDisk(updated)
+        }
+    }
+
+    fun exportM3uPlaylist(playlistId: String): String {
+        val pl = _playlists.value.firstOrNull { it.id == playlistId } ?: return ""
+        val byId = _entries.value.associateBy { it.id }
+        val sb = StringBuilder("#EXTM3U\n#PLAYLIST:${pl.name}\n")
+        pl.entryIds.mapNotNull { byId[it] }.forEach { entry ->
+            val artistPart = entry.artist.ifBlank { "Unknown" }
+            sb.append("#EXTINF:${entry.durationSeconds},$artistPart - ${entry.title}\n")
+            sb.append("${entry.filePath}\n")
+        }
+        return sb.toString()
+    }
+
+    suspend fun importM3uPlaylist(playlistName: String, rawContent: String): Pair<UserPlaylist?, Int> = withContext(Dispatchers.IO) {
+        val lines = rawContent.lineSequence()
+            .map { it.trimStart('\uFEFF').trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        var resolvedName = playlistName.trim()
+        val targets = mutableListOf<String>()
+        for (line in lines) {
+            if (line.startsWith("#PLAYLIST:", ignoreCase = true) && resolvedName.isBlank()) {
+                resolvedName = line.substringAfter(':').trim()
+            } else if (!line.startsWith("#")) {
+                targets.add(line)
+            }
+        }
+        val finalName = resolvedName.ifBlank { "Импорт M3U" }
+        val entries = _entries.value
+        val byPath = entries.associateBy { it.filePath.lowercase() }
+        val byFileName = entries.associateBy { it.fileName.lowercase() }
+        val byStem = entries.associateBy { File(it.fileName).nameWithoutExtension.lowercase() }
+        val matchedIds = targets.mapNotNull { t ->
+            val cleanUri = if (t.startsWith("file://", ignoreCase = true)) {
+                runCatching { Uri.parse(t).path }.getOrNull()
+                    ?: t.substringAfter("file://").replace("%20", " ")
+            } else {
+                t
+            }
+            val cleanTarget = cleanUri.replace('\\', '/')
+            val baseName = cleanTarget.substringAfterLast('/').lowercase()
+            val stem = File(baseName).nameWithoutExtension.lowercase()
+            (byPath[cleanUri.lowercase()] ?: byPath[t.lowercase()] ?: byFileName[baseName] ?: byStem[stem])?.id
+        }.distinct()
+        if (matchedIds.isEmpty()) return@withContext null to 0
+        mutex.withLock {
+            val pl = UserPlaylist(
+                id = UUID.randomUUID().toString(),
+                name = finalName,
+                entryIds = matchedIds,
+                createdAtMillis = System.currentTimeMillis(),
+            )
+            val updated = listOf(pl) + _playlists.value
+            _playlists.value = updated
+            savePlaylistsToDisk(updated)
+            pl to matchedIds.size
         }
     }
 

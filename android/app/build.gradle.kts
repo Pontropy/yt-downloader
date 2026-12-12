@@ -23,8 +23,8 @@ android {
     applicationId = "com.pontropy.ytplayer"
     minSdk = 26
     targetSdk = 36
-    versionCode = 9
-    versionName = "0.6.0"
+    versionCode = 10
+    versionName = "0.7.0"
     buildConfigField("String", "GITHUB_REPO", "\"Pontropy/yt-downloader\"")
   }
 
@@ -108,7 +108,6 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.activity.compose)
   implementation(libs.androidx.lifecycle.runtime.compose)
-  implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.kotlinx.serialization.json)
@@ -121,11 +120,6 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.tooling)
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
-
-  // Navigation 3
-  implementation(libs.androidx.navigation3.ui)
-  implementation(libs.androidx.navigation3.runtime)
-  implementation(libs.androidx.lifecycle.viewmodel.navigation3)
 
   // yt-dlp + ffmpeg on Android
   implementation(libs.youtubedl.library)

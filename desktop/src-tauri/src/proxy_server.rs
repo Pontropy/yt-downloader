@@ -1,14 +1,48 @@
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::{HashMap, VecDeque};
+use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::presets::build_http_client;
+use crate::presets::build_streaming_http_client;
+
+#[derive(Debug, Default)]
+struct BoundedCache<V> {
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl<V> BoundedCache<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    fn insert(&mut self, key: String, val: V) {
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, val);
+        while self.map.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RemoteTarget {
@@ -25,10 +59,10 @@ pub struct CoverBlob {
 #[derive(Clone)]
 pub struct LocalMediaServer {
     port: u16,
-    remote_map: Arc<RwLock<HashMap<String, RemoteTarget>>>,
+    remote_map: Arc<RwLock<BoundedCache<RemoteTarget>>>,
     file_map: Arc<RwLock<HashMap<String, PathBuf>>>,
     file_rev_map: Arc<RwLock<HashMap<PathBuf, String>>>,
-    cover_map: Arc<RwLock<HashMap<String, CoverBlob>>>,
+    cover_map: Arc<RwLock<BoundedCache<CoverBlob>>>,
     proxy_getter: Arc<dyn Fn() -> String + Send + Sync>,
 }
 
@@ -47,10 +81,10 @@ impl LocalMediaServer {
 
         let srv = Self {
             port,
-            remote_map: Arc::new(RwLock::new(HashMap::new())),
+            remote_map: Arc::new(RwLock::new(BoundedCache::new(256))),
             file_map: Arc::new(RwLock::new(HashMap::new())),
             file_rev_map: Arc::new(RwLock::new(HashMap::new())),
-            cover_map: Arc::new(RwLock::new(HashMap::new())),
+            cover_map: Arc::new(RwLock::new(BoundedCache::new(2000))),
             proxy_getter: Arc::new(proxy_getter),
         };
 
@@ -76,9 +110,6 @@ impl LocalMediaServer {
     pub fn register_remote(&self, url: String, headers: HashMap<String, String>) -> String {
         let token = uuid::Uuid::new_v4().simple().to_string();
         if let Ok(mut map) = self.remote_map.write() {
-            if map.len() > 256 {
-                map.clear();
-            }
             map.insert(token.clone(), RemoteTarget { url, headers });
         }
         format!("{}/stream/{token}", self.base_url())
@@ -108,9 +139,6 @@ impl LocalMediaServer {
                 .fold(0xcbf29ce484222325u64, |acc, b| (acc ^ (b as u64)).wrapping_mul(0x100000001b3))
         );
         if let Ok(mut map) = self.cover_map.write() {
-            if map.len() > 2000 {
-                map.clear();
-            }
             map.insert(safe_id.clone(), CoverBlob { mime, bytes });
         }
         format!("{}/cover/{safe_id}", self.base_url())
@@ -132,7 +160,11 @@ fn mime_for_path(path: &PathBuf) -> &'static str {
         "m4a" => "audio/mp4",
         "opus" | "ogg" => "audio/ogg",
         "wav" => "audio/wav",
-        "srt" => "text/plain; charset=utf-8",
+        "srt" | "lrc" => "text/plain; charset=utf-8",
+        "vtt" => "text/vtt; charset=utf-8",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
         _ => "application/octet-stream",
     }
 }
@@ -160,13 +192,34 @@ async fn write_simple_resp(
     Ok(())
 }
 
-async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Result<(), ()> {
-    let mut buf = vec![0u8; 8192];
-    let n = stream.read(&mut buf).await.map_err(|_| ())?;
-    if n == 0 {
-        return Ok(());
+async fn read_http_head(stream: &mut TcpStream) -> Result<String, ()> {
+    let mut raw = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let deadline = std::time::Duration::from_secs(5);
+    loop {
+        if raw.len() >= 16_384 {
+            break;
+        }
+        let n = tokio::time::timeout(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.windows(2).any(|w| w == b"\n\n") {
+            break;
+        }
     }
-    let req_text = String::from_utf8_lossy(&buf[..n]);
+    if raw.is_empty() {
+        return Err(());
+    }
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Result<(), ()> {
+    let req_text = read_http_head(&mut stream).await?;
     let mut lines = req_text.lines();
     let first = lines.next().unwrap_or("");
     let parts: Vec<&str> = first.split_whitespace().collect();
@@ -186,7 +239,7 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
     }
 
     let range_hdr = lines
-        .find(|l| l.len() > 6 && l[..6].eq_ignore_ascii_case("range:"))
+        .find(|l| l.as_bytes().get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"range:")))
         .and_then(|l| l.split_once(':'))
         .map(|(_, v)| v.trim().to_string());
 
@@ -214,11 +267,11 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
             let _ = write_simple_resp(&mut stream, "404 Not Found", "text/plain", b"").await;
             return Ok(());
         };
-        let Ok(mut f) = File::open(&p) else {
+        let Ok(mut f) = tokio::fs::File::open(&p).await else {
             let _ = write_simple_resp(&mut stream, "404 Not Found", "text/plain", b"").await;
             return Ok(());
         };
-        let total = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let total = f.metadata().await.map(|m| m.len()).unwrap_or(0);
         if total == 0 {
             let _ = write_simple_resp(&mut stream, "200 OK", mime_for_path(&p), b"").await;
             return Ok(());
@@ -256,14 +309,14 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
         if method == "HEAD" {
             return Ok(());
         }
-        if f.seek(SeekFrom::Start(start)).is_err() {
+        if f.seek(SeekFrom::Start(start)).await.is_err() {
             return Ok(());
         }
         let mut remaining = chunk_total;
         let mut copy_buf = vec![0u8; 65536];
         while remaining > 0 {
             let to_read = (remaining as usize).min(copy_buf.len());
-            let Ok(rn) = f.read(&mut copy_buf[..to_read]) else {
+            let Ok(rn) = f.read(&mut copy_buf[..to_read]).await else {
                 break;
             };
             if rn == 0 {
@@ -285,7 +338,7 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
         };
 
         let proxy = (srv.proxy_getter)();
-        let Ok(client) = build_http_client(&proxy, 30) else {
+        let Ok(client) = build_streaming_http_client(&proxy) else {
             let _ = write_simple_resp(&mut stream, "502 Bad Gateway", "text/plain", b"").await;
             return Ok(());
         };
@@ -352,14 +405,19 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
 }
 
 pub fn parse_http_range(range_hdr: Option<&str>, total: u64) -> (&'static str, u64, u64) {
-    let last_idx = total.saturating_sub(1);
+    if total == 0 {
+        return ("200 OK", 0, 0);
+    }
+    let last_idx = total - 1;
     let fallback = ("200 OK", 0, last_idx);
     let Some(rh) = range_hdr else {
         return fallback;
     };
-    let Some(r) = rh.strip_prefix("bytes=") else {
+    let trimmed = rh.trim();
+    if !trimmed.as_bytes().get(..6).is_some_and(|p| p.eq_ignore_ascii_case(b"bytes=")) {
         return fallback;
-    };
+    }
+    let r = &trimmed[6..];
     let first_spec = r.split(',').next().unwrap_or("").trim();
     let Some((s_str, e_str)) = first_spec.split_once('-') else {
         return fallback;
@@ -374,18 +432,18 @@ pub fn parse_http_range(range_hdr: Option<&str>, total: u64) -> (&'static str, u
         if suffix_len == 0 {
             return fallback;
         }
-        return ("206 Partial Content", total.saturating_sub(suffix_len), total - 1);
+        return ("206 Partial Content", total.saturating_sub(suffix_len), last_idx);
     }
 
     let Ok(s) = s_trim.parse::<u64>() else {
         return fallback;
     };
     let e = if e_trim.is_empty() {
-        total - 1
+        last_idx
     } else {
-        e_trim.parse::<u64>().unwrap_or(total - 1)
+        e_trim.parse::<u64>().unwrap_or(last_idx)
     }
-    .min(total - 1);
+    .min(last_idx);
     if s <= e && s < total {
         ("206 Partial Content", s, e)
     } else {
@@ -396,6 +454,7 @@ pub fn parse_http_range(range_hdr: Option<&str>, total: u64) -> (&'static str, u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
 
     #[tokio::test]
@@ -449,5 +508,90 @@ mod tests {
         assert_eq!(c_resp.bytes().await.unwrap().as_ref(), &[0xFF, 0xD8, 0xFF]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_http_range_handles_zero_total_and_case_insensitive_bytes() {
+        assert_eq!(parse_http_range(Some("bytes=0-5"), 0), ("200 OK", 0, 0));
+        assert_eq!(parse_http_range(Some("bytes=-3"), 0), ("200 OK", 0, 0));
+        assert_eq!(parse_http_range(Some("BYTES=4-7"), 16), ("206 Partial Content", 4, 7));
+    }
+
+    #[tokio::test]
+    async fn handle_connection_survives_utf8_headers_and_fragmented_reads() {
+        let dir = std::env::temp_dir().join(format!("ytdl_utf8_srv_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("utf8.mp3");
+        std::fs::write(&file_path, b"0123456789").unwrap();
+
+        let srv = LocalMediaServer::start(|| "direct".into()).await.unwrap();
+        let file_url = srv.register_file(file_path);
+        let parsed = url::Url::parse(&file_url).unwrap();
+        let addr = format!("127.0.0.1:{}", parsed.port().unwrap());
+        let path = parsed.path();
+
+        let mut sock = TcpStream::connect(&addr).await.unwrap();
+        let p1 = format!("GET {path} HTTP/1.1\r\nX-Мой: Привет\r\n");
+        let p2 = "Range: bytes=2-4\r\nHost: 127.0.0.1\r\n\r\n";
+        sock.write_all(p1.as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        sock.write_all(p2.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut sock, &mut resp).await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("206 Partial Content"), "resp={text}");
+        assert!(text.ends_with("234"), "resp={text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_media_server_handles_options_404_and_covers() {
+        let srv = LocalMediaServer::start(|| String::new()).await.unwrap();
+        let addr = srv.base_url().trim_start_matches("http://").to_string();
+
+        async fn send_raw(addr: &str, req: &str) -> Vec<u8> {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            resp
+        }
+
+        let opt = String::from_utf8_lossy(
+            &send_raw(&addr, "OPTIONS /file/any HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await,
+        )
+        .into_owned();
+        assert!(opt.contains("204 No Content"), "opt={opt}");
+        assert!(opt.contains("Access-Control-Allow-Origin: *"), "opt={opt}");
+
+        let post = String::from_utf8_lossy(
+            &send_raw(&addr, "POST /file/any HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await,
+        )
+        .into_owned();
+        assert!(post.contains("405 Method Not Allowed"), "post={post}");
+
+        let miss_file = String::from_utf8_lossy(
+            &send_raw(&addr, "GET /file/missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await,
+        )
+        .into_owned();
+        assert!(miss_file.contains("404 Not Found"), "miss_file={miss_file}");
+
+        let miss_cov = String::from_utf8_lossy(
+            &send_raw(&addr, "GET /cover/missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await,
+        )
+        .into_owned();
+        assert!(miss_cov.contains("404 Not Found"), "miss_cov={miss_cov}");
+
+        let cover_url = srv.register_cover("album_key_v130", "image/png".into(), vec![0x89, 0x50, 0x4E, 0x47]);
+        let cover_path = cover_url.strip_prefix(&srv.base_url()).unwrap();
+        let cover_resp = send_raw(
+            &addr,
+            &format!("GET {cover_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        )
+        .await;
+        let cover_txt = String::from_utf8_lossy(&cover_resp);
+        assert!(cover_txt.contains("200 OK"), "cover={cover_txt}");
+        assert!(cover_txt.contains("Content-Type: image/png"), "cover={cover_txt}");
+        assert!(cover_resp.ends_with(&[0x89, 0x50, 0x4E, 0x47]));
     }
 }

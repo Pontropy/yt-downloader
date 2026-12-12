@@ -2,6 +2,7 @@ package com.pontropy.ytplayer.player
 
 import android.content.ComponentName
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
@@ -20,9 +21,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.pontropy.ytplayer.data.AppSettingsRepository
+import com.pontropy.ytplayer.data.CustomEqPreset
 import com.pontropy.ytplayer.data.LyricsClient
 import com.pontropy.ytplayer.data.MediaEntry
 import com.pontropy.ytplayer.data.MediaLibraryRepository
+import com.pontropy.ytplayer.data.MetadataJsonParser
 import com.pontropy.ytplayer.data.SubtitleCue
 import com.pontropy.ytplayer.data.SubtitleParser
 import com.pontropy.ytplayer.widget.MusicPlayerWidgetProvider
@@ -33,11 +37,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.sin
 
 enum class EqPresetMode(val label: String) {
     NORMAL("Обычный"),
@@ -94,6 +101,12 @@ data class PlayerUiState(
     val crossfadeSeconds: Int = 0,
     val autoMixWave: Boolean = true,
     val waveLoading: Boolean = false,
+    val isMuted: Boolean = false,
+    val normalizeVolume: Boolean = false,
+    val activePotokMood: String = "",
+    val customEqPresetId: String? = null,
+    val availableSubtitleFiles: List<String> = emptyList(),
+    val selectedSubtitlePath: String? = null,
 )
 
 class PlayerController(
@@ -102,6 +115,8 @@ class PlayerController(
     private val libraryRepository: MediaLibraryRepository,
     private val waveFetcher: (suspend (MediaEntry) -> List<MediaEntry>)? = null,
     private val streamResolver: (suspend (MediaEntry) -> MediaEntry?)? = null,
+    private val settingsRepository: AppSettingsRepository? = null,
+    private val potokFetcher: (suspend (MediaEntry?, String, Set<String>) -> List<MediaEntry>)? = null,
 ) {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
@@ -116,9 +131,15 @@ class PlayerController(
     private var isCustomEq: Boolean = false
     private val customBandLevelsMb = mutableMapOf<Int, Int>()
     private var loudnessGainMb: Int = 0
+    private var normalizeVolumeEnabled: Boolean = false
+    private var customEqPresetId: String? = null
+    private var isMutedFlag: Boolean = false
+    private var widgetThemeMode: String = "dark"
     private var subtitlesEnabled: Boolean = true
     private var loadedSubtitleEntryId: String? = null
     private var currentSubtitleCues: List<SubtitleCue> = emptyList()
+    private var availableSubtitleFiles: List<String> = emptyList()
+    private var selectedSubtitlePath: String? = null
     private var lyricsLoading: Boolean = false
     private var lyricsError: String? = null
     private var lyricsSource: String? = null
@@ -132,9 +153,20 @@ class PlayerController(
     private var autoMixWaveEnabled: Boolean = true
     private var waveLoadingFlag: Boolean = false
     private var wavePrefetchedEntryId: String? = null
+    private var crossfadeTriggeredForEntryId: String? = null
+    private var crossfadeIncomingEntryId: String? = null
+    private var widgetUpdateJob: Job? = null
+    private var activePotokMood: String = ""
+    private val playedPotokIds = mutableSetOf<String>()
     private var lastWidgetTitle: String = ""
     private var lastWidgetLyric: String = ""
     private var lastWidgetPlaying: Boolean? = null
+    private var lastWidgetThumb: String? = null
+    private var lastWidgetTheme: String = ""
+
+    private var statTrackedEntry: MediaEntry? = null
+    private var statAccumulatedMs: Long = 0L
+    private var statPlayCounted: Boolean = false
 
     private var boundAudioSessionId: Int = 0
     private var equalizer: Equalizer? = null
@@ -148,6 +180,9 @@ class PlayerController(
     private val _positionMs = MutableStateFlow(0L)
     val positionMsFlow: StateFlow<Long> = _positionMs.asStateFlow()
 
+    private val _visualizerBars = MutableStateFlow(List(14) { 0.08f })
+    val visualizerBars: StateFlow<List<Float>> = _visualizerBars.asStateFlow()
+
     private val _playerInstance = MutableStateFlow<Player?>(null)
     val playerInstance: StateFlow<Player?> = _playerInstance.asStateFlow()
 
@@ -157,6 +192,7 @@ class PlayerController(
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            flushPlayStats()
             if (sleepAfterTrack && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                 mediaController?.pause()
                 sleepAfterTrack = false
@@ -164,11 +200,22 @@ class PlayerController(
             }
             lastPlayerError = null
             lastTransitionEntryId = mediaItem?.mediaId
+            crossfadeTriggeredForEntryId = null
             ensureAudioEffectsAttached()
 
             val controller = mediaController
             val curIdx = controller?.currentMediaItemIndex ?: -1
             val curEntry = playlistEntries.getOrNull(curIdx)
+            curEntry?.let { entry ->
+                statTrackedEntry = entry
+                statAccumulatedMs = 0L
+                statPlayCounted = false
+                MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)?.let { playedPotokIds.add(it) }
+                PlaybackService.activeService?.updateAudioContentType(entry.isAudioOnly)
+                if (!entry.isRemoteStream && entry.isAudioOnly) {
+                    scope.launch { settingsRepository?.setLastPlayedEntryId(entry.id) }
+                }
+            }
             if (curEntry != null && curEntry.isRemoteStream && curEntry.streamUrl.isNullOrBlank() && streamResolver != null) {
                 scope.launch {
                     val resolved = streamResolver.invoke(curEntry) ?: return@launch
@@ -182,7 +229,13 @@ class PlayerController(
                     }
                 }
             }
-            if (crossfadeSecondsConfig > 0 && curEntry?.isAudioOnly == true && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+            val incomingId = mediaItem?.mediaId
+            val isCrossfadeIncoming = crossfadeSecondsConfig > 0 &&
+                curEntry?.isAudioOnly == true &&
+                (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                    (incomingId != null && incomingId == crossfadeIncomingEntryId))
+            crossfadeIncomingEntryId = null
+            if (isCrossfadeIncoming) {
                 triggerFadeIn(crossfadeSecondsConfig)
             } else {
                 restoreFullVolume()
@@ -194,6 +247,7 @@ class PlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            flushPlayStats()
             val msg = error.localizedMessage?.takeIf { it.isNotBlank() } ?: error.errorCodeName
             lastPlayerError = msg
             _state.value = _state.value.copy(
@@ -205,9 +259,53 @@ class PlayerController(
 
     init {
         scope.launch {
+            settingsRepository?.settingsFlow?.first()?.let { s ->
+                crossfadeSecondsConfig = s.crossfadeSeconds
+                autoMixWaveEnabled = s.autoMixWave
+                normalizeVolumeEnabled = s.normalizeVolume
+                loudnessGainMb = s.loudnessGainMb.coerceIn(0, 1500)
+                widgetThemeMode = s.widgetTheme
+                val matchedEq = EqPresetMode.entries.firstOrNull { it.label == s.eqPresetName }
+                if (matchedEq != null && s.eqCustomBandsDb.isEmpty()) {
+                    eqPreset = matchedEq
+                    isCustomEq = false
+                } else if (s.eqCustomBandsDb.isNotEmpty()) {
+                    isCustomEq = true
+                    s.eqCustomBandsDb.forEachIndexed { idx, v -> customBandLevelsMb[idx] = v }
+                }
+                val bound = boundAudioSessionId
+                if (bound != 0) {
+                    boundAudioSessionId = 0
+                    attachEffectsForSession(bound)
+                } else {
+                    mediaController?.let { syncStateFromPlayer(it) } ?: run {
+                        val (bands, minMb, maxMb) = snapshotEqBands()
+                        _state.value = _state.value.copy(
+                            crossfadeSeconds = crossfadeSecondsConfig,
+                            autoMixWave = autoMixWaveEnabled,
+                            normalizeVolume = normalizeVolumeEnabled,
+                            loudnessGainMb = loudnessGainMb,
+                            eqPreset = eqPreset,
+                            isCustomEq = isCustomEq,
+                            eqBands = bands,
+                            eqBandMinMb = minMb,
+                            eqBandMaxMb = maxMb,
+                        )
+                    }
+                }
+            }
+        }
+        scope.launch {
             PlaybackService.activeExoPlayer.collect { exo ->
-                if (exo != null) {
-                    attachEffectsForSession(exo.audioSessionId)
+                if (exo == null) {
+                    releaseAudioEffects()
+                }
+            }
+        }
+        scope.launch {
+            PlaybackService.audioSessionId.collect { sid ->
+                if (sid != 0 && sid != C.AUDIO_SESSION_ID_UNSET) {
+                    attachEffectsForSession(sid)
                 } else {
                     releaseAudioEffects()
                 }
@@ -247,7 +345,7 @@ class PlayerController(
         )
     }
 
-    private fun buildMediaItem(entry: MediaEntry): MediaItem {
+    private suspend fun buildMediaItem(entry: MediaEntry): MediaItem = withContext(Dispatchers.IO) {
         val extras = Bundle().apply {
             entry.audioStreamUrl?.takeIf { it.isNotBlank() }?.let {
                 putString(PlaybackService.EXTRA_AUDIO_STREAM_URL, it)
@@ -256,12 +354,31 @@ class PlayerController(
                 putString(PlaybackService.EXTRA_STREAM_USER_AGENT, it)
             }
         }
+        val artworkBytes: ByteArray? = runCatching {
+            val thumb = entry.thumbnailUrl.orEmpty()
+            if (thumb.startsWith("file://", ignoreCase = true)) {
+                Uri.parse(thumb).path?.let(::File)?.takeIf { it.isFile && it.length() in 256L..512_000L }?.readBytes()
+            } else if (!entry.isRemoteStream && entry.filePath.isNotBlank()) {
+                val mmr = MediaMetadataRetriever()
+                try {
+                    mmr.setDataSource(entry.filePath)
+                    mmr.embeddedPicture?.takeIf { it.size <= 512_000 }
+                } finally {
+                    runCatching { mmr.release() }
+                }
+            } else null
+        }.getOrNull()
+
         val metadata = MediaMetadata.Builder()
             .setTitle(entry.title)
             .setArtist(entry.artist.ifBlank { entry.qualityLabel })
+            .setAlbumTitle(entry.album)
             .apply {
                 entry.thumbnailUrl?.takeIf { it.isNotBlank() }?.let { thumb ->
                     setArtworkUri(Uri.parse(thumb))
+                }
+                if (artworkBytes != null) {
+                    setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                 }
                 if (!extras.isEmpty) {
                     setExtras(extras)
@@ -270,7 +387,8 @@ class PlayerController(
             .build()
 
         val mediaUri = entry.streamUrl?.takeIf { it.isNotBlank() }?.let(Uri::parse)
-            ?: Uri.fromFile(File(entry.filePath))
+            ?: entry.filePath.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)) }
+            ?: Uri.EMPTY
 
         val builder = MediaItem.Builder()
             .setMediaId(entry.id)
@@ -289,38 +407,66 @@ class PlayerController(
 
         val subFile = entry.subtitlePath?.takeIf { !entry.isRemoteStream }?.let { File(it) }
         if (subFile != null && subFile.exists()) {
+            val mime = if (subFile.extension.equals("vtt", ignoreCase = true)) {
+                MimeTypes.TEXT_VTT
+            } else {
+                MimeTypes.APPLICATION_SUBRIP
+            }
+            val lang = Regex("""\.([a-z]{2,3})(?:\.[^.]+)?$""", RegexOption.IGNORE_CASE)
+                .find(subFile.nameWithoutExtension)?.groupValues?.getOrNull(1)?.lowercase()
+                ?: "ru"
             val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
-                .setMimeType(MimeTypes.APPLICATION_SUBRIP)
-                .setLanguage("ru")
+                .setMimeType(mime)
+                .setLanguage(lang)
                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                 .build()
             builder.setSubtitleConfigurations(listOf(subConfig))
         }
-        return builder.build()
+        builder.build()
     }
 
     fun playPlaylist(entries: List<MediaEntry>, startIndex: Int) {
         if (entries.isEmpty() || startIndex !in entries.indices) return
         ensureConnected { controller ->
-            playlistEntries = entries.toMutableList()
-            val mediaItems = entries.map { buildMediaItem(it) }
-            val startEntry = entries[startIndex]
-            val resumePos = if (!startEntry.isRemoteStream &&
-                startEntry.durationSeconds >= 60 &&
-                startEntry.lastPositionMs in 5000L until ((startEntry.durationSeconds * 1000L) - 8000L)
-            ) {
-                startEntry.lastPositionMs
-            } else {
-                0L
+            scope.launch {
+                val working = entries.toMutableList()
+                val rawStart = working[startIndex]
+                if (rawStart.isRemoteStream && rawStart.streamUrl.isNullOrBlank() && rawStart.filePath.isBlank() && streamResolver != null) {
+                    val resolved = streamResolver.invoke(rawStart) ?: return@launch
+                    working[startIndex] = resolved
+                }
+                playlistEntries = working
+                val mediaItems = working.map { buildMediaItem(it) }
+                val startEntry = working[startIndex]
+                val resumePos = if (!startEntry.isRemoteStream &&
+                    startEntry.durationSeconds >= 60 &&
+                    startEntry.lastPositionMs in 5000L until ((startEntry.durationSeconds * 1000L) - 8000L)
+                ) {
+                    startEntry.lastPositionMs
+                } else {
+                    0L
+                }
+                flushPlayStats()
+                PlaybackService.activeService?.stopOutgoingCrossfade()
+                crossfadeTriggeredForEntryId = null
+                crossfadeIncomingEntryId = null
+                PlaybackService.activeService?.updateAudioContentType(startEntry.isAudioOnly)
+                loadSubtitlesForEntry(startEntry)
+                lastPlayerError = null
+                controller.setMediaItems(mediaItems, startIndex, resumePos)
+                applySubtitleVisibility(controller, subtitlesEnabled)
+                controller.prepare()
+                restoreFullVolume()
+                controller.play()
+                syncStateFromPlayer(controller)
+                ensureAudioEffectsAttached()
+                statTrackedEntry = startEntry
+                statAccumulatedMs = 0L
+                statPlayCounted = false
+                if (!startEntry.isRemoteStream && startEntry.isAudioOnly) {
+                    settingsRepository?.setLastPlayedEntryId(startEntry.id)
+                }
             }
-            loadSubtitlesForEntry(startEntry)
-            lastPlayerError = null
-            controller.setMediaItems(mediaItems, startIndex, resumePos)
-            applySubtitleVisibility(controller, subtitlesEnabled)
-            controller.prepare()
-            controller.play()
-            syncStateFromPlayer(controller)
-            ensureAudioEffectsAttached()
         }
     }
 
@@ -335,12 +481,20 @@ class PlayerController(
             playPlaylist(listOf(entry), 0)
             return
         }
-        val maxCount = minOf(playlistEntries.size, controller.mediaItemCount)
-        val curIdx = controller.currentMediaItemIndex.takeIf { it in 0 until maxCount } ?: 0
-        val insertIdx = (curIdx + 1).coerceIn(0, maxCount)
-        playlistEntries.add(insertIdx, entry)
-        controller.addMediaItem(insertIdx, buildMediaItem(entry))
-        syncStateFromPlayer(controller)
+        scope.launch {
+            val mediaItem = buildMediaItem(entry)
+            val mc = mediaController ?: return@launch
+            if (mc.mediaItemCount == 0 || playlistEntries.isEmpty()) {
+                playPlaylist(listOf(entry), 0)
+                return@launch
+            }
+            val maxCount = minOf(playlistEntries.size, mc.mediaItemCount)
+            val curIdx = mc.currentMediaItemIndex.takeIf { it in 0 until maxCount } ?: 0
+            val insertIdx = (curIdx + 1).coerceIn(0, maxCount)
+            playlistEntries.add(insertIdx, entry)
+            mc.addMediaItem(insertIdx, mediaItem)
+            syncStateFromPlayer(mc)
+        }
     }
 
     fun enqueueToEnd(entry: MediaEntry) {
@@ -349,9 +503,17 @@ class PlayerController(
             playPlaylist(listOf(entry), 0)
             return
         }
-        playlistEntries.add(entry)
-        controller.addMediaItem(buildMediaItem(entry))
-        syncStateFromPlayer(controller)
+        scope.launch {
+            val mediaItem = buildMediaItem(entry)
+            val mc = mediaController ?: return@launch
+            if (mc.mediaItemCount == 0 || playlistEntries.isEmpty()) {
+                playPlaylist(listOf(entry), 0)
+                return@launch
+            }
+            playlistEntries.add(entry)
+            mc.addMediaItem(mediaItem)
+            syncStateFromPlayer(mc)
+        }
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
@@ -386,12 +548,18 @@ class PlayerController(
                     playlistEntries[index] = resolved
                     controller.replaceMediaItem(index, buildMediaItem(resolved))
                 }
+                flushPlayStats()
+                PlaybackService.activeService?.stopOutgoingCrossfade()
+                crossfadeIncomingEntryId = null
                 restoreFullVolume()
                 controller.seekTo(index, 0L)
                 controller.play()
                 syncStateFromPlayer(controller)
             }
         } else {
+            flushPlayStats()
+            PlaybackService.activeService?.stopOutgoingCrossfade()
+            crossfadeIncomingEntryId = null
             restoreFullVolume()
             controller.seekTo(index, 0L)
             controller.play()
@@ -412,32 +580,91 @@ class PlayerController(
         syncStateFromPlayer(controller)
     }
 
-    fun updateSettings(crossfadeSec: Int, waveEnabled: Boolean) {
+    fun updateSettings(
+        crossfadeSec: Int,
+        waveEnabled: Boolean,
+        normalizeVol: Boolean = normalizeVolumeEnabled,
+        widgetTheme: String = widgetThemeMode,
+    ) {
         crossfadeSecondsConfig = crossfadeSec.coerceIn(0, 8)
         autoMixWaveEnabled = waveEnabled
+        normalizeVolumeEnabled = normalizeVol
+        widgetThemeMode = widgetTheme
         if (crossfadeSecondsConfig == 0) restoreFullVolume()
+        applyLoudnessGain(effectiveLoudnessMb())
         mediaController?.let { syncStateFromPlayer(it) } ?: run {
             _state.value = _state.value.copy(
                 crossfadeSeconds = crossfadeSecondsConfig,
                 autoMixWave = autoMixWaveEnabled,
+                normalizeVolume = normalizeVolumeEnabled,
             )
+            pushWidgetUpdateIfNeeded(_positionMs.value)
+        }
+    }
+
+    fun setPotokMood(mood: String) {
+        activePotokMood = mood.trim()
+        _state.value = _state.value.copy(activePotokMood = activePotokMood)
+    }
+
+    fun launchPotokFlow(moodQuery: String = activePotokMood) {
+        activePotokMood = moodQuery.trim()
+        if (waveJob?.isActive == true) return
+        waveLoadingFlag = true
+        _state.value = _state.value.copy(waveLoading = true, activePotokMood = activePotokMood)
+        waveJob = scope.launch {
+            val seed = _state.value.currentEntry?.takeIf { it.isAudioOnly }
+            val fetched = runCatching {
+                when {
+                    potokFetcher != null -> potokFetcher.invoke(seed, activePotokMood, playedPotokIds.toSet())
+                    waveFetcher != null && seed != null -> waveFetcher.invoke(seed)
+                    else -> emptyList()
+                }
+            }.getOrDefault(emptyList())
+            waveLoadingFlag = false
+            if (fetched.isNotEmpty()) {
+                fetched.forEach { entry ->
+                    MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)?.let { playedPotokIds.add(it) }
+                }
+                playPlaylist(fetched, 0)
+            } else {
+                lastPlayerError = "Не удалось подобрать треки для Потока"
+                mediaController?.let { syncStateFromPlayer(it) } ?: run {
+                    _state.value = _state.value.copy(
+                        waveLoading = false,
+                        playerError = lastPlayerError,
+                    )
+                }
+            }
         }
     }
 
     fun requestMoreWaveTracks(autoAdvance: Boolean = false) {
-        val seed = _state.value.currentEntry ?: playlistEntries.lastOrNull() ?: return
-        val fetcher = waveFetcher ?: return
+        val seed = _state.value.currentEntry ?: playlistEntries.lastOrNull()
+        val hasFetcher = potokFetcher != null || (waveFetcher != null && seed != null)
+        if (!hasFetcher) return
         if (waveJob?.isActive == true) return
         waveLoadingFlag = true
         _state.value = _state.value.copy(waveLoading = true)
         waveJob = scope.launch {
-            val fetched = runCatching { fetcher.invoke(seed) }.getOrDefault(emptyList())
+            val fetched = runCatching {
+                if (potokFetcher != null) {
+                    potokFetcher.invoke(seed, activePotokMood, playedPotokIds.toSet())
+                } else if (waveFetcher != null && seed != null) {
+                    waveFetcher.invoke(seed)
+                } else {
+                    emptyList()
+                }
+            }.getOrDefault(emptyList())
             val existingIds = playlistEntries.map { it.id }.toMutableSet()
             val toAdd = fetched.filter { existingIds.add(it.id) }
+            toAdd.forEach { entry ->
+                MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)?.let { playedPotokIds.add(it) }
+            }
             val mc = mediaController
             if (toAdd.isNotEmpty() && mc != null) {
                 playlistEntries.addAll(toAdd)
-                mc.addMediaItems(toAdd.map(::buildMediaItem))
+                mc.addMediaItems(toAdd.map { buildMediaItem(it) })
                 if (autoAdvance && mc.hasNextMediaItem()) {
                     mc.seekToNextMediaItem()
                     mc.play()
@@ -480,28 +707,69 @@ class PlayerController(
 
     private fun restoreFullVolume() {
         fadeInJob?.cancel()
-        runCatching { PlaybackService.activeExoPlayer.value?.volume = 1.0f }
+        runCatching { PlaybackService.activeExoPlayer.value?.volume = if (isMutedFlag) 0f else 1.0f }
     }
+
+    private fun effectiveLoudnessMb(): Int =
+        (loudnessGainMb + if (normalizeVolumeEnabled) 550 else 0).coerceIn(0, 1500)
 
     private fun triggerFadeIn(fadeSec: Int) {
         fadeInJob?.cancel()
-        val halfMs = ((fadeSec.coerceIn(1, 8) * 1000L) / 2L).coerceAtLeast(300L)
+        val fadeMs = (fadeSec.coerceIn(1, 8) * 1000L).coerceAtLeast(400L)
         fadeInJob = scope.launch {
             val startAt = System.currentTimeMillis()
             while (isActive) {
-                val frac = ((System.currentTimeMillis() - startAt).toFloat() / halfMs.toFloat()).coerceIn(0f, 1f)
-                val vol = 0.08f + 0.92f * frac
-                runCatching { PlaybackService.activeExoPlayer.value?.volume = vol }
+                val frac = ((System.currentTimeMillis() - startAt).toFloat() / fadeMs.toFloat()).coerceIn(0f, 1f)
+                val targetVol = if (isMutedFlag) 0f else (0.08f + 0.92f * frac)
+                runCatching { PlaybackService.activeExoPlayer.value?.volume = targetVol }
                 if (frac >= 1f) break
-                delay(50L)
+                delay(40L)
+            }
+        }
+    }
+
+    fun toggleMute() {
+        isMutedFlag = !isMutedFlag
+        restoreFullVolume()
+        mediaController?.let { syncStateFromPlayer(it) } ?: run {
+            _state.value = _state.value.copy(isMuted = isMutedFlag)
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val controller = mediaController ?: return
+        controller.playbackParameters = PlaybackParameters(speed.coerceIn(0.5f, 2.5f))
+        syncStateFromPlayer(controller)
+    }
+
+    fun selectSubtitleFile(path: String) {
+        val entry = _state.value.currentEntry ?: return
+        selectedSubtitlePath = path
+        subtitlesEnabled = true
+        mediaController?.let { applySubtitleVisibility(it, true) }
+        subtitleLoadJob?.cancel()
+        subtitleLoadJob = scope.launch {
+            val cues = withContext(Dispatchers.IO) {
+                runCatching {
+                    val f = File(path)
+                    if (f.isFile) SubtitleParser.parse(f.readText(Charsets.UTF_8)) else emptyList()
+                }.getOrDefault(emptyList())
+            }
+            if (_state.value.currentEntry?.id == entry.id) {
+                currentSubtitleCues = cues
+                mediaController?.let { syncStateFromPlayer(it) } ?: run {
+                    _state.value = _state.value.copy(subtitleCues = cues, selectedSubtitlePath = path)
+                }
             }
         }
     }
 
     fun togglePlayPause() {
         val controller = mediaController ?: return
+        PlaybackService.activeService?.stopOutgoingCrossfade()
         restoreFullVolume()
         if (controller.isPlaying) {
+            flushPlayStats()
             persistCurrentPosition(controller)
             controller.pause()
         } else {
@@ -511,6 +779,7 @@ class PlayerController(
 
     fun seekTo(positionMs: Long) {
         val controller = mediaController ?: return
+        PlaybackService.activeService?.stopOutgoingCrossfade()
         restoreFullVolume()
         val clamped = positionMs.coerceAtLeast(0L)
         controller.seekTo(clamped)
@@ -521,6 +790,7 @@ class PlayerController(
 
     fun seekBy(deltaMs: Long) {
         val controller = mediaController ?: return
+        PlaybackService.activeService?.stopOutgoingCrossfade()
         restoreFullVolume()
         val maxDur = controller.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
         val target = (controller.currentPosition + deltaMs).coerceIn(0L, maxDur)
@@ -532,6 +802,9 @@ class PlayerController(
 
     fun skipNext() {
         val controller = mediaController ?: return
+        flushPlayStats()
+        PlaybackService.activeService?.stopOutgoingCrossfade()
+        crossfadeIncomingEntryId = null
         restoreFullVolume()
         if (controller.hasNextMediaItem()) {
             controller.seekToNextMediaItem()
@@ -542,9 +815,13 @@ class PlayerController(
 
     fun skipPrevious() {
         val controller = mediaController ?: return
+        PlaybackService.activeService?.stopOutgoingCrossfade()
+        crossfadeIncomingEntryId = null
+        restoreFullVolume()
         if (controller.currentPosition > 3000L || !controller.hasPreviousMediaItem()) {
             controller.seekTo(0L)
         } else {
+            flushPlayStats()
             controller.seekToPreviousMediaItem()
         }
     }
@@ -635,13 +912,16 @@ class PlayerController(
     fun setEqPreset(preset: EqPresetMode) {
         eqPreset = preset
         isCustomEq = false
+        customEqPresetId = null
         customBandLevelsMb.clear()
         applyEqualizerPreset(preset)
+        persistEqState()
         mediaController?.let { syncStateFromPlayer(it) } ?: run {
             val (bands, minMb, maxMb) = snapshotEqBands()
             _state.value = _state.value.copy(
                 eqPreset = preset,
                 isCustomEq = false,
+                customEqPresetId = null,
                 eqBands = bands,
                 eqBandMinMb = minMb,
                 eqBandMaxMb = maxMb,
@@ -649,13 +929,55 @@ class PlayerController(
         }
     }
 
-    fun setEqBandLevel(bandIndex: Int, levelMb: Int) {
+    fun applyCustomEqPreset(custom: CustomEqPreset) {
+        isCustomEq = true
+        customEqPresetId = custom.id
+        customBandLevelsMb.clear()
+        custom.bandsDb.forEachIndexed { idx, mb -> customBandLevelsMb[idx] = mb }
+        loudnessGainMb = custom.loudnessGainMb.coerceIn(0, 1500)
+        applyCustomBandsToEqualizer()
+        applyLoudnessGain(effectiveLoudnessMb())
+        persistEqState()
+        mediaController?.let { syncStateFromPlayer(it) } ?: run {
+            val (bands, minMb, maxMb) = snapshotEqBands()
+            _state.value = _state.value.copy(
+                isCustomEq = true,
+                customEqPresetId = custom.id,
+                eqBands = bands,
+                eqBandMinMb = minMb,
+                eqBandMaxMb = maxMb,
+                loudnessGainMb = loudnessGainMb,
+            )
+        }
+    }
+
+    fun saveCurrentEqAsCustom(name: String) {
+        val levels = snapshotEqBands().first.sortedBy { it.index }.map { it.levelMb }
+        scope.launch {
+            settingsRepository?.saveCustomEqPreset(name, levels, loudnessGainMb)
+        }
+    }
+
+    fun deleteCustomEqPreset(id: String) {
+        if (customEqPresetId == id) {
+            customEqPresetId = null
+            if (_state.value.customEqPresetId == id) {
+                _state.value = _state.value.copy(customEqPresetId = null)
+            }
+        }
+        scope.launch {
+            settingsRepository?.deleteCustomEqPreset(id)
+        }
+    }
+
+    fun setEqBandLevel(bandIndex: Int, levelMb: Int, persist: Boolean = true) {
         if (!isCustomEq) {
             snapshotEqBands().first.forEach { band ->
                 customBandLevelsMb.putIfAbsent(band.index, band.levelMb)
             }
             isCustomEq = true
         }
+        customEqPresetId = null
         val eq = equalizer
         val (minMb, maxMb) = if (eq != null) {
             runCatching { eq.bandLevelRange[0].toInt() to eq.bandLevelRange[1].toInt() }
@@ -671,10 +993,12 @@ class PlayerController(
                 eq.setBandLevel(bandIndex.toShort(), clamped.toShort())
             }
         }
+        if (persist) persistEqState()
         mediaController?.let { syncStateFromPlayer(it) } ?: run {
             val (bands, lo, hi) = snapshotEqBands()
             _state.value = _state.value.copy(
                 isCustomEq = true,
+                customEqPresetId = null,
                 eqBands = bands,
                 eqBandMinMb = lo,
                 eqBandMaxMb = hi,
@@ -682,10 +1006,27 @@ class PlayerController(
         }
     }
 
+    fun commitEqState() {
+        persistEqState()
+    }
+
     fun resetEqualizer() {
         loudnessGainMb = 0
-        applyLoudnessGain(0)
+        customEqPresetId = null
+        applyLoudnessGain(effectiveLoudnessMb())
         setEqPreset(EqPresetMode.NORMAL)
+    }
+
+    private fun persistEqState() {
+        val repo = settingsRepository ?: return
+        val levels = if (isCustomEq) {
+            snapshotEqBands().first.sortedBy { it.index }.map { it.levelMb }
+        } else {
+            emptyList()
+        }
+        scope.launch {
+            repo.setEqState(eqPreset.label, levels, loudnessGainMb)
+        }
     }
 
     fun clearPlayerError() {
@@ -695,23 +1036,29 @@ class PlayerController(
         }
     }
 
-    fun setLoudnessGainMb(gainMb: Int) {
+    fun setLoudnessGainMb(gainMb: Int, persist: Boolean = true) {
         loudnessGainMb = gainMb.coerceIn(0, 1500)
-        applyLoudnessGain(loudnessGainMb)
+        applyLoudnessGain(effectiveLoudnessMb())
+        if (persist) persistEqState()
         mediaController?.let { syncStateFromPlayer(it) } ?: run {
             _state.value = _state.value.copy(loudnessGainMb = loudnessGainMb)
         }
     }
 
     fun stopAndClear() {
+        flushPlayStats()
+        PlaybackService.activeService?.stopOutgoingCrossfade()
         sleepTickerJob?.cancel()
         sleepRemainingMs = null
         sleepAfterTrack = false
         subtitleLoadJob?.cancel()
         loadedSubtitleEntryId = null
         currentSubtitleCues = emptyList()
+        availableSubtitleFiles = emptyList()
+        selectedSubtitlePath = null
         lastPlayerError = null
         _positionMs.value = 0L
+        _visualizerBars.value = List(14) { 0.08f }
         val controller = mediaController ?: return
         persistCurrentPosition(controller)
         controller.stop()
@@ -721,10 +1068,14 @@ class PlayerController(
         _state.value = PlayerUiState(
             eqPreset = eqPreset,
             isCustomEq = isCustomEq,
+            customEqPresetId = customEqPresetId,
             eqBands = bands,
             eqBandMinMb = minMb,
             eqBandMaxMb = maxMb,
             loudnessGainMb = loudnessGainMb,
+            normalizeVolume = normalizeVolumeEnabled,
+            activePotokMood = activePotokMood,
+            isMuted = isMutedFlag,
         )
     }
 
@@ -758,8 +1109,9 @@ class PlayerController(
         }
         runCatching {
             loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
-                setTargetGain(loudnessGainMb)
-                enabled = loudnessGainMb > 0
+                val gain = effectiveLoudnessMb()
+                setTargetGain(gain)
+                enabled = gain > 0
             }
         }
         mediaController?.let { syncStateFromPlayer(it) }
@@ -845,36 +1197,89 @@ class PlayerController(
         boundAudioSessionId = 0
     }
 
+    private fun flushPlayStats() {
+        val entry = statTrackedEntry ?: return
+        val secs = statAccumulatedMs / 1000L
+        if (secs <= 0L && statPlayCounted) return
+        if (secs < 4L && !statPlayCounted) return
+        val repo = settingsRepository ?: return
+        val shouldCount = !statPlayCounted && secs >= 8L
+        if (shouldCount) statPlayCounted = true
+        statAccumulatedMs %= 1000L
+        val mediaKey = MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)
+            ?: entry.fileName.ifBlank { entry.id }
+        scope.launch {
+            repo.recordPlayStat(
+                mediaKey = mediaKey,
+                title = entry.title,
+                artist = entry.artist,
+                thumbnailUrl = entry.thumbnailUrl,
+                incrementPlayCount = shouldCount,
+                addSeconds = secs,
+            )
+        }
+    }
+
     private fun startPositionTicker() {
         if (positionTickerJob?.isActive == true) return
         positionTickerJob = scope.launch {
             var persistTickCounter = 0
+            var vizPhase = 0.0
             while (isActive) {
                 mediaController?.let { controller ->
                     if (controller.isPlaying) {
                         val pos = controller.currentPosition.coerceAtLeast(0L)
                         _positionMs.value = pos
+                        statAccumulatedMs += 120L
+                        if (statAccumulatedMs >= 10_000L) {
+                            flushPlayStats()
+                        }
+
                         val knownDur = controller.duration.takeIf { it > 0 } ?: 0L
                         if (knownDur != _state.value.durationMs && knownDur > 0L) {
                             _state.value = _state.value.copy(durationMs = knownDur)
                         }
                         val curEntry = _state.value.currentEntry
+                        if (curEntry?.isAudioOnly == true) {
+                            vizPhase += 0.34
+                            val boost = (effectiveLoudnessMb() / 1500f) * 0.25f
+                            _visualizerBars.value = List(14) { i ->
+                                val w = 0.5f + 0.5f * sin(vizPhase + i * 0.62 + (pos % 700L) * 0.002).toFloat()
+                                (0.18f + w * 0.68f + boost * ((i % 3) * 0.25f)).coerceIn(0.10f, 1.0f)
+                            }
+                        } else {
+                            _visualizerBars.value = List(14) { 0.08f }
+                        }
+
                         if (knownDur > 0L && curEntry?.isAudioOnly == true) {
                             val rem = knownDur - pos
                             if (crossfadeSecondsConfig > 0 &&
+                                !sleepAfterTrack &&
                                 controller.repeatMode != Player.REPEAT_MODE_ONE &&
                                 controller.hasNextMediaItem()
                             ) {
-                                val halfMs = ((crossfadeSecondsConfig.coerceIn(1, 8) * 1000L) / 2L).coerceAtLeast(300L)
-                                if (rem in 60L..halfMs) {
-                                    val vol = (rem.toFloat() / halfMs.toFloat()).coerceIn(0.08f, 1f)
-                                    runCatching { PlaybackService.activeExoPlayer.value?.volume = vol }
+                                val fadeMs = crossfadeSecondsConfig.coerceIn(1, 8) * 1000L
+                                if (!curEntry.isRemoteStream &&
+                                    crossfadeTriggeredForEntryId != curEntry.id &&
+                                    rem in 250L..fadeMs
+                                ) {
+                                    crossfadeTriggeredForEntryId = curEntry.id
+                                    crossfadeIncomingEntryId = playlistEntries
+                                        .getOrNull(controller.nextMediaItemIndex)?.id
+                                    PlaybackService.activeService?.startOutgoingCrossfade(curEntry, pos, fadeMs)
+                                    controller.seekToNextMediaItem()
+                                } else if (curEntry.isRemoteStream) {
+                                    val halfMs = (fadeMs / 2L).coerceAtLeast(300L)
+                                    if (rem in 60L..halfMs) {
+                                        val vol = (rem.toFloat() / halfMs.toFloat()).coerceIn(0.08f, 1f)
+                                        runCatching { PlaybackService.activeExoPlayer.value?.volume = if (isMutedFlag) 0f else vol }
+                                    }
                                 }
                             }
-                            if (rem in 500L..8_000L &&
+                            if (rem in 500L..22_000L &&
                                 autoMixWaveEnabled &&
-                                controller.repeatMode == Player.REPEAT_MODE_OFF &&
-                                !controller.hasNextMediaItem() &&
+                                controller.repeatMode != Player.REPEAT_MODE_ONE &&
+                                (!controller.hasNextMediaItem() || (controller.shuffleModeEnabled && playlistEntries.size <= controller.currentMediaItemIndex + 1)) &&
                                 wavePrefetchedEntryId != curEntry.id
                             ) {
                                 wavePrefetchedEntryId = curEntry.id
@@ -885,9 +1290,11 @@ class PlayerController(
                         if (persistTickCounter % 5 == 0) {
                             pushWidgetUpdateIfNeeded(pos)
                         }
-                        if (persistTickCounter % 16 == 0) {
+                        if (persistTickCounter % 125 == 0) {
                             persistCurrentPosition(controller, pos)
                         }
+                    } else if (_visualizerBars.value.any { it > 0.10f }) {
+                        _visualizerBars.value = List(14) { 0.08f }
                     }
                 }
                 delay(120L)
@@ -992,21 +1399,39 @@ class PlayerController(
         }
 
         val path = entry.subtitlePath
+        availableSubtitleFiles = if (path.isNullOrBlank()) emptyList() else listOf(path)
+        selectedSubtitlePath = path
         if (path.isNullOrBlank()) {
             currentSubtitleCues = emptyList()
-            _state.value = _state.value.copy(subtitleCues = emptyList())
+            _state.value = _state.value.copy(
+                subtitleCues = emptyList(),
+                availableSubtitleFiles = emptyList(),
+                selectedSubtitlePath = null,
+            )
             return
         }
         subtitleLoadJob = scope.launch {
-            val cues = withContext(Dispatchers.IO) {
-                runCatching {
-                    val file = File(path)
-                    if (file.isFile) SubtitleParser.parse(file.readText(Charsets.UTF_8)) else emptyList()
+            val (allSubs, cues) = withContext(Dispatchers.IO) {
+                val f = File(path)
+                val subsRoot = f.parentFile
+                val matching = subsRoot?.listFiles()?.filter {
+                    it.isFile && (it.extension.equals("srt", true) || it.extension.equals("vtt", true)) &&
+                        (it.absolutePath == f.absolutePath || it.nameWithoutExtension.startsWith(entry.id))
+                }?.map { it.absolutePath }.orEmpty()
+                val subList = (listOf(path) + matching).distinct()
+                val parsed = runCatching {
+                    if (f.isFile) SubtitleParser.parse(f.readText(Charsets.UTF_8)) else emptyList()
                 }.getOrDefault(emptyList())
+                subList to parsed
             }
             if (loadedSubtitleEntryId == entry.id) {
+                availableSubtitleFiles = allSubs
                 currentSubtitleCues = cues
-                _state.value = _state.value.copy(subtitleCues = cues)
+                _state.value = _state.value.copy(
+                    subtitleCues = cues,
+                    availableSubtitleFiles = allSubs,
+                    selectedSubtitlePath = selectedSubtitlePath,
+                )
             }
         }
     }
@@ -1072,8 +1497,9 @@ class PlayerController(
             loadSubtitlesForEntry(entry)
         }
 
-        var subsAvailable = (entry?.isRemoteStream != true &&
-            entry?.subtitlePath?.let { File(it).exists() } == true) || currentSubtitleCues.isNotEmpty()
+        var subsAvailable = (entry?.isRemoteStream != true && !entry?.subtitlePath.isNullOrBlank()) ||
+            availableSubtitleFiles.isNotEmpty() ||
+            currentSubtitleCues.isNotEmpty()
         val audioTracks = mutableListOf<InternalAudioTrack>()
         player.currentTracks.groups.forEachIndexed { gIdx, group ->
             if (group.type == C.TRACK_TYPE_TEXT) {
@@ -1138,6 +1564,12 @@ class PlayerController(
             crossfadeSeconds = crossfadeSecondsConfig,
             autoMixWave = autoMixWaveEnabled,
             waveLoading = waveLoadingFlag,
+            isMuted = isMutedFlag,
+            normalizeVolume = normalizeVolumeEnabled,
+            activePotokMood = activePotokMood,
+            customEqPresetId = customEqPresetId,
+            availableSubtitleFiles = availableSubtitleFiles,
+            selectedSubtitlePath = selectedSubtitlePath,
         )
         pushWidgetUpdateIfNeeded(pos)
     }
@@ -1151,11 +1583,34 @@ class PlayerController(
             val idx = SubtitleParser.findActiveCueIndex(st.subtitleCues, posMs)
             if (idx in st.subtitleCues.indices) st.subtitleCues[idx].text else ""
         } else ""
-        if (title != lastWidgetTitle || activeLine != lastWidgetLyric || st.isPlaying != lastWidgetPlaying) {
+        val thumb = cur?.thumbnailUrl
+        if (title != lastWidgetTitle ||
+            activeLine != lastWidgetLyric ||
+            st.isPlaying != lastWidgetPlaying ||
+            thumb != lastWidgetThumb ||
+            widgetThemeMode != lastWidgetTheme
+        ) {
             lastWidgetTitle = title
             lastWidgetLyric = activeLine
             lastWidgetPlaying = st.isPlaying
-            MusicPlayerWidgetProvider.updateAllWidgets(context, title, artist, activeLine, st.isPlaying)
+            lastWidgetThumb = thumb
+            lastWidgetTheme = widgetThemeMode
+            val filePathSnapshot = cur?.filePath
+            val themeSnapshot = widgetThemeMode
+            val playingSnapshot = st.isPlaying
+            widgetUpdateJob?.cancel()
+            widgetUpdateJob = scope.launch(Dispatchers.IO) {
+                MusicPlayerWidgetProvider.updateAllWidgets(
+                    context = context,
+                    title = title,
+                    artist = artist,
+                    activeLyric = activeLine,
+                    isPlaying = playingSnapshot,
+                    thumbnailUrl = thumb,
+                    filePath = filePathSnapshot,
+                    widgetTheme = themeSnapshot,
+                )
+            }
         }
     }
 

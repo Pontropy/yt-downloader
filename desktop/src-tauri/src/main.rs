@@ -113,11 +113,17 @@ fn main() {
             state::refresh_libraries,
             state::toggle_music_favorite,
             state::create_playlist,
+            state::rename_playlist,
+            state::reorder_playlist_track,
+            state::toggle_online_favorite,
+            state::toggle_online_track_in_playlist,
             state::delete_playlist,
             state::toggle_track_in_playlist,
             state::edit_track_tags,
             state::delete_library_file,
             state::save_eq_state,
+            state::save_custom_eq_preset,
+            state::delete_custom_eq_preset,
             state::check_github_updates,
             state::download_github_update,
             state::apply_downloaded_update,
@@ -132,12 +138,21 @@ fn main() {
             state::export_profile_backup,
             state::import_profile_backup,
             state::start_lan_sync,
+            state::start_lan_sync_selective,
             state::stop_lan_sync,
             state::fetch_radio_tracks,
             state::reorganize_music_library_cmd,
             state::probe_phone_lan_sync,
             state::pull_phone_lan_sync,
             state::set_compact_mini_mode,
+            state::pick_image_file,
+            state::pick_m3u_file,
+            state::export_m3u_playlist_cmd,
+            state::import_m3u_playlist_cmd,
+            state::record_play_stat,
+            state::clear_play_stats,
+            state::save_video_position,
+            state::test_network_proxy,
         ])
         .run(tauri::generate_context!())
         .expect("error while running YT Downloader");
@@ -191,6 +206,150 @@ mod tests {
             missing_from_state_js.is_empty(),
             "JS invokes missing #[tauri::command] in state.rs: {:?}",
             missing_from_state_js
+        );
+    }
+
+    #[test]
+    fn all_frontend_el_ids_exist_in_html_and_command_args_match_rust_signatures() {
+        let html = include_str!("../../ui/index.html");
+        let js = include_str!("../../ui/app.js");
+        let state_rs = include_str!("state.rs");
+
+        // 1. Verify every static el("...") lookup in app.js exists in index.html
+        let mut html_ids = std::collections::HashSet::new();
+        for pat in ["id=\"", "id='"] {
+            let quote = pat.chars().last().unwrap();
+            let mut rest = html;
+            while let Some(pos) = rest.find(pat) {
+                rest = &rest[pos + pat.len()..];
+                if let Some(end) = rest.find(quote) {
+                    html_ids.insert(rest[..end].to_string());
+                    rest = &rest[end + 1..];
+                }
+            }
+        }
+        let mut missing_el_ids = Vec::new();
+        for needle in ["el(\"", "el('"] {
+            let quote = needle.chars().last().unwrap();
+            let mut rest = js;
+            while let Some(pos) = rest.find(needle) {
+                rest = &rest[pos + needle.len()..];
+                if let Some(end) = rest.find(quote) {
+                    let id = &rest[..end];
+                    if !html_ids.contains(id) {
+                        missing_el_ids.push(id.to_string());
+                    }
+                    rest = &rest[end + 1..];
+                }
+            }
+        }
+        missing_el_ids.sort();
+        missing_el_ids.dedup();
+        assert!(
+            missing_el_ids.is_empty(),
+            "app.js references el(...) IDs missing from index.html: {:?}",
+            missing_el_ids
+        );
+
+        // 2. Parse #[tauri::command] parameters in state.rs (snake_case -> camelCase)
+        let mut rust_params: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        let mut cursor = state_rs;
+        while let Some(attr_pos) = cursor.find("#[tauri::command]") {
+            cursor = &cursor[attr_pos + "#[tauri::command]".len()..];
+            let Some(fn_pos) = cursor.find("fn ") else {
+                break;
+            };
+            let after_fn = &cursor[fn_pos + 3..];
+            let Some(open_paren) = after_fn.find('(') else {
+                continue;
+            };
+            let cmd_name = after_fn[..open_paren].trim().to_string();
+            let args_src = &after_fn[open_paren + 1..];
+            let Some(close_paren) = args_src.find(')') else {
+                continue;
+            };
+            let raw_params = &args_src[..close_paren];
+            let mut params_split = Vec::new();
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (idx, ch) in raw_params.char_indices() {
+                match ch {
+                    '<' | '(' | '[' => depth += 1,
+                    '>' | ')' | ']' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        params_split.push(raw_params[start..idx].trim());
+                        start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if start < raw_params.len() {
+                params_split.push(raw_params[start..].trim());
+            }
+            let mut camel_set = std::collections::HashSet::new();
+            for item in params_split {
+                if item.is_empty() || item.contains("State<") || item.contains("AppHandle") || item.contains("Window") {
+                    continue;
+                }
+                if let Some((pname, _)) = item.split_once(':') {
+                    let clean = pname.trim().trim_start_matches('_');
+                    let mut camel = String::new();
+                    for (idx, part) in clean.split('_').filter(|s| !s.is_empty()).enumerate() {
+                        if idx == 0 {
+                            camel.push_str(part);
+                        } else {
+                            let mut chars = part.chars();
+                            if let Some(first) = chars.next() {
+                                camel.extend(first.to_uppercase());
+                                camel.push_str(chars.as_str());
+                            }
+                        }
+                    }
+                    if !camel.is_empty() {
+                        camel_set.insert(camel);
+                    }
+                }
+            }
+            rust_params.insert(cmd_name, camel_set);
+        }
+
+        // 3. Check single-line call("cmd", { key: val }) objects in app.js
+        let mut arg_mismatches = Vec::new();
+        for prefix in ["call(\"", "invoke(\""] {
+            let mut rest = js;
+            while let Some(pos) = rest.find(prefix) {
+                rest = &rest[pos + prefix.len()..];
+                let Some(q_end) = rest.find('"') else {
+                    break;
+                };
+                let cmd = &rest[..q_end];
+                let after_cmd = &rest[q_end + 1..];
+                if after_cmd.starts_with(", {") {
+                    let body_start = &after_cmd[3..];
+                    if let Some(nl_or_close) = body_start.find(['\n', '}']) {
+                        if body_start.as_bytes()[nl_or_close] == b'}' {
+                            let inner = &body_start[..nl_or_close];
+                            if !inner.contains('{') && !inner.contains('[') {
+                                if let Some(expected) = rust_params.get(cmd) {
+                                    for kv in inner.split(',') {
+                                        let k = kv.split(':').next().unwrap_or("").trim();
+                                        if !k.is_empty() && !expected.contains(k) {
+                                            arg_mismatches.push(format!("{cmd}.{k}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                rest = after_cmd;
+            }
+        }
+        assert!(
+            arg_mismatches.is_empty(),
+            "JS invoke payload keys mismatch state.rs #[tauri::command] params: {:?}",
+            arg_mismatches
         );
     }
 }

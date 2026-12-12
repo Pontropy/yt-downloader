@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::downloader::append_net_and_runtime_args;
-use crate::presets::build_http_client;
+use crate::presets::{build_http_client, parse_netscape_cookies_header};
 use crate::runtime_bundle::{configure_hidden_tokio_command, find_ytdlp_bin};
 
 pub const DEFAULT_DESKTOP_REPO_SLUG: &str = "Pontropy/yt-downloader";
@@ -683,10 +683,11 @@ async fn post_innertube(endpoint: &str, payload: Value, proxy_setting: &str) -> 
     resp.text().await.map_err(|e| e.to_string())
 }
 
-pub async fn post_ytmusic_innertube(
+pub async fn post_ytmusic_innertube_with_cookies(
     endpoint: &str,
     payload: Value,
     proxy_setting: &str,
+    cookies_file: Option<&str>,
 ) -> Result<String, String> {
     let client = build_http_client(proxy_setting, 12)?;
     let mut body = payload;
@@ -699,17 +700,26 @@ pub async fn post_ytmusic_innertube(
         }
     });
     let url = format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
+    let cookie_hdr = parse_netscape_cookies_header(cookies_file).unwrap_or_else(|| "SOCS=CAI".into());
     let resp = client
         .post(&url)
         .header("User-Agent", YOUTUBE_WEB_UA)
         .header("Origin", "https://music.youtube.com")
         .header("Referer", "https://music.youtube.com/")
-        .header("Cookie", "SOCS=CAI")
+        .header("Cookie", cookie_hdr)
         .json(&body)
         .send()
         .await
         .map_err(|e| format!("YouTube Music API error: {e}"))?;
     resp.text().await.map_err(|e| e.to_string())
+}
+
+pub async fn post_ytmusic_innertube(
+    endpoint: &str,
+    payload: Value,
+    proxy_setting: &str,
+) -> Result<String, String> {
+    post_ytmusic_innertube_with_cookies(endpoint, payload, proxy_setting, None).await
 }
 
 pub async fn search_youtube_videos(query: &str, proxy_setting: &str) -> Result<YoutubeSearchPage, String> {
@@ -751,11 +761,12 @@ pub async fn search_ytmusic(
         "query": query,
         "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"
     });
+    let cookie_hdr = parse_netscape_cookies_header(cookies_file).unwrap_or_else(|| "SOCS=CAI".into());
     if let Ok(resp) = client
         .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
         .header("User-Agent", YOUTUBE_WEB_UA)
         .header("Origin", "https://music.youtube.com")
-        .header("Cookie", "SOCS=CAI")
+        .header("Cookie", cookie_hdr)
         .json(&body)
         .send()
         .await
@@ -782,7 +793,10 @@ pub async fn search_ytmusic(
     let mut cmd = tokio::process::Command::new(&bin);
     configure_hidden_tokio_command(&mut cmd);
     cmd.args(&args);
-    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output())
+        .await
+        .map_err(|_| "Таймаут поиска yt-dlp".to_string())?
+        .map_err(|e| e.to_string())?;
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     let mut results = Vec::new();
     if let Some(entries) = val.get("entries").and_then(|e| e.as_array()) {
@@ -922,7 +936,7 @@ pub fn parse_ytmusic_radio_payload(
             duration_seconds: dur_sec,
             duration_label: format_duration_seconds(dur_sec),
             thumbnail_url: thumb,
-            view_count_text: "Авто-волна".into(),
+            view_count_text: "Поток (Beta)".into(),
             published_ago: String::new(),
             is_music: true,
             source: "ytmusic".into(),
@@ -935,16 +949,102 @@ pub fn parse_ytmusic_radio_payload(
     out
 }
 
-pub async fn fetch_ytmusic_radio(
+fn strip_potok_noise(raw: &str) -> String {
+    static BRACKET_RE: OnceLock<Regex> = OnceLock::new();
+    let re = BRACKET_RE.get_or_init(|| {
+        Regex::new(r"(?i)\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|lyrics?|visualizer|hd|4k|hq|explicit|feat\.?[^)\]]*)[\)\]]").unwrap()
+    });
+    re.replace_all(raw, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn clean_potok_seed_query(artist: &str, title: &str) -> String {
+    let a_low = artist.trim().to_lowercase();
+    let junk_artist = matches!(
+        a_low.as_str(),
+        "" | "локальная медиатека"
+            | "неизвестный исполнитель"
+            | "unknown artist"
+            | "youtube"
+            | "youtube music"
+            | "soundcloud"
+            | "spotify"
+            | "поток"
+            | "авто-волна"
+    );
+    let clean_title = strip_potok_noise(title);
+    let clean_artist = if junk_artist {
+        String::new()
+    } else {
+        strip_potok_noise(artist)
+    };
+    format!("{clean_artist} {clean_title}").trim().to_string()
+}
+
+pub fn pick_best_potok_seed_candidate<'a>(
+    candidates: &'a [SearchResultEntry],
+    target_artist: &str,
+    target_title: &str,
+    target_dur_secs: u64,
+) -> Option<&'a SearchResultEntry> {
+    let clean_a = strip_potok_noise(target_artist).to_lowercase();
+    let clean_t = strip_potok_noise(target_title).to_lowercase();
+    let title_words: Vec<&str> = clean_t.split_whitespace().filter(|w| w.len() >= 2).collect();
+    let artist_words: Vec<&str> = clean_a
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2 && *w != "локальная" && *w != "медиатека")
+        .collect();
+
+    candidates.iter().max_by_key(|cand| {
+        let ct = cand.title.to_lowercase();
+        let ca = cand.artist.to_lowercase();
+        let mut score: i64 = 0;
+        for w in &title_words {
+            if ct.contains(w) {
+                score += 18;
+            }
+        }
+        for w in &artist_words {
+            if ca.contains(w) || ct.contains(w) {
+                score += 22;
+            }
+        }
+        if ct == clean_t {
+            score += 25;
+        }
+        if ct.contains("cover") && !clean_t.contains("cover") {
+            score -= 20;
+        }
+        if ct.contains("remix") && !clean_t.contains("remix") {
+            score -= 12;
+        }
+        if target_dur_secs > 0 && cand.duration_seconds > 0 {
+            let diff = target_dur_secs.abs_diff(cand.duration_seconds);
+            if diff <= 8 {
+                score += 30;
+            } else if diff <= 20 {
+                score += 10;
+            } else if diff > 45 {
+                score -= 25;
+            }
+        }
+        score
+    })
+}
+
+pub async fn fetch_ytmusic_radio_with_cookies(
     video_id: &str,
     proxy_setting: &str,
+    cookies_file: Option<&str>,
 ) -> Result<Vec<SearchResultEntry>, String> {
     let clean_id = extract_youtube_video_id(video_id)
         .unwrap_or_else(|| video_id.trim().to_string());
     if clean_id.is_empty() {
-        return Err("Не удалось определить ID трека для авто-волны.".into());
+        return Err("Не удалось определить ID трека для Потока.".into());
     }
-    let radio_raw = post_ytmusic_innertube(
+    let radio_raw = post_ytmusic_innertube_with_cookies(
         "next",
         json!({
             "videoId": clean_id,
@@ -952,22 +1052,32 @@ pub async fn fetch_ytmusic_radio(
             "isAudioOnly": true
         }),
         proxy_setting,
+        cookies_file,
     )
     .await?;
-    let mut tracks = parse_ytmusic_radio_payload(&radio_raw, &clean_id, 20);
+    let mut tracks = parse_ytmusic_radio_payload(&radio_raw, &clean_id, 24);
     if tracks.is_empty() {
-        let fallback_raw = post_ytmusic_innertube(
+        let fallback_raw = post_ytmusic_innertube_with_cookies(
             "next",
             json!({
                 "videoId": clean_id,
                 "isAudioOnly": true
             }),
             proxy_setting,
+            cookies_file,
         )
         .await?;
-        tracks = parse_ytmusic_radio_payload(&fallback_raw, &clean_id, 20);
+        tracks = parse_ytmusic_radio_payload(&fallback_raw, &clean_id, 24);
     }
     Ok(tracks)
+}
+
+#[allow(dead_code)]
+pub async fn fetch_ytmusic_radio(
+    video_id: &str,
+    proxy_setting: &str,
+) -> Result<Vec<SearchResultEntry>, String> {
+    fetch_ytmusic_radio_with_cookies(video_id, proxy_setting, None).await
 }
 
 pub async fn fetch_channel_profile(channel: &ChannelSearchEntry, proxy_setting: &str) -> Result<ChannelProfile, String> {
@@ -1106,27 +1216,41 @@ pub fn parse_direct_stream_bundle(raw_json: &str, is_audio_only: bool) -> Option
     None
 }
 
-pub async fn resolve_online_streams(
+pub async fn resolve_online_streams_with_options(
     url: &str,
     is_audio_only: bool,
+    max_video_height: Option<u32>,
     proxy_setting: &str,
     cookies_browser: &str,
     cookies_file: Option<&str>,
+    po_token: Option<&str>,
 ) -> Result<ResolvedStreamBundle, String> {
     let bin = find_ytdlp_bin();
     let fmt_selector = if is_audio_only {
-        "bestaudio[ext=m4a]/bestaudio/best"
+        "bestaudio[ext=m4a]/bestaudio/best".to_string()
+    } else if let Some(h) = max_video_height.filter(|h| *h > 0 && *h < 4320) {
+        format!(
+            "bestvideo[height<={h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={h}][vcodec!*=av01]+bestaudio/best[height<={h}]/best"
+        )
     } else {
-        "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080][vcodec!*=av01]+bestaudio/best[height<=1080]/best"
+        "bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[vcodec!*=av01]+bestaudio/best".to_string()
     };
     let mut args = vec![
         "--dump-single-json".into(),
         "--no-playlist".into(),
         "--no-warnings".into(),
         "-f".into(),
-        fmt_selector.into(),
+        fmt_selector,
     ];
     append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
+    if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let formatted = if pot.contains(':') || pot.contains('+') {
+            pot.to_string()
+        } else {
+            format!("web.gvs+{pot}")
+        };
+        args.extend(["--extractor-args".into(), format!("youtube:po_token={formatted}")]);
+    }
     args.push(url.to_string());
 
     let mut cmd = tokio::process::Command::new(&bin);
@@ -1143,6 +1267,38 @@ pub async fn resolve_online_streams(
     let raw = String::from_utf8_lossy(&out.stdout);
     parse_direct_stream_bundle(&raw, is_audio_only)
         .ok_or_else(|| "Не найден совместимый поток для воспроизведения.".to_string())
+}
+
+pub async fn resolve_online_streams(
+    url: &str,
+    is_audio_only: bool,
+    proxy_setting: &str,
+    cookies_browser: &str,
+    cookies_file: Option<&str>,
+) -> Result<ResolvedStreamBundle, String> {
+    resolve_online_streams_with_options(
+        url,
+        is_audio_only,
+        if is_audio_only { None } else { Some(1080) },
+        proxy_setting,
+        cookies_browser,
+        cookies_file,
+        None,
+    )
+    .await
+}
+
+pub async fn test_network_proxy_connection(proxy_setting: &str) -> Result<String, String> {
+    let client = build_http_client(proxy_setting, 8)?;
+    let started = std::time::Instant::now();
+    let resp = client
+        .get("https://music.youtube.com/generate_204")
+        .header("User-Agent", YOUTUBE_WEB_UA)
+        .send()
+        .await
+        .map_err(|e| format!("Нет связи с YouTube Music: {e}"))?;
+    let ms = started.elapsed().as_millis();
+    Ok(format!("Соединение с YouTube Music ОК (HTTP {}, {ms} мс)", resp.status().as_u16()))
 }
 
 pub fn parse_semver(raw: &str) -> (u64, u64, u64, bool, String) {
@@ -1332,6 +1488,28 @@ mod tests {
         assert!(!is_remote_newer("1.0.1", &ext_v101));
     }
 
+    #[test]
+    fn extract_platform_release_version_separates_desktop_and_android_v130() {
+        let ext = extract_platform_release_version(
+            "Desktop",
+            "v1.3.0",
+            "YT Downloader — Desktop v1.3.0 & Android v0.7.0",
+            "Поток (Beta) + cover sync",
+        );
+        assert_eq!(ext, "v1.3.0");
+        assert!(is_remote_newer("1.2.0", &ext));
+        assert!(!is_remote_newer("1.3.0", &ext));
+        assert!(!is_remote_newer("1.4.0", &ext));
+
+        let from_body = extract_platform_release_version(
+            "Desktop",
+            "v1.3.0",
+            "Android v0.7.0 release",
+            "Windows build: Desktop v1.3.2",
+        );
+        assert_eq!(from_body, "v1.3.2");
+    }
+
     #[tokio::test]
     #[ignore = "requires live internet access"]
     async fn live_github_updater_smoke() {
@@ -1406,6 +1584,46 @@ mod tests {
         assert_eq!(out[0].artist, "Artist B");
         assert_eq!(out[0].album, "Night LP");
         assert_eq!(out[0].duration_seconds, 192);
+    }
+
+    #[test]
+    fn cleans_potok_junk_artist_and_picks_best_scored_candidate() {
+        assert_eq!(clean_potok_seed_query("Локальная медиатека", "Night Drive (Official Video)"), "Night Drive");
+        assert_eq!(clean_potok_seed_query("Daft Punk", "Get Lucky [Lyrics]"), "Daft Punk Get Lucky");
+        let list = vec![
+            SearchResultEntry {
+                id: "1".into(),
+                url: "https://music.youtube.com/watch?v=1".into(),
+                title: "Track (Remix Edition)".into(),
+                artist: "Other".into(),
+                album: String::new(),
+                duration_seconds: 300,
+                duration_label: String::new(),
+                thumbnail_url: None,
+                view_count_text: String::new(),
+                published_ago: String::new(),
+                is_music: true,
+                source: "ytmusic".into(),
+                stream_hint: None,
+            },
+            SearchResultEntry {
+                id: "2".into(),
+                url: "https://music.youtube.com/watch?v=2".into(),
+                title: "Midnight City".into(),
+                artist: "M83".into(),
+                album: String::new(),
+                duration_seconds: 243,
+                duration_label: String::new(),
+                thumbnail_url: None,
+                view_count_text: String::new(),
+                published_ago: String::new(),
+                is_music: true,
+                source: "ytmusic".into(),
+                stream_hint: None,
+            },
+        ];
+        let best = pick_best_potok_seed_candidate(&list, "M83", "Midnight City", 240).unwrap();
+        assert_eq!(best.id, "2");
     }
 
     #[tokio::test]

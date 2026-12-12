@@ -1,6 +1,7 @@
 package com.pontropy.ytplayer.data
 
 import android.content.Context
+import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -36,6 +37,12 @@ data class LanTrackManifestItem(
     val lrcPath: String? = null,
     @SerialName("cover_path")
     val coverPath: String? = null,
+    val genre: String = "",
+    val year: String = "",
+    @SerialName("track_number")
+    val trackNumber: String = "",
+    @SerialName("is_video")
+    val isVideo: Boolean = false,
 )
 
 @Serializable
@@ -71,11 +78,21 @@ data class LanSyncImportReport(
     val lyricsImported: Int,
     val playlistsUpdated: Int,
     val subscriptionsAdded: Int,
+    val coversImported: Int = 0,
 )
 
 object LanSyncClient {
 
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+    }
+
+    private fun buildTokenUrl(baseUrl: String, relPath: String, token: String): String {
+        val cleanPath = if (relPath.startsWith('/')) relPath else "/$relPath"
+        val sep = if ('?' in cleanPath) '&' else '?'
+        return "$baseUrl$cleanPath${sep}token=${URLEncoder.encode(token, "UTF-8")}"
+    }
 
     fun parseTarget(rawInput: String, fallbackPin: String = ""): ParsedLanTarget? {
         val cleaned = rawInput.trim()
@@ -151,30 +168,75 @@ object LanSyncClient {
         runCatching {
             val stageDir = File(context.cacheDir, "lan_sync_${System.currentTimeMillis()}").apply { mkdirs() }
             try {
-                val existingFiles = libraryRepository.entries.value
-                    .map { it.fileName.lowercase(Locale.ROOT) }
-                    .toMutableSet()
+                runCatching {
+                    val parsedUri = URI(target.baseUrl)
+                    val hostIp = parsedUri.host
+                    val port = parsedUri.port
+                    if (!hostIp.isNullOrBlank() && port > 0) {
+                        settingsRepository.upsertSavedLanPeer(hostIp, port, manifest.hostName)
+                    }
+                }
+
+                val entriesByLowerName = libraryRepository.entries.value
+                    .associateBy { it.fileName.lowercase(Locale.ROOT) }
+                    .toMutableMap()
 
                 val tracksToDownload = manifest.tracks.filter { it.index in selectedIndices }
                 var importedCount = 0
                 var skippedCount = 0
                 var lyricsCount = 0
+                var coversCount = 0
 
                 tracksToDownload.forEachIndexed { i, tr ->
                     onProgress(i + 1, tracksToDownload.size.coerceAtLeast(1), tr.title)
-                    if (tr.filename.lowercase(Locale.ROOT) in existingFiles) {
+                    val lowerName = tr.filename.lowercase(Locale.ROOT)
+                    val existing = entriesByLowerName[lowerName]
+                    if (existing != null) {
+                        // Backfill missing .lrc and cover on existing tracks!
+                        val existingAudio = File(existing.filePath)
+                        if (tr.hasLrc && !tr.lrcPath.isNullOrBlank() &&
+                            (existing.lyricsPath.isNullOrBlank() || !File(existing.lyricsPath).isFile)
+                        ) {
+                            val lrcUrl = buildTokenUrl(target.baseUrl, tr.lrcPath, target.token)
+                            val destLrc = LyricsClient.lrcSidecarForAudio(existingAudio)
+                            if (runCatching { downloadToFile(lrcUrl, destLrc) }.isSuccess && destLrc.length() > 0L) {
+                                libraryRepository.attachLyricsFile(existing.id, destLrc.absolutePath)
+                                lyricsCount++
+                            }
+                        }
+                        val hasExistingThumb = !existing.thumbnailUrl.isNullOrBlank() &&
+                            (!existing.thumbnailUrl.startsWith("file://") ||
+                                runCatching { Uri.parse(existing.thumbnailUrl).path?.let(::File)?.isFile == true }.getOrDefault(false))
+                        if (!hasExistingThumb && tr.hasCover && !tr.coverPath.isNullOrBlank()) {
+                            val coverUrl = buildTokenUrl(target.baseUrl, tr.coverPath, target.token)
+                            val candCover = File(stageDir, "cover_${tr.index}.jpg")
+                            if (runCatching { downloadToFile(coverUrl, candCover) }.isSuccess && candCover.length() > 256L) {
+                                if (libraryRepository.attachCoverToEntry(existing.id, candCover, retagAudio = existing.isAudioOnly)) {
+                                    coversCount++
+                                }
+                            }
+                        }
                         skippedCount++
                         return@forEachIndexed
                     }
 
-                    val safeName = tr.filename.replace(Regex("""[\\/:*?"<>|]+"""), "_").ifBlank { "track_${tr.index}.mp3" }
-                    val stagedAudio = File(stageDir, safeName)
-                    val dlUrl = "${target.baseUrl}${tr.downloadPath}?token=${URLEncoder.encode(target.token, "UTF-8")}"
+                    val leafName = File(tr.filename.replace('\\', '/')).name
+                        .replace(Regex("""[\\/:*?"<>|]+"""), "_")
+                        .trim('.', ' ')
+                    val safeName = if (leafName.isBlank() || leafName == "." || leafName == "..") {
+                        "track_${tr.index}.mp3"
+                    } else {
+                        leafName
+                    }
+                    val stagedAudio = File(stageDir, safeName).also { f ->
+                        check(f.canonicalPath.startsWith(stageDir.canonicalPath)) { "Unsafe filename" }
+                    }
+                    val dlUrl = buildTokenUrl(target.baseUrl, tr.downloadPath, target.token)
                     downloadToFile(dlUrl, stagedAudio)
 
                     var stagedLrc: File? = null
                     if (tr.hasLrc && !tr.lrcPath.isNullOrBlank()) {
-                        val lrcUrl = "${target.baseUrl}${tr.lrcPath}?token=${URLEncoder.encode(target.token, "UTF-8")}"
+                        val lrcUrl = buildTokenUrl(target.baseUrl, tr.lrcPath, target.token)
                         val candLrc = File(stageDir, "${stagedAudio.nameWithoutExtension}.lrc")
                         if (runCatching { downloadToFile(lrcUrl, candLrc) }.isSuccess && candLrc.length() > 0L) {
                             stagedLrc = candLrc
@@ -182,14 +244,48 @@ object LanSyncClient {
                         }
                     }
 
-                    val preset = when (tr.format.lowercase(Locale.ROOT)) {
-                        "flac" -> QualityPreset.AUDIO_FLAC
-                        "m4a" -> QualityPreset.AUDIO_M4A
-                        "opus", "ogg" -> QualityPreset.AUDIO_OPUS
+                    var persistedCoverUri: String? = null
+                    var stagedCover: File? = null
+                    if (tr.hasCover && !tr.coverPath.isNullOrBlank()) {
+                        val coverUrl = buildTokenUrl(target.baseUrl, tr.coverPath, target.token)
+                        val candCover = File(stageDir, "cover_${tr.index}.jpg")
+                        if (runCatching { downloadToFile(coverUrl, candCover) }.isSuccess && candCover.length() > 256L) {
+                            val persisted = libraryRepository.persistCoverFile(candCover, "lan_${tr.id.ifBlank { tr.filename }}")
+                            if (persisted != null) {
+                                persistedCoverUri = Uri.fromFile(persisted).toString()
+                                stagedCover = persisted
+                                coversCount++
+                            }
+                        }
+                    }
+
+                    val fmtLow = tr.format.lowercase(Locale.ROOT)
+                    val isVideoTrack = tr.isVideo || fmtLow in setOf("mp4", "mkv", "webm", "mov")
+                    val preset = when {
+                        isVideoTrack -> QualityPreset.VIDEO_1080P
+                        fmtLow == "flac" -> QualityPreset.AUDIO_FLAC
+                        fmtLow == "m4a" || fmtLow == "aac" -> QualityPreset.AUDIO_M4A
+                        fmtLow == "opus" || fmtLow == "ogg" -> QualityPreset.AUDIO_OPUS
                         else -> QualityPreset.AUDIO_MP3
                     }
 
-                    libraryRepository.importDownloadedFile(
+                    if (!isVideoTrack && stagedCover != null) {
+                        AudioTagger.retagAudioFile(
+                            context = context,
+                            audioFile = stagedAudio,
+                            title = tr.title,
+                            artist = tr.artist,
+                            album = tr.album,
+                            coverUrl = persistedCoverUri,
+                            genre = tr.genre,
+                            year = tr.year,
+                            trackNumber = tr.trackNumber,
+                            coverLocalPath = stagedCover.absolutePath,
+                        )
+                    }
+
+                    val stableSourceUrl = "lan://${manifest.hostName.ifBlank { "pc" }}/${URLEncoder.encode(tr.filename, "UTF-8")}"
+                    val savedEntry = libraryRepository.importDownloadedFile(
                         stagedFile = stagedAudio,
                         subtitleFile = null,
                         lyricsFile = stagedLrc,
@@ -197,31 +293,40 @@ object LanSyncClient {
                         artist = tr.artist,
                         album = tr.album,
                         sourcePlatform = "lan",
-                        sourceUrl = dlUrl,
-                        thumbnailUrl = null,
+                        sourceUrl = stableSourceUrl,
+                        thumbnailUrl = persistedCoverUri,
                         durationSeconds = tr.durationSeconds,
                         preset = preset,
                         audioCode = AudioLanguages.ORIGINAL,
                         exportPublic = settings.exportToPublicDownloads,
-                        customTreeUri = settings.musicTreeUri,
-                        smartFolders = settings.smartMusicFolders,
+                        customTreeUri = if (isVideoTrack) settings.videoTreeUri else settings.musicTreeUri,
+                        smartFolders = !isVideoTrack && settings.smartMusicFolders,
+                        genre = tr.genre,
+                        year = tr.year,
+                        trackNumber = tr.trackNumber,
                     )
-                    existingFiles.add(tr.filename.lowercase(Locale.ROOT))
+                    entriesByLowerName[lowerName] = savedEntry
                     importedCount++
                 }
 
                 var subsAdded = 0
                 var playlistsUpdated = 0
                 if (importProfile) {
+                    val backupArg = if (importPlaylistsAndFavs) {
+                        manifest.profile
+                    } else {
+                        manifest.profile.copy(playlists = emptyList(), favoriteFilenames = emptyList(), favoritePaths = emptyList())
+                    }
                     val res = ProfileBackupManager.applyBackup(
-                        backup = manifest.profile,
+                        backup = backupArg,
                         settingsRepository = settingsRepository,
                         libraryRepository = libraryRepository,
                         historyRepository = historyRepository,
                     )
                     subsAdded = res.subscriptionsAdded
                     playlistsUpdated += res.playlistsAdded
-                } else if (importPlaylistsAndFavs) {
+                }
+                if (importPlaylistsAndFavs) {
                     val entries = libraryRepository.entries.value
                     val byName = entries.associateBy { it.fileName.lowercase(Locale.ROOT) }
                     for (fav in manifest.favoriteFilenames) {
@@ -252,6 +357,7 @@ object LanSyncClient {
                     lyricsImported = lyricsCount,
                     playlistsUpdated = playlistsUpdated,
                     subscriptionsAdded = subsAdded,
+                    coversImported = coversCount,
                 )
             } finally {
                 stageDir.deleteRecursively()

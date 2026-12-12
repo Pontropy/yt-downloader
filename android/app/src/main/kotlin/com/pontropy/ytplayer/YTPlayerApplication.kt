@@ -13,6 +13,7 @@ import com.pontropy.ytplayer.data.MediaPlatform
 import com.pontropy.ytplayer.data.ReleaseUpdateInfo
 import com.pontropy.ytplayer.data.SearchResultEntry
 import com.pontropy.ytplayer.data.SubscriptionSyncScheduler
+import com.pontropy.ytplayer.data.YoutubeApiClient
 import com.pontropy.ytplayer.player.PlayerController
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -26,6 +27,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 sealed interface EngineInitState {
@@ -61,6 +64,7 @@ class YTPlayerApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        YoutubeApiClient.cookiesFileProvider = { File(filesDir, "cookies.txt") }
         settingsRepository = AppSettingsRepository(this)
         libraryRepository = MediaLibraryRepository(this)
         historyRepository = DownloadHistoryRepository(this)
@@ -94,6 +98,17 @@ class YTPlayerApplication : Application() {
                     downloadController.resolveSearchEntryToMediaEntry(sr) { ensureEngineReady() }
                 }.getOrNull()
             },
+            settingsRepository = settingsRepository,
+            potokFetcher = { seed, mood, excludeIds ->
+                if (seed != null && mood.isBlank()) {
+                    downloadController.fetchRadioWaveEntries(seed, mood, excludeIds) { ensureEngineReady() }
+                        .ifEmpty {
+                            downloadController.fetchPotokSeedlessEntries(mood, excludeIds) { ensureEngineReady() }
+                        }
+                } else {
+                    downloadController.fetchPotokSeedlessEntries(mood, excludeIds) { ensureEngineReady() }
+                }
+            },
         )
         lanSyncServer = LanSyncServer(
             context = this,
@@ -105,9 +120,16 @@ class YTPlayerApplication : Application() {
 
         appScope.launch {
             settingsRepository.settingsFlow
-                .distinctUntilChangedBy { listOf(it.crossfadeSeconds, it.autoMixWave) }
+                .distinctUntilChangedBy {
+                    listOf(it.crossfadeSeconds, it.autoMixWave, it.normalizeVolume, it.widgetTheme)
+                }
                 .collect { s ->
-                    playerController.updateSettings(s.crossfadeSeconds, s.autoMixWave)
+                    playerController.updateSettings(
+                        crossfadeSec = s.crossfadeSeconds,
+                        waveEnabled = s.autoMixWave,
+                        normalizeVol = s.normalizeVolume,
+                        widgetTheme = s.widgetTheme,
+                    )
                 }
         }
 
@@ -236,13 +258,16 @@ class YTPlayerApplication : Application() {
         }
     }
 
+    private val engineInitMutex = Mutex()
+
     suspend fun ensureEngineReady(): Boolean {
         if (_engineInitState.value is EngineInitState.Ready) return true
-        return kotlinx.coroutines.withContext(Dispatchers.IO) {
-            if (_engineInitState.value !is EngineInitState.Ready) {
+        return engineInitMutex.withLock {
+            if (_engineInitState.value is EngineInitState.Ready) return@withLock true
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
                 initializeEngines()
+                _engineInitState.value is EngineInitState.Ready
             }
-            _engineInitState.value is EngineInitState.Ready
         }
     }
 }

@@ -14,6 +14,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +44,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Audiotrack
@@ -51,11 +54,15 @@ import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
@@ -131,6 +138,7 @@ import com.pontropy.ytplayer.ui.formatDurationMillis
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -230,10 +238,8 @@ fun MiniPlayerBar(
                         contentDescription = "Старт/Пауза",
                     )
                 }
-                if (state.hasNext) {
-                    IconButton(onClick = onNext) {
-                        Icon(Icons.Default.SkipNext, contentDescription = "Следующий")
-                    }
+                IconButton(onClick = onNext, enabled = state.hasNext) {
+                    Icon(Icons.Default.SkipNext, contentDescription = "Следующий")
                 }
                 IconButton(onClick = onClose) {
                     Icon(Icons.Default.Close, contentDescription = "Закрыть")
@@ -255,18 +261,22 @@ fun FullPlayerOverlay(
     onEnterPip: () -> Unit,
     onCollapse: () -> Unit,
     onDownloadRemoteStream: ((MediaEntry) -> Unit)? = null,
+    customEqPresets: List<com.pontropy.ytplayer.data.CustomEqPreset> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     val entry = state.currentEntry ?: return
     val context = LocalContext.current
     val activity = context as? Activity
     var isFullscreenLandscape by remember { mutableStateOf(false) }
+    var isScreenLocked by remember { mutableStateOf(false) }
     var showSleepDialog by remember { mutableStateOf(false) }
     var showEqDialog by remember { mutableStateOf(false) }
     var showAudioTracksDialog by remember { mutableStateOf(false) }
+    var showSubtitleTracksDialog by remember { mutableStateOf(false) }
     var showSyncedLyrics by remember { mutableStateOf(false) }
     var showQueueDialog by remember { mutableStateOf(false) }
     var showLyricsEditorDialog by remember { mutableStateOf(false) }
+    val visualizerBars by controller.visualizerBars.collectAsStateWithLifecycle()
 
     DisposableEffect(activity) {
         onDispose {
@@ -384,6 +394,9 @@ fun FullPlayerOverlay(
                     modifier = Modifier.fillMaxSize(),
                 )
                 VideoGestureOverlay(
+                    locked = isScreenLocked,
+                    currentPosMs = state.positionMs,
+                    durationMs = state.durationMs,
                     onSingleTap = { showControls = !showControls },
                     onSeekDelta = { delta -> controller.seekBy(delta) },
                     onTogglePlayPause = { controller.togglePlayPause() },
@@ -395,13 +408,32 @@ fun FullPlayerOverlay(
                     exit = fadeOut(),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    FullscreenControlsOverlay(
-                        entry = entry,
-                        state = state,
-                        positionMsFlow = positionMsFlow,
-                        controller = controller,
-                        onExitFullscreen = { isFullscreenLandscape = false },
-                    )
+                    if (isScreenLocked) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .statusBarsPadding()
+                                .padding(20.dp),
+                        ) {
+                            IconButton(
+                                onClick = { isScreenLocked = false },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .background(Color.Black.copy(alpha = 0.65f), CircleShape),
+                            ) {
+                                Icon(Icons.Default.LockOpen, contentDescription = "Разблокировать экран", tint = Color.White)
+                            }
+                        }
+                    } else {
+                        FullscreenControlsOverlay(
+                            entry = entry,
+                            state = state,
+                            positionMsFlow = positionMsFlow,
+                            controller = controller,
+                            onLockScreen = { isScreenLocked = true },
+                            onExitFullscreen = { isFullscreenLandscape = false },
+                        )
+                    }
                 }
             }
             return@Surface
@@ -438,7 +470,10 @@ fun FullPlayerOverlay(
                         .padding(horizontal = 4.dp),
                 )
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
                     if (entry.isRemoteStream && onDownloadRemoteStream != null) {
                         IconButton(
                             onClick = { onDownloadRemoteStream(entry) },
@@ -465,7 +500,13 @@ fun FullPlayerOverlay(
                     }
                     if (!entry.isAudioOnly && state.subtitlesAvailable) {
                         IconButton(
-                            onClick = { controller.toggleSubtitles() },
+                            onClick = {
+                                if (state.availableSubtitleFiles.size > 1) {
+                                    showSubtitleTracksDialog = true
+                                } else {
+                                    controller.toggleSubtitles()
+                                }
+                            },
                             modifier = Modifier.size(36.dp),
                         ) {
                             Icon(
@@ -478,6 +519,16 @@ fun FullPlayerOverlay(
                                 },
                             )
                         }
+                    }
+                    IconButton(
+                        onClick = { controller.toggleMute() },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            if (state.isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = if (state.isMuted) "Включить звук" else "Без звука",
+                            tint = if (state.isMuted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     if (entry.isAudioOnly || state.subtitleCues.isNotEmpty()) {
                         IconButton(
@@ -636,7 +687,10 @@ fun FullPlayerOverlay(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                 )
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
                                     if (!entry.isRemoteStream && entry.filePath.isNotBlank()) {
                                         IconButton(
                                             onClick = { showLyricsEditorDialog = true },
@@ -709,27 +763,56 @@ fun FullPlayerOverlay(
                             }
                         }
                     } else {
-                        Box(
-                            modifier = Modifier
-                                .size(260.dp)
-                                .clip(MaterialTheme.shapes.extraLarge)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            contentAlignment = Alignment.Center,
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (!entry.thumbnailUrl.isNullOrBlank()) {
-                                AsyncImage(
-                                    model = entry.thumbnailUrl,
-                                    contentDescription = entry.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Default.MusicNote,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(96.dp),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
+                            Box(
+                                modifier = Modifier
+                                    .size(240.dp)
+                                    .clip(MaterialTheme.shapes.extraLarge)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (!entry.thumbnailUrl.isNullOrBlank()) {
+                                    AsyncImage(
+                                        model = entry.thumbnailUrl,
+                                        contentDescription = entry.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Default.MusicNote,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(92.dp),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .height(24.dp)
+                                    .padding(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.Bottom,
+                            ) {
+                                visualizerBars.forEach { frac ->
+                                    val barHeight = (4f + frac * 18f).dp
+                                    Box(
+                                        modifier = Modifier
+                                            .width(6.dp)
+                                            .height(barHeight)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (state.isPlaying) {
+                                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f + frac * 0.45f)
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f)
+                                                },
+                                            ),
+                                    )
+                                }
                             }
                         }
                     }
@@ -906,7 +989,54 @@ fun FullPlayerOverlay(
         AudioEqualizerDialog(
             state = state,
             controller = controller,
+            customPresets = customEqPresets,
             onDismiss = { showEqDialog = false },
+        )
+    }
+
+    if (showSubtitleTracksDialog) {
+        AlertDialog(
+            onDismissRequest = { showSubtitleTracksDialog = false },
+            title = { Text("Дорожка субтитров") },
+            text = {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (state.subtitlesEnabled) controller.toggleSubtitles()
+                                showSubtitleTracksDialog = false
+                            }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = !state.subtitlesEnabled, onClick = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Отключить субтитры")
+                    }
+                    state.availableSubtitleFiles.forEach { subPath ->
+                        val fileName = java.io.File(subPath).name
+                        val isSelected = state.subtitlesEnabled && state.selectedSubtitlePath == subPath
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    controller.selectSubtitleFile(subPath)
+                                    showSubtitleTracksDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = isSelected, onClick = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(fileName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSubtitleTracksDialog = false }) { Text("Закрыть") }
+            },
         )
     }
 
@@ -1067,6 +1197,9 @@ private fun VideoGestureOverlay(
     onSeekDelta: (Long) -> Unit,
     onTogglePlayPause: () -> Unit,
     modifier: Modifier = Modifier,
+    locked: Boolean = false,
+    currentPosMs: Long = 0L,
+    durationMs: Long = 0L,
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -1084,6 +1217,7 @@ private fun VideoGestureOverlay(
     val latestSingleTap by rememberUpdatedState(onSingleTap)
     val latestSeekDelta by rememberUpdatedState(onSeekDelta)
     val latestTogglePlay by rememberUpdatedState(onTogglePlayPause)
+    val latestLocked by rememberUpdatedState(locked)
 
     LaunchedEffect(hudSeq) {
         if (hudSeq > 0) {
@@ -1102,6 +1236,7 @@ private fun VideoGestureOverlay(
                 detectTapGestures(
                     onTap = { latestSingleTap() },
                     onDoubleTap = { offset ->
+                        if (latestLocked) return@detectTapGestures
                         val width = boxSize.width.coerceAtLeast(1)
                         val relX = offset.x / width
                         when {
@@ -1129,6 +1264,34 @@ private fun VideoGestureOverlay(
                 )
             }
             .pointerInput(Unit) {
+                var accumHorizontalDeltaMs = 0L
+                detectHorizontalDragGestures(
+                    onDragStart = { accumHorizontalDeltaMs = 0L },
+                    onHorizontalDrag = { _, dragAmount ->
+                        if (latestLocked) return@detectHorizontalDragGestures
+                        val width = boxSize.width.coerceAtLeast(240).toFloat()
+                        val stepMs = ((dragAmount / width) * 90_000f).toLong()
+                        accumHorizontalDeltaMs += stepMs
+                        val sign = if (accumHorizontalDeltaMs >= 0L) "+" else ""
+                        val secs = accumHorizontalDeltaMs / 1000L
+                        val previewPos = (currentPosMs + accumHorizontalDeltaMs).coerceAtLeast(0L)
+                            .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
+                        hudIcon = if (accumHorizontalDeltaMs >= 0L) Icons.Default.FastForward else Icons.Default.FastRewind
+                        hudLabel = "${sign}${secs} сек • ${formatDurationMillis(previewPos)}"
+                        seekBadgeLeft = null
+                        seekBadgeRight = null
+                        hudSeq++
+                    },
+                    onDragEnd = {
+                        if (!latestLocked && abs(accumHorizontalDeltaMs) >= 1500L) {
+                            latestSeekDelta(accumHorizontalDeltaMs)
+                        }
+                        accumHorizontalDeltaMs = 0L
+                    },
+                    onDragCancel = { accumHorizontalDeltaMs = 0L },
+                )
+            }
+            .pointerInput(Unit) {
                 var dragLeftSide = true
                 var startBrightness = 0.5f
                 var brightnessFraction = 0.5f
@@ -1136,6 +1299,7 @@ private fun VideoGestureOverlay(
 
                 detectVerticalDragGestures(
                     onDragStart = { start ->
+                        if (latestLocked) return@detectVerticalDragGestures
                         val width = boxSize.width.coerceAtLeast(1)
                         dragLeftSide = start.x < width / 2f
                         if (dragLeftSide) {
@@ -1159,6 +1323,7 @@ private fun VideoGestureOverlay(
                         }
                     },
                     onVerticalDrag = { _, dragAmount ->
+                        if (latestLocked) return@detectVerticalDragGestures
                         val h = boxSize.height.coerceAtLeast(200).toFloat()
                         val delta = (-dragAmount / h) * 1.35f
                         if (dragLeftSide) {
@@ -1259,6 +1424,7 @@ private fun FullscreenControlsOverlay(
     state: PlayerUiState,
     positionMsFlow: StateFlow<Long>,
     controller: PlayerController,
+    onLockScreen: () -> Unit = {},
     onExitFullscreen: () -> Unit,
 ) {
     Box(
@@ -1291,6 +1457,17 @@ private fun FullscreenControlsOverlay(
                     color = Color.White,
                 )
             }
+            IconButton(
+                onClick = onLockScreen,
+                modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape),
+            ) {
+                Icon(
+                    Icons.Default.Lock,
+                    contentDescription = "Блокировка экрана",
+                    tint = Color.White,
+                )
+            }
+            Spacer(Modifier.width(6.dp))
             IconButton(
                 onClick = onExitFullscreen,
                 modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape),
@@ -1440,7 +1617,9 @@ fun AudioEqualizerDialog(
     state: PlayerUiState,
     controller: PlayerController,
     onDismiss: () -> Unit,
+    customPresets: List<com.pontropy.ytplayer.data.CustomEqPreset> = emptyList(),
 ) {
+    var presetSaveName by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Звук и эквалайзер") },
@@ -1459,6 +1638,45 @@ fun AudioEqualizerDialog(
                             onClick = { controller.setEqPreset(preset) },
                             label = { Text(preset.label) },
                         )
+                    }
+                    customPresets.forEach { custom ->
+                        FilterChip(
+                            selected = state.customEqPresetId == custom.id,
+                            onClick = { controller.applyCustomEqPreset(custom) },
+                            label = { Text(custom.name) },
+                            trailingIcon = {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Удалить пресет",
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clickable { controller.deleteCustomEqPreset(custom.id) },
+                                )
+                            },
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedTextField(
+                        value = presetSaveName,
+                        onValueChange = { presetSaveName = it },
+                        label = { Text("Сохранить профиль") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            controller.saveCurrentEqAsCustom(presetSaveName)
+                            presetSaveName = ""
+                        },
+                        enabled = presetSaveName.trim().isNotEmpty(),
+                    ) {
+                        Text("Ок")
                     }
                 }
 
@@ -1491,7 +1709,8 @@ fun AudioEqualizerDialog(
                             }
                             Slider(
                                 value = band.levelMb.toFloat().coerceIn(minRange, maxRange),
-                                onValueChange = { controller.setEqBandLevel(band.index, it.toInt()) },
+                                onValueChange = { controller.setEqBandLevel(band.index, it.toInt(), persist = false) },
+                                onValueChangeFinished = { controller.commitEqState() },
                                 valueRange = minRange..maxRange,
                             )
                         }
@@ -1506,7 +1725,8 @@ fun AudioEqualizerDialog(
                     )
                     Slider(
                         value = state.loudnessGainMb.toFloat(),
-                        onValueChange = { controller.setLoudnessGainMb(it.toInt()) },
+                        onValueChange = { controller.setLoudnessGainMb(it.toInt(), persist = false) },
+                        onValueChangeFinished = { controller.commitEqState() },
                         valueRange = 0f..1500f,
                     )
                 }
@@ -1563,7 +1783,7 @@ private fun UpNextQueueDialog(
                     ) {
                         Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.size(6.dp))
-                        Text(if (state.waveLoading) "Подбираем похожие треки..." else "🌊 Добавить авто-волну YT Music")
+                        Text(if (state.waveLoading) "Подбираем похожие треки..." else "🌊 Добавить Поток (Beta)")
                     }
                 }
                 if (state.queueEntries.isEmpty()) {
@@ -1667,8 +1887,12 @@ private fun LyricsEditorDialog(
         onDismissRequest = onDismiss,
         title = { Text("Редактор текста и таймингов (.lrc)") },
         text = {
+            val splitLines = editorText.split('\n')
+            val nextStampIdx = (activeLineIdx until splitLines.size).firstOrNull { splitLines[it].isNotBlank() }
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
@@ -1694,9 +1918,15 @@ private fun LyricsEditorDialog(
                                 }
                             }
                         },
+                        enabled = nextStampIdx != null,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("⏱ Строка #${activeLineIdx + 1}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val stampLabel = if (nextStampIdx != null) {
+                            "⏱ Строка #${nextStampIdx + 1}"
+                        } else {
+                            "✓ Все строки размечены"
+                        }
+                        Text(stampLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -1710,7 +1940,13 @@ private fun LyricsEditorDialog(
                 }
                 OutlinedTextField(
                     value = editorText,
-                    onValueChange = { editorText = it },
+                    onValueChange = {
+                        editorText = it
+                        val lineCount = it.split('\n').size
+                        if (activeLineIdx >= lineCount) {
+                            activeLineIdx = (lineCount - 1).coerceAtLeast(0)
+                        }
+                    },
                     placeholder = { Text("[00:12.50] Первая строка...") },
                     minLines = 7,
                     maxLines = 11,

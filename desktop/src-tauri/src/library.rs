@@ -12,7 +12,7 @@ use crate::lyrics::lrc_sidecar_path;
 use crate::proxy_server::LocalMediaServer;
 use crate::youtube::format_duration_seconds;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MediaLibraryTrack {
     pub id: String,
     pub path: String,
@@ -33,6 +33,12 @@ pub struct MediaLibraryTrack {
     pub has_lrc: bool,
     #[serde(default)]
     pub lrc_path: Option<String>,
+    #[serde(default)]
+    pub genre: String,
+    #[serde(default)]
+    pub year: String,
+    #[serde(default)]
+    pub track_number: Option<u32>,
 }
 
 fn hash_path_id(path: &Path) -> String {
@@ -68,6 +74,83 @@ fn collect_files_recursive(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
     }
 }
 
+pub fn scan_single_music_track(path: &Path, server: &LocalMediaServer) -> Option<MediaLibraryTrack> {
+    if !path.is_file() {
+        return None;
+    }
+    let meta = fs::metadata(path).ok();
+    let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified_epoch = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("track").to_string();
+    let fallback_title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Без названия").to_string();
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("audio").to_ascii_uppercase();
+
+    let mut title = fallback_title;
+    let mut artist = String::new();
+    let mut album = String::new();
+    let mut genre = String::new();
+    let mut year = String::new();
+    let mut track_number = None;
+    let mut duration_seconds = 0;
+    let mut cover_url = None;
+
+    if let Ok(probe) = Probe::open(path) {
+        if let Ok(tagged) = probe.read() {
+            duration_seconds = tagged.properties().duration().as_secs();
+            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                if let Some(t) = tag.title().filter(|s| !s.trim().is_empty()) { title = t.trim().to_string(); }
+                if let Some(a) = tag.artist().filter(|s| !s.trim().is_empty()) { artist = a.trim().to_string(); }
+                if let Some(alb) = tag.album().filter(|s| !s.trim().is_empty()) { album = alb.trim().to_string(); }
+                if let Some(g) = tag.genre().filter(|s| !s.trim().is_empty()) { genre = g.trim().to_string(); }
+                if let Some(y) = tag.year().filter(|y| *y > 0) { year = y.to_string(); }
+                if let Some(tn) = tag.track().filter(|n| *n > 0) { track_number = Some(tn); }
+                if let Some(pic) = tag.get_picture_type(PictureType::CoverFront).or_else(|| tag.pictures().first()) {
+                    let mime = pic.mime_type().map(|m| m.as_str().to_string()).unwrap_or_else(|| "image/jpeg".to_string());
+                    cover_url = Some(server.register_cover(&path.to_string_lossy(), mime, pic.data().to_vec()));
+                }
+            }
+        }
+    }
+    if cover_url.is_none() {
+        if let Some((mime, bytes)) = find_sidecar_cover_bytes(path) {
+            cover_url = Some(server.register_cover(&path.to_string_lossy(), mime, bytes));
+        }
+    }
+    if artist.is_empty() {
+        artist = "Локальная медиатека".to_string();
+    }
+    let lrc_sidecar = lrc_sidecar_path(path);
+    let has_lrc = lrc_sidecar.is_file();
+    let lrc_path = if has_lrc { Some(lrc_sidecar.to_string_lossy().to_string()) } else { None };
+    let stream_url = server.register_file(path.to_path_buf());
+    Some(MediaLibraryTrack {
+        id: hash_path_id(path),
+        path: path.to_string_lossy().to_string(),
+        filename,
+        title,
+        artist,
+        album,
+        format: ext,
+        duration_seconds,
+        duration_label: format_duration_seconds(duration_seconds),
+        size_bytes,
+        modified_epoch,
+        stream_url,
+        cover_url,
+        is_video: false,
+        subtitle_paths: Vec::new(),
+        has_lrc,
+        lrc_path,
+        genre,
+        year,
+        track_number,
+    })
+}
+
 pub fn scan_music_library(music_dir: &Path, server: &LocalMediaServer) -> Vec<MediaLibraryTrack> {
     let mut files = Vec::new();
     collect_files_recursive(
@@ -78,107 +161,209 @@ pub fn scan_music_library(music_dir: &Path, server: &LocalMediaServer) -> Vec<Me
 
     let mut tracks = Vec::new();
     for path in files {
-        let meta = fs::metadata(&path).ok();
-        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let modified_epoch = meta
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let filename = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("track")
-            .to_string();
-        let fallback_title = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Без названия")
-            .to_string();
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("audio")
-            .to_ascii_uppercase();
-
-        let mut title = fallback_title;
-        let mut artist = String::new();
-        let mut album = String::new();
-        let mut duration_seconds = 0;
-        let mut cover_url = None;
-
-        if let Ok(probe) = Probe::open(&path) {
-            if let Ok(tagged) = probe.read() {
-                duration_seconds = tagged.properties().duration().as_secs();
-                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                    if let Some(t) = tag.title() {
-                        if !t.trim().is_empty() {
-                            title = t.trim().to_string();
-                        }
-                    }
-                    if let Some(a) = tag.artist() {
-                        if !a.trim().is_empty() {
-                            artist = a.trim().to_string();
-                        }
-                    }
-                    if let Some(alb) = tag.album() {
-                        if !alb.trim().is_empty() {
-                            album = alb.trim().to_string();
-                        }
-                    }
-                    if let Some(pic) = tag
-                        .get_picture_type(PictureType::CoverFront)
-                        .or_else(|| tag.pictures().first())
-                    {
-                        let mime = pic
-                            .mime_type()
-                            .map(|m| m.as_str().to_string())
-                            .unwrap_or_else(|| "image/jpeg".to_string());
-                        cover_url = Some(server.register_cover(
-                            &path.to_string_lossy(),
-                            mime,
-                            pic.data().to_vec(),
-                        ));
-                    }
-                }
-            }
+        if let Some(tr) = scan_single_music_track(&path, server) {
+            tracks.push(tr);
         }
-
-        if artist.is_empty() {
-            artist = "Локальная медиатека".to_string();
-        }
-        let lrc_sidecar = lrc_sidecar_path(&path);
-        let has_lrc = lrc_sidecar.is_file();
-        let lrc_path = if has_lrc {
-            Some(lrc_sidecar.to_string_lossy().to_string())
-        } else {
-            None
-        };
-        let stream_url = server.register_file(path.clone());
-        tracks.push(MediaLibraryTrack {
-            id: hash_path_id(&path),
-            path: path.to_string_lossy().to_string(),
-            filename,
-            title,
-            artist,
-            album,
-            format: ext,
-            duration_seconds,
-            duration_label: format_duration_seconds(duration_seconds),
-            size_bytes,
-            modified_epoch,
-            stream_url,
-            cover_url,
-            is_video: false,
-            subtitle_paths: Vec::new(),
-            has_lrc,
-            lrc_path,
-        });
     }
 
     tracks.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
     tracks
+}
+
+pub fn find_sidecar_cover_bytes(track_path: &Path) -> Option<(String, Vec<u8>)> {
+    let parent = track_path.parent()?;
+    let stem = track_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut candidates = Vec::new();
+    if !stem.is_empty() {
+        for ext in ["jpg", "jpeg", "png", "webp"] {
+            candidates.push(parent.join(format!("{stem}.{ext}")));
+            candidates.push(parent.join(format!("{stem}.cover.{ext}")));
+        }
+    }
+    for name in ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "album.jpg"] {
+        candidates.push(parent.join(name));
+    }
+    for c in candidates {
+        if c.is_file() {
+            if let Ok(bytes) = fs::read(&c) {
+                if bytes.len() > 256 {
+                    let ext = c.extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_ascii_lowercase();
+                    let mime = match ext.as_str() {
+                        "png" => "image/png",
+                        "webp" => "image/webp",
+                        _ => "image/jpeg",
+                    };
+                    return Some((mime.to_string(), bytes));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_audio_cover_bytes(track_path: &Path) -> Option<(String, Vec<u8>)> {
+    if let Ok(probe) = Probe::open(track_path) {
+        if let Ok(tagged) = probe.read() {
+            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                if let Some(pic) = tag
+                    .get_picture_type(PictureType::CoverFront)
+                    .or_else(|| tag.pictures().first())
+                {
+                    let mime = pic
+                        .mime_type()
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_else(|| "image/jpeg".to_string());
+                    return Some((mime, pic.data().to_vec()));
+                }
+            }
+        }
+    }
+    find_sidecar_cover_bytes(track_path)
+}
+
+fn clean_m3u_text(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+pub fn export_m3u8_content(playlist: &MusicPlaylist, library: &[MediaLibraryTrack]) -> String {
+    let mut out = String::from("#EXTM3U\n");
+    out.push_str(&format!("#PLAYLIST:{}\n", clean_m3u_text(&playlist.name)));
+    for p in &playlist.track_paths {
+        let safe_path = clean_m3u_text(p);
+        if let Some(tr) = library.iter().find(|t| t.path == *p) {
+            out.push_str(&format!(
+                "#EXTINF:{},{} - {}\n{}\n",
+                tr.duration_seconds,
+                clean_m3u_text(&tr.artist),
+                clean_m3u_text(&tr.title),
+                safe_path
+            ));
+        } else {
+            out.push_str(&format!("{safe_path}\n"));
+        }
+    }
+    for ot in &playlist.online_tracks {
+        out.push_str(&format!(
+            "#EXTINF:{},{} - {}\n{}\n",
+            ot.duration_seconds,
+            clean_m3u_text(&ot.artist),
+            clean_m3u_text(&ot.title),
+            clean_m3u_text(&ot.url)
+        ));
+    }
+    out
+}
+
+pub fn parse_m3u_playlist_with_base(
+    raw: &str,
+    default_name: &str,
+    music_lib: &[MediaLibraryTrack],
+    base_dir: Option<&Path>,
+) -> MusicPlaylist {
+    let mut name = default_name.trim().to_string();
+    let mut pending_title = String::new();
+    let mut pending_dur = 0u64;
+    let mut track_paths = Vec::new();
+    let mut online_tracks: Vec<crate::config::OnlineTrackBookmark> = Vec::new();
+    let mut seen_online = std::collections::HashSet::new();
+
+    for line in raw.lines() {
+        let t = line.trim_start_matches('\u{feff}').trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(pname) = t.strip_prefix("#PLAYLIST:") {
+            let p = pname.trim();
+            if !p.is_empty() {
+                name = p.to_string();
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("#EXTINF:") {
+            let (d_str, label) = rest.split_once(',').unwrap_or((rest, ""));
+            pending_dur = d_str.trim().parse::<i64>().unwrap_or(0).max(0) as u64;
+            pending_title = label.trim().to_string();
+            continue;
+        }
+        if t.starts_with('#') {
+            continue;
+        }
+        let lower_t = t.to_ascii_lowercase();
+        if lower_t.starts_with("http://") || lower_t.starts_with("https://") {
+            if seen_online.insert(t.to_string()) {
+                let (artist, title) = if let Some((a, b)) = pending_title.split_once(" - ") {
+                    (a.trim().to_string(), b.trim().to_string())
+                } else {
+                    (String::new(), if pending_title.is_empty() { t.to_string() } else { pending_title.clone() })
+                };
+                online_tracks.push(crate::config::OnlineTrackBookmark {
+                    id: format!("m3u_{:x}", t.bytes().fold(0u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64))),
+                    title,
+                    artist,
+                    album: String::new(),
+                    url: t.to_string(),
+                    thumbnail_url: None,
+                    duration_seconds: pending_dur,
+                    duration_label: format_duration_seconds(pending_dur),
+                    source: "ytmusic".into(),
+                });
+            }
+        } else {
+            let unescaped = if lower_t.starts_with("file:///") {
+                url::Url::parse(t)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| {
+                        let raw_p = t[8..].replace("%20", " ");
+                        if cfg!(windows) { raw_p } else { format!("/{raw_p}") }
+                    })
+            } else {
+                t.to_string()
+            };
+            let pb = Path::new(&unescaped);
+            let candidate_path = if pb.is_relative() {
+                base_dir.map(|b| b.join(pb)).unwrap_or_else(|| pb.to_path_buf())
+            } else {
+                pb.to_path_buf()
+            };
+            let matched = music_lib
+                .iter()
+                .find(|m| m.path.eq_ignore_ascii_case(&unescaped) || Path::new(&m.path) == candidate_path)
+                .or_else(|| {
+                    let fname = candidate_path.file_name().and_then(|s| s.to_str())?;
+                    music_lib.iter().find(|m| m.filename.eq_ignore_ascii_case(fname))
+                });
+            let resolved_pb = matched
+                .map(|m| PathBuf::from(&m.path))
+                .unwrap_or(candidate_path);
+            let ext_ok = resolved_pb
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "mp3" | "flac" | "m4a" | "opus" | "ogg" | "wav" | "aac" | "mp4" | "mkv" | "webm"
+                    )
+                })
+                .unwrap_or(false);
+            if ext_ok && resolved_pb.is_file() {
+                let resolved_str = resolved_pb.to_string_lossy().to_string();
+                if !track_paths.contains(&resolved_str) {
+                    track_paths.push(resolved_str);
+                }
+            }
+        }
+        pending_title.clear();
+        pending_dur = 0;
+    }
+
+    MusicPlaylist {
+        id: format!("pl_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+        name: if name.is_empty() { "Импорт M3U".into() } else { name },
+        track_paths,
+        online_tracks,
+    }
 }
 
 pub fn sanitize_folder_segment(raw: &str, fallback: &str) -> String {
@@ -364,13 +549,18 @@ pub fn scan_video_library(video_dir: &Path, server: &LocalMediaServer) -> Vec<Me
             .unwrap_or("MP4")
             .to_ascii_uppercase();
 
-        // Find matching .srt sidecars
+        // Find matching .srt / .vtt sidecars
         let mut sub_urls = Vec::new();
         if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) {
             if let Ok(rd) = fs::read_dir(parent) {
                 for ent in rd.filter_map(Result::ok) {
                     let ep = ent.path();
-                    if ep.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("srt")).unwrap_or(false) {
+                    let is_sub = ep
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
+                        .unwrap_or(false);
+                    if is_sub {
                         let ename = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
                         let matches_stem = ename
                             .strip_prefix(stem)
@@ -403,6 +593,7 @@ pub fn scan_video_library(video_dir: &Path, server: &LocalMediaServer) -> Vec<Me
             subtitle_paths: sub_urls,
             has_lrc: false,
             lrc_path: None,
+            ..Default::default()
         });
     }
 
@@ -459,6 +650,7 @@ mod tests {
             id: "p1".into(),
             name: "Mix".into(),
             track_paths: vec![old_str.clone()],
+            ..Default::default()
         }];
         let mut favorites = vec![old_str.clone()];
         let mut history = vec![DownloadHistoryEntry {
@@ -486,6 +678,35 @@ mod tests {
         assert_eq!(favorites[0], expected.to_string_lossy());
         assert_eq!(playlists[0].track_paths[0], expected.to_string_lossy());
         assert_eq!(history[0].file_path, expected.to_string_lossy());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3u_export_import_strips_crlf_resolves_relative_paths_and_ignores_non_audio() {
+        let dir = std::env::temp_dir().join(format!("ytdl_m3u_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mp3 = dir.join("rel_song.mp3");
+        let txt = dir.join("notes.txt");
+        fs::write(&mp3, b"ID3test").unwrap();
+        fs::write(&txt, b"plain").unwrap();
+
+        let pl = MusicPlaylist {
+            id: "p_inj".into(),
+            name: "Bad\n#EXTINF:0,evil".into(),
+            track_paths: vec![mp3.to_string_lossy().to_string()],
+            online_tracks: vec![],
+        };
+        let exported = export_m3u8_content(&pl, &[]);
+        assert!(!exported.contains("\n#EXTINF:0,evil\n"));
+
+        let imported_raw = format!(
+            "\u{feff}  #EXTM3U\n\u{feff}#PLAYLIST:  My Mix  \nrel_song.mp3\nnotes.txt\nHTTPS://music.youtube.com/watch?v=123\nHTTPS://music.youtube.com/watch?v=123\n"
+        );
+        let parsed = parse_m3u_playlist_with_base(&imported_raw, "fallback", &[], Some(&dir));
+        assert_eq!(parsed.name, "My Mix");
+        assert_eq!(parsed.track_paths.len(), 1);
+        assert!(parsed.track_paths[0].ends_with("rel_song.mp3"));
+        assert_eq!(parsed.online_tracks.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

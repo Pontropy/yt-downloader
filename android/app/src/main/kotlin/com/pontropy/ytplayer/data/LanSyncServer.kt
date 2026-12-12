@@ -9,9 +9,11 @@ import com.journeyapps.barcodescanner.BarcodeEncoder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
@@ -26,7 +28,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 data class LanServerUiState(
@@ -67,16 +71,20 @@ class LanSyncServer(
     @Volatile
     private var currentTrackFiles: List<File> = emptyList()
     @Volatile
-    private var currentManifestJson: String = "{}"
+    private var currentEntries: List<MediaEntry> = emptyList()
     @Volatile
-    private var transferredCount: Int = 0
+    private var currentManifestJson: String = "{}"
+    private val transferredCount = AtomicInteger(0)
+    private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     suspend fun start(
         scope: CoroutineScope,
+        selectedIds: Set<String>? = null,
+        includeVideos: Boolean = false,
         onTransferUpdate: (Int) -> Unit,
-    ): LanServerUiState {
+    ): LanServerUiState = withContext(Dispatchers.IO) {
         stop()
-        return runCatching {
+        runCatching {
             val socket = ServerSocket(0)
             serverSocket = socket
             val port = socket.localPort
@@ -85,23 +93,30 @@ class LanSyncServer(
             val hostName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android-Phone" }
             val pin = "%06d".format(Locale.US, Random.nextInt(100_000, 1_000_000))
             currentToken = pin
-            transferredCount = 0
+            transferredCount.set(0)
 
             val settings = settingsRepository.settingsFlow.first()
-            val allMusic = libraryRepository.entries.value.filter { it.isAudioOnly && !it.isRemoteStream }
+            val allCandidateMedia = libraryRepository.entries.value.filter { entry ->
+                !entry.isRemoteStream &&
+                    (entry.isAudioOnly || includeVideos) &&
+                    (selectedIds == null || entry.id in selectedIds)
+            }
             val playlists = libraryRepository.playlists.value
             val history = historyRepository.entries.value
             val profile = ProfileBackupManager.buildBackup(settings, libraryRepository.entries.value, playlists, history)
 
             val trackFiles = mutableListOf<File>()
+            val servedEntries = mutableListOf<MediaEntry>()
             val manifestItems = mutableListOf<LanTrackManifestItem>()
-            allMusic.forEachIndexed { idx, entry ->
+            allCandidateMedia.forEach { entry ->
                 val f = File(entry.filePath)
-                if (!f.isFile) return@forEachIndexed
+                if (!f.isFile) return@forEach
                 val trackIdx = trackFiles.size
                 trackFiles.add(f)
+                servedEntries.add(entry)
                 val lrcFile = entry.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
                     ?: LyricsClient.lrcSidecarForAudio(f).takeIf { it.isFile }
+                val hasCover = hasCoverForEntry(entry, f)
                 manifestItems.add(
                     LanTrackManifestItem(
                         index = trackIdx,
@@ -114,24 +129,29 @@ class LanSyncServer(
                         durationSeconds = entry.durationSeconds,
                         sizeBytes = f.length(),
                         hasLrc = lrcFile != null,
-                        hasCover = hasEmbeddedCover(f),
+                        hasCover = hasCover,
                         downloadPath = "/api/track/$trackIdx",
                         lrcPath = if (lrcFile != null) "/api/lrc/$trackIdx" else null,
-                        coverPath = "/api/cover/$trackIdx",
+                        coverPath = if (hasCover) "/api/cover/$trackIdx" else null,
+                        genre = entry.genre,
+                        year = entry.year,
+                        trackNumber = entry.trackNumber,
+                        isVideo = !entry.isAudioOnly,
                     )
                 )
             }
             currentTrackFiles = trackFiles
+            currentEntries = servedEntries
 
-            val entriesById = allMusic.associateBy { it.id }
+            val entriesById = servedEntries.associateBy { it.id }
             val manifestPlaylists = playlists.map { pl ->
                 LanPlaylistManifestItem(
                     id = pl.id,
                     name = pl.name,
                     trackFilenames = pl.entryIds.mapNotNull { eid -> entriesById[eid]?.let { File(it.filePath).name } },
                 )
-            }
-            val favoriteFilenames = allMusic.filter { it.isFavorite }.map { File(it.filePath).name }
+            }.filter { it.trackFilenames.isNotEmpty() || selectedIds == null }
+            val favoriteFilenames = servedEntries.filter { it.isFavorite }.map { File(it.filePath).name }
 
             val manifest = LanSyncManifest(
                 app = "YT Downloader",
@@ -150,13 +170,12 @@ class LanSyncServer(
                 BarcodeEncoder().encodeBitmap(syncUrl, BarcodeFormat.QR_CODE, 480, 480)
             }.getOrNull()
 
-            acceptJob = scope.launch(Dispatchers.IO) {
+            acceptJob = serverScope.launch {
                 while (isActive && !socket.isClosed) {
                     val client = runCatching { socket.accept() }.getOrNull() ?: break
-                    launch(Dispatchers.IO) {
+                    launch {
                         handleClient(client) {
-                            transferredCount += 1
-                            onTransferUpdate(transferredCount)
+                            onTransferUpdate(transferredCount.incrementAndGet())
                         }
                     }
                 }
@@ -188,6 +207,7 @@ class LanSyncServer(
         serverSocket = null
         currentToken = ""
         currentTrackFiles = emptyList()
+        currentEntries = emptyList()
     }
 
     private fun handleClient(socket: Socket, onTrackServed: () -> Unit) {
@@ -229,7 +249,9 @@ class LanSyncServer(
             }
 
             val reqToken = queryMap["token"].orEmpty().ifBlank { headers["x-sync-token"].orEmpty() }
-            if (currentToken.isNotBlank() && reqToken != currentToken) {
+            val tokOk = currentToken.isNotBlank() &&
+                MessageDigest.isEqual(reqToken.toByteArray(Charsets.UTF_8), currentToken.toByteArray(Charsets.UTF_8))
+            if (!tokOk) {
                 writeBytesResponse(out, "401 Unauthorized", "text/plain; charset=utf-8", "Invalid PIN".toByteArray())
                 return
             }
@@ -250,7 +272,9 @@ class LanSyncServer(
                 path.startsWith("/api/lrc/") -> {
                     val idx = path.removePrefix("/api/lrc/").toIntOrNull()
                     val file = idx?.let { currentTrackFiles.getOrNull(it) }
-                    val lrcFile = file?.let { LyricsClient.lrcSidecarForAudio(it) }?.takeIf { it.isFile }
+                    val entry = idx?.let { currentEntries.getOrNull(it) }
+                    val lrcFile = entry?.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                        ?: file?.let { LyricsClient.lrcSidecarForAudio(it) }?.takeIf { it.isFile }
                     if (lrcFile == null) {
                         writeBytesResponse(out, "404 Not Found", "text/plain", "No lyrics".toByteArray())
                     } else {
@@ -260,11 +284,14 @@ class LanSyncServer(
                 path.startsWith("/api/cover/") -> {
                     val idx = path.removePrefix("/api/cover/").toIntOrNull()
                     val file = idx?.let { currentTrackFiles.getOrNull(it) }
-                    val coverBytes = file?.let { extractCoverBytes(it) }
+                    val entry = idx?.let { currentEntries.getOrNull(it) }
+                    val coverBytes = if (file != null) extractCoverBytesForEntry(entry, file) else null
                     if (coverBytes == null) {
                         writeBytesResponse(out, "404 Not Found", "text/plain", "No cover".toByteArray())
                     } else {
-                        writeBytesResponse(out, "200 OK", "image/jpeg", coverBytes)
+                        val isPng = coverBytes.size >= 4 && coverBytes[0] == 0x89.toByte() && coverBytes[1] == 0x50.toByte()
+                        val covMime = if (isPng) "image/png" else "image/jpeg"
+                        writeBytesResponse(out, "200 OK", covMime, coverBytes)
                     }
                 }
                 else -> {
@@ -310,6 +337,11 @@ class LanSyncServer(
             "flac" -> "audio/flac"
             "m4a" -> "audio/mp4"
             "opus", "ogg" -> "audio/ogg"
+            "wav" -> "audio/wav"
+            "mp4" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
             else -> "application/octet-stream"
         }
         val sb = StringBuilder()
@@ -326,7 +358,7 @@ class LanSyncServer(
 
         if (method == "GET" && chunkLen > 0L) {
             FileInputStream(file).use { fis ->
-                if (start > 0L) fis.skip(start)
+                if (start > 0L) fis.channel.position(start)
                 val buf = ByteArray(65_536)
                 var remaining = chunkLen
                 while (remaining > 0L) {
@@ -358,7 +390,29 @@ class LanSyncServer(
         out.flush()
     }
 
-    private fun hasEmbeddedCover(file: File): Boolean = extractCoverBytes(file) != null
+    private fun hasCoverForEntry(entry: MediaEntry?, file: File): Boolean =
+        extractCoverBytesForEntry(entry, file) != null
+
+    private fun extractCoverBytesForEntry(entry: MediaEntry?, file: File): ByteArray? {
+        extractCoverBytes(file)?.let { return it }
+        val thumb = entry?.thumbnailUrl.orEmpty()
+        if (thumb.startsWith("file://", ignoreCase = true)) {
+            val f = runCatching { android.net.Uri.parse(thumb).path?.let(::File) }.getOrNull()
+            if (f != null && f.isFile && f.length() in 256L..8_000_000L) {
+                return runCatching { f.readBytes() }.getOrNull()
+            }
+        }
+        val parent = file.parentFile
+        if (parent != null && parent.isDirectory) {
+            for (cand in listOf("${file.nameWithoutExtension}.jpg", "${file.nameWithoutExtension}.png")) {
+                val sf = File(parent, cand)
+                if (sf.isFile && sf.length() in 256L..8_000_000L) {
+                    return runCatching { sf.readBytes() }.getOrNull()
+                }
+            }
+        }
+        return null
+    }
 
     private fun extractCoverBytes(file: File): ByteArray? = runCatching {
         val mmr = MediaMetadataRetriever()

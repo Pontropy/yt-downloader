@@ -27,6 +27,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.InstallMobile
+import androidx.compose.material.icons.filled.Login
+import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material.icons.filled.UploadFile
@@ -41,12 +43,15 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,6 +71,7 @@ import com.pontropy.ytplayer.data.QualityPreset
 import com.pontropy.ytplayer.data.ReleaseUpdateInfo
 import com.pontropy.ytplayer.data.SubscriptionCheckSummary
 import com.pontropy.ytplayer.ui.formatFileSize
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -111,6 +117,14 @@ fun SettingsTabScreen(
     onExportProfileJson: () -> Unit = {},
     onImportProfileJson: () -> Unit = {},
     onOpenLanSync: () -> Unit = {},
+    onNormalizeVolumeToggle: (Boolean) -> Unit = {},
+    onSponsorBlockCategoriesChanged: (List<String>) -> Unit = {},
+    onEmbedChaptersToggle: (Boolean) -> Unit = {},
+    onSplitChaptersToggle: (Boolean) -> Unit = {},
+    onPoTokenChanged: (String) -> Unit = {},
+    onWidgetThemeSelected: (String) -> Unit = {},
+    onOpenYouTubeWebLogin: () -> Unit = {},
+    onTestNetworkConnection: suspend () -> Result<String> = { Result.success("OK") },
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -244,7 +258,7 @@ fun SettingsTabScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Авто-волна YT Music", style = MaterialTheme.typography.bodyMedium)
+                        Text("Авто-Поток (Beta)", style = MaterialTheme.typography.bodyMedium)
                         Text(
                             "Подбирать похожие треки после конца очереди",
                             style = MaterialTheme.typography.bodySmall,
@@ -256,15 +270,37 @@ fun SettingsTabScreen(
                 }
 
                 Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Нормализация громкости", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Выравнивать тихие треки в плеере",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = settings.normalizeVolume, onCheckedChange = onNormalizeVolumeToggle)
+                }
+
+                Spacer(Modifier.height(8.dp))
                 Column(modifier = Modifier.fillMaxWidth()) {
+                    var crossfadeDraft by remember(settings.crossfadeSeconds) {
+                        mutableIntStateOf(settings.crossfadeSeconds)
+                    }
                     Text(
-                        text = if (settings.crossfadeSeconds > 0) "Кроссфейд: ${settings.crossfadeSeconds} сек" else "Кроссфейд: Выкл",
+                        text = if (crossfadeDraft > 0) "Кроссфейд: $crossfadeDraft сек" else "Кроссфейд: Выкл",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                     )
                     Slider(
-                        value = settings.crossfadeSeconds.toFloat(),
-                        onValueChange = { onCrossfadeChanged(it.toInt().coerceIn(0, 8)) },
+                        value = crossfadeDraft.toFloat(),
+                        onValueChange = { crossfadeDraft = it.toInt().coerceIn(0, 8) },
+                        onValueChangeFinished = { onCrossfadeChanged(crossfadeDraft) },
                         valueRange = 0f..8f,
                         steps = 7,
                     )
@@ -380,6 +416,72 @@ fun SettingsTabScreen(
                         checked = settings.sponsorBlockEnabled,
                         onCheckedChange = onSponsorBlockToggle,
                     )
+                }
+
+                if (settings.sponsorBlockEnabled) {
+                    val categories = listOf(
+                        "sponsor" to "Реклама",
+                        "selfpromo" to "Самопромо",
+                        "interaction" to "Лайки/Подписки",
+                        "intro" to "Интро",
+                        "outro" to "Аутро",
+                        "music_offtopic" to "Вне музыки",
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    ) {
+                        categories.forEach { (id, lbl) ->
+                            val selected = id in settings.sponsorBlockCategories
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val next = if (selected) {
+                                        settings.sponsorBlockCategories - id
+                                    } else {
+                                        settings.sponsorBlockCategories + id
+                                    }
+                                    onSponsorBlockCategoriesChanged(next)
+                                },
+                                label = { Text(lbl) },
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Вшивать главы (Chapters)", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Добавлять оглавление с YouTube внутрь файла",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = settings.embedChapters, onCheckedChange = onEmbedChaptersToggle)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Разрезать по главам", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Сохранять главы отдельными файлами (--split-chapters)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = settings.splitChapters, onCheckedChange = onSplitChaptersToggle)
                 }
 
                 Row(
@@ -580,6 +682,21 @@ fun SettingsTabScreen(
                         )
                     }
                 }
+                Spacer(Modifier.height(10.dp))
+                Text("Стиль виджета рабочего стола", style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = settings.widgetTheme != "light",
+                        onClick = { onWidgetThemeSelected("dark") },
+                        label = { Text("Тёмный (Nothing)") },
+                    )
+                    FilterChip(
+                        selected = settings.widgetTheme == "light",
+                        onClick = { onWidgetThemeSelected("light") },
+                        label = { Text("Светлый") },
+                    )
+                }
             }
         }
 
@@ -614,10 +731,73 @@ fun SettingsTabScreen(
                 Spacer(Modifier.height(8.dp))
 
                 FolderPickerRow(
-                    label = if (settings.hasCookiesFile) "Cookies: файл cookies.txt подключён" else "Cookies: не задан (при проверке YouTube)",
+                    label = if (settings.hasCookiesFile) "Cookies: аккаунт/cookies.txt подключён" else "Cookies: не задан (при проверке YouTube)",
                     hasCustom = settings.hasCookiesFile,
                     onPick = onPickCookiesFile,
                     onReset = onClearCookiesFile,
+                )
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenYouTubeWebLogin,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Login, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Войти в YouTube", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    var netBusy by remember { mutableStateOf(false) }
+                    OutlinedButton(
+                        onClick = {
+                            if (!netBusy) {
+                                netBusy = true
+                                scope.launch {
+                                    updateMessage = onTestNetworkConnection().fold(
+                                        onSuccess = { it },
+                                        onFailure = { "Сеть недоступна: ${it.message}" },
+                                    )
+                                    netBusy = false
+                                }
+                            }
+                        },
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (netBusy) "..." else "Тест YTM", maxLines = 1)
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                var poDraft by remember { mutableStateOf(settings.poToken) }
+                var lastCommittedPo by remember { mutableStateOf(settings.poToken) }
+                LaunchedEffect(settings.poToken) {
+                    if (settings.poToken != lastCommittedPo && poDraft.trim() == lastCommittedPo) {
+                        poDraft = settings.poToken
+                        lastCommittedPo = settings.poToken
+                    }
+                }
+                LaunchedEffect(poDraft) {
+                    val trimmed = poDraft.trim()
+                    if (trimmed != settings.poToken) {
+                        delay(400L)
+                        lastCommittedPo = trimmed
+                        onPoTokenChanged(trimmed)
+                    }
+                }
+                OutlinedTextField(
+                    value = poDraft,
+                    onValueChange = { poDraft = it },
+                    label = { Text("YouTube PO-Token (опционально)") },
+                    placeholder = { Text("web.player+...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
                 )
 
                 Spacer(Modifier.height(12.dp))

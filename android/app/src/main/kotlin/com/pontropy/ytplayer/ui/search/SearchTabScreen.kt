@@ -51,6 +51,10 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -97,6 +101,7 @@ import com.pontropy.ytplayer.data.MediaPlatform
 import com.pontropy.ytplayer.data.MusicAlbumSummary
 import com.pontropy.ytplayer.data.MusicArtistSummary
 import com.pontropy.ytplayer.data.MusicArtistUiState
+import com.pontropy.ytplayer.data.OnlineTrackBookmark
 import com.pontropy.ytplayer.data.SearchResultEntry
 import com.pontropy.ytplayer.data.SearchSource
 import com.pontropy.ytplayer.data.SearchUiState
@@ -142,6 +147,11 @@ fun SearchTabScreen(
     onResetCustomPresets: () -> Unit,
     onPickToDownload: (SearchResultEntry) -> Unit,
     onCopyToUrlField: (SearchResultEntry) -> Unit,
+    onLaunchPotok: ((String) -> Unit)? = null,
+    isPotokLoading: Boolean = false,
+    onlineBookmarks: List<OnlineTrackBookmark> = emptyList(),
+    onToggleOnlineFavorite: ((SearchResultEntry) -> Unit)? = null,
+    onAddOnlineToPlaylist: ((SearchResultEntry) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
@@ -471,6 +481,89 @@ fun SearchTabScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (activeSection == AppSection.MUSIC && onLaunchPotok != null) {
+                            Spacer(Modifier.height(6.dp))
+                            var selectedMood by remember { mutableStateOf("") }
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                ),
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Waves,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                        Text(
+                                            "Поток",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primary,
+                                            shape = MaterialTheme.shapes.extraSmall,
+                                        ) {
+                                            Text(
+                                                "BETA",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        "Бесконечный музыкальный микс по вашей медиатеке и настроению.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    val moods = listOf(
+                                        "" to "Микс",
+                                        "focus" to "Фокус",
+                                        "energy" to "Энергия",
+                                        "chill" to "Спокойно",
+                                        "hits" to "Новинки",
+                                    )
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        items(moods) { (code, label) ->
+                                            FilterChip(
+                                                selected = selectedMood == code,
+                                                onClick = { selectedMood = code },
+                                                label = { Text(label) },
+                                            )
+                                        }
+                                    }
+                                    Button(
+                                        onClick = { onLaunchPotok(selectedMood) },
+                                        enabled = !isPotokLoading,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        if (isPotokLoading) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Подбор Потока...")
+                                        } else {
+                                            Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Включить Поток (Beta)")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (activeSection == AppSection.VIDEO && subscribedChannels.isNotEmpty()) {
                             Spacer(Modifier.height(6.dp))
                             Text(
@@ -813,6 +906,7 @@ fun SearchTabScreen(
                         }
 
                         items(searchState.results, key = { "${it.id}_${it.url}" }) { entry ->
+                            val isBookmarkedFav = onlineBookmarks.any { (it.id == entry.id || it.url == entry.url) && it.isFavorite }
                             SearchResultCard(
                                 entry = entry,
                                 onPlayOnline = {
@@ -837,6 +931,13 @@ fun SearchTabScreen(
                                     dismissSearchChrome()
                                     onCopyToUrlField(entry)
                                 },
+                                isOnlineFavorite = isBookmarkedFav,
+                                onToggleFavorite = if (entry.isMusic && onToggleOnlineFavorite != null) {
+                                    { onToggleOnlineFavorite(entry) }
+                                } else null,
+                                onAddToPlaylist = if (entry.isMusic && onAddOnlineToPlaylist != null) {
+                                    { onAddOnlineToPlaylist(entry) }
+                                } else null,
                             )
                         }
                     }
@@ -1069,6 +1170,9 @@ internal fun SearchResultCard(
     onPlayOnline: (() -> Unit)? = null,
     onQuickDownload: (() -> Unit)? = null,
     showArtist: Boolean = true,
+    isOnlineFavorite: Boolean = false,
+    onToggleFavorite: (() -> Unit)? = null,
+    onAddToPlaylist: (() -> Unit)? = null,
 ) {
     Card(
         shape = MaterialTheme.shapes.medium,
@@ -1206,6 +1310,19 @@ internal fun SearchResultCard(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                if (onToggleFavorite != null) {
+                    IconButton(
+                        onClick = onToggleFavorite,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isOnlineFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                            contentDescription = "В избранное",
+                            tint = if (isOnlineFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
                 IconButton(
                     onClick = onQuickDownload ?: onDownload,
                     modifier = Modifier.size(36.dp),
@@ -1215,6 +1332,19 @@ internal fun SearchResultCard(
                         contentDescription = if (onQuickDownload != null) "Скачать сразу" else "Выбрать формат и скачать",
                         tint = MaterialTheme.colorScheme.primary,
                     )
+                }
+                if (onAddToPlaylist != null) {
+                    IconButton(
+                        onClick = onAddToPlaylist,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.PlaylistAdd,
+                            contentDescription = "В плейлист",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
                 IconButton(
                     onClick = onSendToUrl,

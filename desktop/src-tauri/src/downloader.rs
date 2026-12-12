@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 
 use crate::lyrics::{lrc_sidecar_path, resolve_lyrics_for_track};
 use crate::presets::{
-    build_http_client, format_audio_label, get_ytdlp_preset_args, get_ytdlp_subtitle_args,
+    build_http_client, format_audio_label, get_ytdlp_preset_args_ext, get_ytdlp_subtitle_args,
     is_audio_quality, normalize_audio_mode, normalize_cookies_browser, normalize_cookies_file,
     quality_description, resolve_effective_proxy, AUDIO_ORIGINAL, AUDIO_RU, MUSIC_QUALITIES,
     QUALITY_1080P, QUALITY_1440P, QUALITY_2160P, QUALITY_360P, QUALITY_640X480, QUALITY_720P,
@@ -64,7 +64,7 @@ pub struct VideoMetadata {
     pub thumbnail_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MetadataOverrides {
     #[serde(default)]
     pub title: Option<String>,
@@ -74,9 +74,19 @@ pub struct MetadataOverrides {
     pub album: Option<String>,
     #[serde(default)]
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub cover_local_path: Option<String>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub year: Option<u32>,
+    #[serde(default)]
+    pub track_number: Option<u32>,
+    #[serde(default)]
+    pub clear_empty_optional: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct QueueItem {
     pub item_id: u64,
     pub url: String,
@@ -103,6 +113,14 @@ pub struct QueueItem {
     pub metadata_overrides: Option<MetadataOverrides>,
     #[serde(default)]
     pub smart_folders: bool,
+    #[serde(default)]
+    pub sponsorblock_categories: String,
+    #[serde(default)]
+    pub embed_chapters: bool,
+    #[serde(default)]
+    pub split_chapters: bool,
+    #[serde(default)]
+    pub po_token: Option<String>,
 }
 
 pub fn format_duration(secs_raw: Option<f64>) -> String {
@@ -184,6 +202,12 @@ pub fn format_probe_error_short(err_text: &str) -> String {
     if low.contains("video unavailable") || low.contains("private video") {
         return "Видео недоступно или скрыто автором".into();
     }
+    if low.contains("http error 403") || low.contains("403: forbidden") {
+        return "YouTube отклонил доступ к потоку (HTTP 403) — обновите yt-dlp, укажите cookies.txt или PO-Token".into();
+    }
+    if low.contains("confirm your age") || low.contains("age-restricted") || low.contains("inappropriate for some users") {
+        return "Видео 18+ (age-gate) — укажите cookies.txt / браузер в Настройках".into();
+    }
     if low.contains("drm") {
         return "Трек защищён DRM — выберите версию с YouTube Music".into();
     }
@@ -262,6 +286,12 @@ pub fn friendly_error_hint(err_text: &str) -> String {
     }
     if low.contains("429") || low.contains("too many requests") {
         return format!("{err_text} | Подсказка: YouTube временно ограничил запросы (HTTP 429) — смените VPN/прокси или отключите субтитры");
+    }
+    if low.contains("http error 403") || low.contains("403: forbidden") {
+        return format!("{err_text} | Подсказка: HTTP 403 — нажмите «Обновить yt-dlp» или добавьте cookies.txt / PO-Token");
+    }
+    if low.contains("confirm your age") || low.contains("age-restricted") {
+        return format!("{err_text} | Подсказка: ролик 18+ — авторизуйтесь через cookies.txt / браузер в Настройках");
     }
     err_text.to_string()
 }
@@ -656,15 +686,57 @@ pub async fn apply_audio_tags_and_cover(
         if let Some(a) = overrides.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             tag.set_artist(a.to_string());
         }
-        if let Some(alb) = overrides.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            tag.set_album(alb.to_string());
+        if let Some(alb_raw) = overrides.album.as_deref().map(str::trim) {
+            if !alb_raw.is_empty() {
+                tag.set_album(alb_raw.to_string());
+            } else if overrides.clear_empty_optional {
+                tag.remove_album();
+            }
+        }
+        if let Some(gen_raw) = overrides.genre.as_deref().map(str::trim) {
+            if !gen_raw.is_empty() {
+                tag.set_genre(gen_raw.to_string());
+            } else if overrides.clear_empty_optional {
+                tag.remove_genre();
+            }
+        }
+        match overrides.year {
+            Some(yr) if yr > 0 => tag.set_year(yr),
+            _ if overrides.clear_empty_optional => tag.remove_year(),
+            _ => {}
+        }
+        match overrides.track_number {
+            Some(tn) if tn > 0 => tag.set_track(tn),
+            _ if overrides.clear_empty_optional => tag.remove_track(),
+            _ => {}
         }
     }
 
-    if let Some(cover_url) = overrides.cover_url.as_deref().map(str::trim).filter(|s| s.starts_with("http")) {
+    let mut fetched_cover: Option<(MimeType, Vec<u8>)> = None;
+    if let Some(local_cov) = overrides
+        .cover_local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = Path::new(local_cov);
+        if p.is_file() {
+            if let Ok(bytes) = fs::read(p) {
+                if !bytes.is_empty() && bytes.len() <= 8_388_608 {
+                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let mtype = match ext.as_str() {
+                        "png" => MimeType::Png,
+                        "webp" => MimeType::Unknown("image/webp".to_string()),
+                        _ => MimeType::Jpeg,
+                    };
+                    fetched_cover = Some((mtype, bytes));
+                }
+            }
+        }
+    } else if let Some(cover_url) = overrides.cover_url.as_deref().map(str::trim).filter(|s| s.starts_with("http")) {
         if let Ok(client) = build_http_client(proxy_setting, 12) {
             if let Ok(resp) = client.get(cover_url).send().await {
-                if resp.status().is_success() {
+                if resp.status().is_success() && resp.content_length().unwrap_or(0) <= 8_388_608 {
                     let mime = resp
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
@@ -672,26 +744,27 @@ pub async fn apply_audio_tags_and_cover(
                         .unwrap_or("image/jpeg")
                         .to_ascii_lowercase();
                     if let Ok(bytes) = resp.bytes().await {
-                        if !bytes.is_empty() {
+                        if !bytes.is_empty() && bytes.len() <= 8_388_608 {
                             let mtype = if mime.contains("png") {
                                 MimeType::Png
+                            } else if mime.contains("webp") {
+                                MimeType::Unknown("image/webp".to_string())
                             } else {
                                 MimeType::Jpeg
                             };
-                            let pic = Picture::new_unchecked(
-                                PictureType::CoverFront,
-                                Some(mtype),
-                                None,
-                                bytes.to_vec(),
-                            );
-                            if let Some(tag) = tagged.primary_tag_mut() {
-                                tag.remove_picture_type(PictureType::CoverFront);
-                                tag.push_picture(pic);
-                            }
+                            fetched_cover = Some((mtype, bytes.to_vec()));
                         }
                     }
                 }
             }
+        }
+    }
+
+    if let Some((mtype, bytes)) = fetched_cover {
+        let pic = Picture::new_unchecked(PictureType::CoverFront, Some(mtype), None, bytes);
+        if let Some(tag) = tagged.primary_tag_mut() {
+            tag.remove_picture_type(PictureType::CoverFront);
+            tag.push_picture(pic);
         }
     }
 
@@ -931,11 +1004,18 @@ pub async fn run_download_task<F>(
     }
 
     // Keep subtitle retrieval isolated in a non-fatal pass so YouTube HTTP 429 on subtitles never aborts video downloads.
-    let preset_args = match get_ytdlp_preset_args(
+    let preset_args = match get_ytdlp_preset_args_ext(
         &item.quality,
         &item.audio,
         false,
         item.sponsorblock,
+        if item.sponsorblock_categories.trim().is_empty() {
+            "sponsor"
+        } else {
+            &item.sponsorblock_categories
+        },
+        item.embed_chapters,
+        item.split_chapters,
     ) {
         Ok(a) => a,
         Err(e) => {
@@ -975,6 +1055,15 @@ pub async fn run_download_task<F>(
         format!("after_move:{FILE_PREFIX}%(filepath)s"),
     ];
     append_net_and_runtime_args(&mut args, &proxy_setting, &cookies_browser, cookies_file.as_deref());
+    if let Some(pot) = item.po_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let formatted_pot = if pot.contains(':') || pot.contains('+') {
+            pot.to_string()
+        } else {
+            format!("web.gvs+{pot}")
+        };
+        args.extend(["--extractor-args".into(), format!("youtube:po_token={formatted_pot}")]);
+    }
+    let has_split_chapters = preset_args.iter().any(|a| a == "--split-chapters");
     args.extend(preset_args);
     if !crate::presets::is_audio_quality(&item.quality)
         && !args.iter().any(|a| a == "--remux-video")
@@ -1163,23 +1252,32 @@ pub async fn run_download_task<F>(
         return;
     }
 
-    // Move downloaded media + sidecar .srt files cleanly out of stage_dir
+    // Move downloaded media (all chapter files when --split-chapters is active) + sidecar .srt files
     let mut moved_main: Option<PathBuf> = None;
-    let chosen_stage_main = final_stage_file.or_else(|| {
-        fs::read_dir(&stage_dir)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| {
-                p.is_file()
-                    && matches!(
-                        p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-                        "mp4" | "mkv" | "webm" | "mp3" | "flac" | "m4a" | "opus"
-                    )
-            })
-    });
+    let is_media_ext = |p: &Path| {
+        p.is_file()
+            && matches!(
+                p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+                "mp4" | "mkv" | "webm" | "mp3" | "flac" | "m4a" | "opus"
+            )
+    };
+    let mut stage_media_files: Vec<PathBuf> = fs::read_dir(&stage_dir)
+        .ok()
+        .into_iter()
+        .flat_map(|rd| rd.filter_map(Result::ok))
+        .map(|e| e.path())
+        .filter(|p| is_media_ext(p))
+        .collect();
+    stage_media_files.sort();
+    let chosen_stage_main = final_stage_file.clone().or_else(|| stage_media_files.first().cloned());
 
-    if let Some(src_main) = chosen_stage_main {
+    let files_to_move: Vec<PathBuf> = if has_split_chapters && stage_media_files.len() > 1 {
+        stage_media_files
+    } else {
+        chosen_stage_main.into_iter().collect()
+    };
+
+    for src_main in files_to_move {
         if src_main.is_file() {
             let mut dest = find_unique_target(&target_dir, &src_main);
             if fs::rename(&src_main, &dest).or_else(|_| fs::copy(&src_main, &dest).map(|_| ())).is_ok() {
@@ -1300,7 +1398,9 @@ pub async fn run_download_task<F>(
                         dest = relocated;
                     }
                 }
-                moved_main = Some(dest);
+                if moved_main.is_none() {
+                    moved_main = Some(dest);
+                }
             }
         }
     }
@@ -1468,6 +1568,7 @@ mod tests {
             auto_fetch_lyrics: false,
             metadata_overrides: None,
             smart_folders: false,
+            ..Default::default()
         };
 
         let cancel_notify = Arc::new(Notify::new());

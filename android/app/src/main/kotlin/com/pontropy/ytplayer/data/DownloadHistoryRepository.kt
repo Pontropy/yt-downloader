@@ -148,7 +148,30 @@ class DownloadHistoryRepository(private val context: Context) {
         val trimmed = list.take(MAX_ENTRIES)
         val tmp = File(context.filesDir, "download_history.json.tmp")
         tmp.writeText(json.encodeToString(trimmed), Charsets.UTF_8)
-        tmp.renameTo(historyFile)
+        if (!tmp.renameTo(historyFile)) {
+            historyFile.writeText(tmp.readText(Charsets.UTF_8), Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    suspend fun updateMovedPaths(movedMap: Map<String, String>) = withContext(Dispatchers.IO) {
+        if (movedMap.isEmpty()) return@withContext
+        mutex.withLock {
+            var changed = false
+            val updated = _entries.value.map { h ->
+                val replacement = movedMap[h.filePath]
+                if (replacement != null && replacement != h.filePath) {
+                    changed = true
+                    h.copy(filePath = replacement)
+                } else {
+                    h
+                }
+            }
+            if (changed) {
+                _entries.value = updated
+                saveToDisk(updated)
+            }
+        }
     }
 
     fun findExistingDuplicate(mediaKey: String, section: String): DownloadHistoryEntry? {

@@ -10,9 +10,71 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+@Serializable
+data class CustomEqPreset(
+    val id: String,
+    val name: String,
+    @SerialName("bands_db")
+    val bandsDb: List<Int> = emptyList(),
+    @SerialName("loudness_gain_mb")
+    val loudnessGainMb: Int = 0,
+)
+
+@Serializable
+data class OnlineTrackBookmark(
+    val id: String,
+    val url: String,
+    val title: String,
+    val artist: String = "",
+    val album: String = "",
+    @SerialName("thumbnail_url")
+    val thumbnailUrl: String? = null,
+    @SerialName("duration_seconds")
+    val durationSeconds: Int = 0,
+    val platform: String = "youtube_music",
+    @SerialName("playlist_ids")
+    val playlistIds: List<String> = emptyList(),
+    @SerialName("is_favorite")
+    val isFavorite: Boolean = false,
+    @SerialName("added_at_millis")
+    val addedAtMillis: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class PlayStatEntry(
+    @SerialName("media_key")
+    val mediaKey: String,
+    val title: String,
+    val artist: String = "",
+    @SerialName("thumbnail_url")
+    val thumbnailUrl: String? = null,
+    @SerialName("play_count")
+    val playCount: Int = 0,
+    @SerialName("total_seconds")
+    val totalSeconds: Long = 0L,
+    @SerialName("last_played_at_millis")
+    val lastPlayedAtMillis: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class SavedLanPeer(
+    val ip: String,
+    val port: Int,
+    val name: String = "",
+    @SerialName("last_used_at_millis")
+    val lastUsedAtMillis: Long = System.currentTimeMillis(),
+)
+
+val DEFAULT_SPONSORBLOCK_CATEGORIES: List<String> = listOf(
+    "sponsor",
+    "selfpromo",
+    "interaction",
+)
 
 @Serializable
 data class SubscribedChannel(
@@ -78,6 +140,20 @@ data class AppSettings(
     val clipboardQuickPrompt: Boolean = true,
     val autoCheckAppUpdates: Boolean = true,
     val dismissedUpdateTag: String? = null,
+    val normalizeVolume: Boolean = false,
+    val sponsorBlockCategories: List<String> = DEFAULT_SPONSORBLOCK_CATEGORIES,
+    val embedChapters: Boolean = true,
+    val splitChapters: Boolean = false,
+    val poToken: String = "",
+    val eqPresetName: String = "Выкл",
+    val eqCustomBandsDb: List<Int> = emptyList(),
+    val loudnessGainMb: Int = 0,
+    val lastPlayedEntryId: String? = null,
+    val widgetTheme: String = "dark",
+    val customEqPresets: List<CustomEqPreset> = emptyList(),
+    val onlineBookmarks: List<OnlineTrackBookmark> = emptyList(),
+    val playStats: List<PlayStatEntry> = emptyList(),
+    val savedLanPeers: List<SavedLanPeer> = emptyList(),
 ) {
     val defaultVideoPreset: QualityPreset
         get() = QualityPreset.fromIdOrNull(defaultVideoPresetId)?.takeIf { !it.isAudioOnly } ?: QualityPreset.VIDEO_MAX
@@ -86,12 +162,15 @@ data class AppSettings(
         get() = QualityPreset.fromIdOrNull(defaultMusicPresetId)?.takeIf { it.isAudioOnly } ?: QualityPreset.AUDIO_MP3
 
     fun audioCodeFor(preset: QualityPreset): String =
-        if (preset.isAudioOnly) AudioLanguages.ORIGINAL else videoAudioCode
+        if (preset.isAudioOnly) musicAudioCode else videoAudioCode
 }
 
 class AppSettingsRepository(private val context: Context) {
 
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+    }
 
     private object Keys {
         val ACTIVE_SECTION = stringPreferencesKey("active_section")
@@ -123,6 +202,20 @@ class AppSettingsRepository(private val context: Context) {
         val CLIPBOARD_QUICK_PROMPT = booleanPreferencesKey("clipboard_quick_prompt")
         val AUTO_CHECK_APP_UPDATES = booleanPreferencesKey("auto_check_app_updates")
         val DISMISSED_UPDATE_TAG = stringPreferencesKey("dismissed_update_tag")
+        val NORMALIZE_VOLUME = booleanPreferencesKey("normalize_volume")
+        val SPONSORBLOCK_CATEGORIES = stringPreferencesKey("sponsorblock_categories")
+        val EMBED_CHAPTERS = booleanPreferencesKey("embed_chapters")
+        val SPLIT_CHAPTERS = booleanPreferencesKey("split_chapters")
+        val PO_TOKEN = stringPreferencesKey("po_token")
+        val EQ_PRESET_NAME = stringPreferencesKey("eq_preset_name")
+        val EQ_CUSTOM_BANDS_DB = stringPreferencesKey("eq_custom_bands_db")
+        val LOUDNESS_GAIN_MB = intPreferencesKey("loudness_gain_mb")
+        val LAST_PLAYED_ENTRY_ID = stringPreferencesKey("last_played_entry_id")
+        val WIDGET_THEME = stringPreferencesKey("widget_theme")
+        val CUSTOM_EQ_PRESETS = stringPreferencesKey("custom_eq_presets")
+        val ONLINE_BOOKMARKS = stringPreferencesKey("online_bookmarks")
+        val PLAY_STATS = stringPreferencesKey("play_stats")
+        val SAVED_LAN_PEERS = stringPreferencesKey("saved_lan_peers")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -187,6 +280,32 @@ class AppSettingsRepository(private val context: Context) {
             clipboardQuickPrompt = prefs[Keys.CLIPBOARD_QUICK_PROMPT] ?: true,
             autoCheckAppUpdates = prefs[Keys.AUTO_CHECK_APP_UPDATES] ?: true,
             dismissedUpdateTag = prefs[Keys.DISMISSED_UPDATE_TAG]?.takeIf { it.isNotBlank() },
+            normalizeVolume = prefs[Keys.NORMALIZE_VOLUME] ?: false,
+            sponsorBlockCategories = prefs[Keys.SPONSORBLOCK_CATEGORIES]?.let { raw ->
+                runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
+            } ?: DEFAULT_SPONSORBLOCK_CATEGORIES,
+            embedChapters = prefs[Keys.EMBED_CHAPTERS] ?: true,
+            splitChapters = prefs[Keys.SPLIT_CHAPTERS] ?: false,
+            poToken = prefs[Keys.PO_TOKEN].orEmpty(),
+            eqPresetName = prefs[Keys.EQ_PRESET_NAME] ?: "Выкл",
+            eqCustomBandsDb = prefs[Keys.EQ_CUSTOM_BANDS_DB]?.let { raw ->
+                runCatching { json.decodeFromString<List<Int>>(raw) }.getOrNull()
+            } ?: emptyList(),
+            loudnessGainMb = (prefs[Keys.LOUDNESS_GAIN_MB] ?: 0).coerceIn(0, 1500),
+            lastPlayedEntryId = prefs[Keys.LAST_PLAYED_ENTRY_ID]?.takeIf { it.isNotBlank() },
+            widgetTheme = prefs[Keys.WIDGET_THEME]?.takeIf { it in setOf("dark", "light") } ?: "dark",
+            customEqPresets = prefs[Keys.CUSTOM_EQ_PRESETS]?.let { raw ->
+                runCatching { json.decodeFromString<List<CustomEqPreset>>(raw) }.getOrNull()
+            } ?: emptyList(),
+            onlineBookmarks = prefs[Keys.ONLINE_BOOKMARKS]?.let { raw ->
+                runCatching { json.decodeFromString<List<OnlineTrackBookmark>>(raw) }.getOrNull()
+            } ?: emptyList(),
+            playStats = prefs[Keys.PLAY_STATS]?.let { raw ->
+                runCatching { json.decodeFromString<List<PlayStatEntry>>(raw) }.getOrNull()
+            } ?: emptyList(),
+            savedLanPeers = prefs[Keys.SAVED_LAN_PEERS]?.let { raw ->
+                runCatching { json.decodeFromString<List<SavedLanPeer>>(raw) }.getOrNull()
+            } ?: emptyList(),
         )
     }
 
@@ -400,6 +519,249 @@ class AppSettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun setNormalizeVolume(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.NORMALIZE_VOLUME] = enabled }
+    }
+
+    suspend fun setSponsorBlockCategories(categories: List<String>) {
+        val cleaned = PresetFlagBuilder.normalizeSponsorBlockCategories(categories)
+        context.settingsDataStore.edit { it[Keys.SPONSORBLOCK_CATEGORIES] = json.encodeToString(cleaned) }
+    }
+
+    suspend fun setEmbedChapters(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.EMBED_CHAPTERS] = enabled }
+    }
+
+    suspend fun setSplitChapters(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.SPLIT_CHAPTERS] = enabled }
+    }
+
+    suspend fun setPoToken(token: String) {
+        context.settingsDataStore.edit { it[Keys.PO_TOKEN] = token.trim() }
+    }
+
+    suspend fun setEqState(presetName: String, bandsDb: List<Int>, loudnessGainMb: Int) {
+        context.settingsDataStore.edit {
+            it[Keys.EQ_PRESET_NAME] = presetName
+            it[Keys.EQ_CUSTOM_BANDS_DB] = json.encodeToString(bandsDb)
+            it[Keys.LOUDNESS_GAIN_MB] = loudnessGainMb.coerceIn(0, 1500)
+        }
+    }
+
+    suspend fun saveCustomEqPreset(name: String, bandsDb: List<Int>, loudnessGainMb: Int) {
+        val cleanedName = name.trim().ifBlank { "Мой пресет" }
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_EQ_PRESETS]?.let { raw ->
+                runCatching { json.decodeFromString<List<CustomEqPreset>>(raw) }.getOrNull()
+            } ?: emptyList()
+            val updated = current.filterNot { it.name.equals(cleanedName, ignoreCase = true) } +
+                CustomEqPreset(
+                    id = "eq_${System.currentTimeMillis()}",
+                    name = cleanedName,
+                    bandsDb = bandsDb,
+                    loudnessGainMb = loudnessGainMb.coerceIn(0, 1500),
+                )
+            prefs[Keys.CUSTOM_EQ_PRESETS] = json.encodeToString(updated.takeLast(12))
+        }
+    }
+
+    suspend fun deleteCustomEqPreset(id: String) {
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_EQ_PRESETS]?.let { raw ->
+                runCatching { json.decodeFromString<List<CustomEqPreset>>(raw) }.getOrNull()
+            } ?: emptyList()
+            prefs[Keys.CUSTOM_EQ_PRESETS] = json.encodeToString(current.filterNot { it.id == id })
+        }
+    }
+
+    suspend fun setLastPlayedEntryId(entryId: String?) {
+        context.settingsDataStore.edit {
+            if (entryId.isNullOrBlank()) it.remove(Keys.LAST_PLAYED_ENTRY_ID)
+            else it[Keys.LAST_PLAYED_ENTRY_ID] = entryId
+        }
+    }
+
+    suspend fun setWidgetTheme(theme: String) {
+        val safe = if (theme == "light") "light" else "dark"
+        context.settingsDataStore.edit { it[Keys.WIDGET_THEME] = safe }
+    }
+
+    suspend fun toggleOnlineFavorite(entry: SearchResultEntry): Boolean {
+        var nowFav = false
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.ONLINE_BOOKMARKS]?.let { raw ->
+                runCatching { json.decodeFromString<List<OnlineTrackBookmark>>(raw) }.getOrNull()
+            }.orEmpty().toMutableList()
+            val idx = current.indexOfFirst { it.id == entry.id || it.url == entry.url }
+            if (idx >= 0) {
+                val existing = current[idx]
+                nowFav = !existing.isFavorite
+                val updated = existing.copy(isFavorite = nowFav)
+                if (!updated.isFavorite && updated.playlistIds.isEmpty()) {
+                    current.removeAt(idx)
+                } else {
+                    current[idx] = updated
+                }
+            } else {
+                nowFav = true
+                current.add(
+                    0,
+                    OnlineTrackBookmark(
+                        id = entry.id.ifBlank { entry.url.hashCode().toString() },
+                        url = entry.url,
+                        title = entry.title,
+                        artist = entry.artist,
+                        album = entry.album,
+                        thumbnailUrl = entry.thumbnailUrl,
+                        durationSeconds = entry.durationSeconds,
+                        platform = entry.source.id,
+                        isFavorite = true,
+                    ),
+                )
+            }
+            prefs[Keys.ONLINE_BOOKMARKS] = json.encodeToString(current)
+        }
+        return nowFav
+    }
+
+    suspend fun toggleOnlineBookmarkInPlaylist(entry: SearchResultEntry, playlistId: String): Boolean {
+        var added = false
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.ONLINE_BOOKMARKS]?.let { raw ->
+                runCatching { json.decodeFromString<List<OnlineTrackBookmark>>(raw) }.getOrNull()
+            }.orEmpty().toMutableList()
+            val idx = current.indexOfFirst { it.id == entry.id || it.url == entry.url }
+            if (idx >= 0) {
+                val existing = current[idx]
+                val nextIds = if (playlistId in existing.playlistIds) {
+                    added = false
+                    existing.playlistIds - playlistId
+                } else {
+                    added = true
+                    existing.playlistIds + playlistId
+                }
+                val updated = existing.copy(playlistIds = nextIds)
+                if (!updated.isFavorite && updated.playlistIds.isEmpty()) {
+                    current.removeAt(idx)
+                } else {
+                    current[idx] = updated
+                }
+            } else {
+                added = true
+                current.add(
+                    0,
+                    OnlineTrackBookmark(
+                        id = entry.id.ifBlank { entry.url.hashCode().toString() },
+                        url = entry.url,
+                        title = entry.title,
+                        artist = entry.artist,
+                        album = entry.album,
+                        thumbnailUrl = entry.thumbnailUrl,
+                        durationSeconds = entry.durationSeconds,
+                        platform = entry.source.id,
+                        playlistIds = listOf(playlistId),
+                    ),
+                )
+            }
+            prefs[Keys.ONLINE_BOOKMARKS] = json.encodeToString(current)
+        }
+        return added
+    }
+
+    suspend fun mergeOnlineBookmarks(bookmarks: List<OnlineTrackBookmark>) {
+        if (bookmarks.isEmpty()) return
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.ONLINE_BOOKMARKS]?.let { raw ->
+                runCatching { json.decodeFromString<List<OnlineTrackBookmark>>(raw) }.getOrNull()
+            }.orEmpty().toMutableList()
+            bookmarks.forEach { bm ->
+                val idx = current.indexOfFirst { it.id == bm.id || it.url == bm.url }
+                if (idx >= 0) {
+                    val existing = current[idx]
+                    current[idx] = existing.copy(
+                        isFavorite = existing.isFavorite || bm.isFavorite,
+                        playlistIds = (existing.playlistIds + bm.playlistIds).distinct(),
+                    )
+                } else {
+                    current.add(bm)
+                }
+            }
+            prefs[Keys.ONLINE_BOOKMARKS] = json.encodeToString(current)
+        }
+    }
+
+    suspend fun recordPlayStat(
+        mediaKey: String,
+        title: String,
+        artist: String,
+        thumbnailUrl: String?,
+        incrementPlayCount: Boolean,
+        addSeconds: Long,
+    ) {
+        if (mediaKey.isBlank()) return
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.PLAY_STATS]?.let { raw ->
+                runCatching { json.decodeFromString<List<PlayStatEntry>>(raw) }.getOrNull()
+            }.orEmpty().toMutableList()
+            val idx = current.indexOfFirst { it.mediaKey == mediaKey }
+            val now = System.currentTimeMillis()
+            if (idx >= 0) {
+                val old = current[idx]
+                current[idx] = old.copy(
+                    title = title.ifBlank { old.title },
+                    artist = artist.ifBlank { old.artist },
+                    thumbnailUrl = thumbnailUrl ?: old.thumbnailUrl,
+                    playCount = old.playCount + if (incrementPlayCount) 1 else 0,
+                    totalSeconds = old.totalSeconds + addSeconds.coerceAtLeast(0L),
+                    lastPlayedAtMillis = now,
+                )
+            } else {
+                current.add(
+                    0,
+                    PlayStatEntry(
+                        mediaKey = mediaKey,
+                        title = title,
+                        artist = artist,
+                        thumbnailUrl = thumbnailUrl,
+                        playCount = if (incrementPlayCount) 1 else 0,
+                        totalSeconds = addSeconds.coerceAtLeast(0L),
+                        lastPlayedAtMillis = now,
+                    ),
+                )
+            }
+            val trimmed = current.sortedByDescending { it.lastPlayedAtMillis }.take(300)
+            prefs[Keys.PLAY_STATS] = json.encodeToString(trimmed)
+        }
+    }
+
+    suspend fun clearPlayStats() {
+        context.settingsDataStore.edit { it[Keys.PLAY_STATS] = json.encodeToString(emptyList<PlayStatEntry>()) }
+    }
+
+    suspend fun upsertSavedLanPeer(ip: String, port: Int, name: String) {
+        val cleanIp = ip.trim()
+        if (cleanIp.isEmpty() || port !in 1..65535) return
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.SAVED_LAN_PEERS]?.let { raw ->
+                runCatching { json.decodeFromString<List<SavedLanPeer>>(raw) }.getOrNull()
+            }.orEmpty()
+            val filtered = current.filterNot { it.ip == cleanIp && it.port == port }
+            val updated = (listOf(SavedLanPeer(cleanIp, port, name.trim())) + filtered).take(8)
+            prefs[Keys.SAVED_LAN_PEERS] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun removeSavedLanPeer(ip: String, port: Int) {
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.SAVED_LAN_PEERS]?.let { raw ->
+                runCatching { json.decodeFromString<List<SavedLanPeer>>(raw) }.getOrNull()
+            }.orEmpty()
+            prefs[Keys.SAVED_LAN_PEERS] = json.encodeToString(
+                current.filterNot { it.ip == ip && it.port == port },
+            )
+        }
+    }
+
     suspend fun applyPortableProfile(
         themeMode: AppThemeMode?,
         defaultVideoPreset: QualityPreset,
@@ -420,6 +782,12 @@ class AppSettingsRepository(private val context: Context) {
         customSearchPresets: List<String>,
         recentSearchQueries: List<String>,
         subscribedChannels: List<SubscribedChannel>,
+        normalizeVolume: Boolean = false,
+        sponsorBlockCategories: List<String> = DEFAULT_SPONSORBLOCK_CATEGORIES,
+        embedChapters: Boolean = true,
+        splitChapters: Boolean = false,
+        poToken: String = "",
+        customEqPresets: List<CustomEqPreset> = emptyList(),
     ) {
         context.settingsDataStore.edit { prefs ->
             themeMode?.let { prefs[Keys.THEME] = it.id }
@@ -441,6 +809,20 @@ class AppSettingsRepository(private val context: Context) {
             prefs[Keys.CUSTOM_SEARCH_PRESETS] = json.encodeToString(customSearchPresets)
             prefs[Keys.RECENT_SEARCHES] = json.encodeToString(recentSearchQueries)
             prefs[Keys.SUBSCRIBED_CHANNELS] = json.encodeToString(subscribedChannels)
+            prefs[Keys.NORMALIZE_VOLUME] = normalizeVolume
+            prefs[Keys.SPONSORBLOCK_CATEGORIES] = json.encodeToString(
+                PresetFlagBuilder.normalizeSponsorBlockCategories(sponsorBlockCategories),
+            )
+            prefs[Keys.EMBED_CHAPTERS] = embedChapters
+            prefs[Keys.SPLIT_CHAPTERS] = splitChapters
+            if (poToken.isNotBlank()) prefs[Keys.PO_TOKEN] = poToken.trim()
+            if (customEqPresets.isNotEmpty()) {
+                val currentEq = prefs[Keys.CUSTOM_EQ_PRESETS]?.let { raw ->
+                    runCatching { json.decodeFromString<List<CustomEqPreset>>(raw) }.getOrNull()
+                }.orEmpty()
+                val mergedEq = (currentEq + customEqPresets).distinctBy { it.name.lowercase() }.take(12)
+                prefs[Keys.CUSTOM_EQ_PRESETS] = json.encodeToString(mergedEq)
+            }
         }
     }
 

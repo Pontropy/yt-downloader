@@ -9,7 +9,8 @@ use tokio::sync::{Mutex, Notify};
 use crate::config::{
     apply_profile_backup, build_profile_backup, default_config_path, load_config, normalize_str_list,
     open_folder_in_os, resolve_item_output_dir, resolve_music_dir, resolve_video_dir, save_config,
-    valid_themes, AppConfig, MusicPlaylist, ProfileBackup, SubscribedChannel, DEFAULT_CUSTOM_PRESETS,
+    valid_themes, AppConfig, CustomEqPreset, MusicPlaylist, OnlineTrackBookmark, PlayStatEntry,
+    ProfileBackup, SavedLanPeer, SubscribedChannel, DEFAULT_CUSTOM_PRESETS,
 };
 use crate::downloader::{
     apply_audio_tags_and_cover, fetch_metadata, fetch_playlist_entries, format_probe_error_short,
@@ -21,11 +22,12 @@ use crate::history::{
     record_completed_download, save_history, DownloadHistoryEntry,
 };
 use crate::lan_sync::{
-    fetch_phone_lan_manifest, pull_tracks_from_phone_lan, LanSyncManager, LanSyncManifest,
+    fetch_phone_lan_manifest, pull_tracks_from_phone_lan_selective, LanSyncManager, LanSyncManifest,
     LanSyncStateSnapshot,
 };
 use crate::library::{
-    reorganize_music_library, scan_music_library, scan_video_library, MediaLibraryTrack,
+    export_m3u8_content, parse_m3u_playlist_with_base, reorganize_music_library, scan_music_library,
+    scan_single_music_track, scan_video_library, MediaLibraryTrack,
 };
 use crate::lyrics::{resolve_lyrics_for_track, save_local_lrc, LyricsResponse};
 use crate::media_controls::MediaControlsBridge;
@@ -52,10 +54,12 @@ use crate::updater::{
     validate_pe_executable, MIN_VALID_EXE_BYTES,
 };
 use crate::youtube::{
-    check_latest_github_release, extract_youtube_video_id, fetch_channel_popular,
-    fetch_channel_profile, fetch_ytmusic_radio, find_new_videos_since, resolve_online_streams,
-    search_youtube_authors, search_youtube_videos, search_ytmusic, ChannelProfile,
-    ChannelSearchEntry, ReleaseUpdateInfo, SearchResultEntry, DEFAULT_DESKTOP_REPO_SLUG,
+    check_latest_github_release, clean_potok_seed_query, extract_youtube_video_id,
+    fetch_channel_popular, fetch_channel_profile, fetch_ytmusic_radio_with_cookies,
+    find_new_videos_since, pick_best_potok_seed_candidate, resolve_online_streams_with_options,
+    search_youtube_authors, search_youtube_videos, search_ytmusic, test_network_proxy_connection,
+    ChannelProfile, ChannelSearchEntry, ReleaseUpdateInfo, SearchResultEntry,
+    DEFAULT_DESKTOP_REPO_SLUG,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -332,6 +336,7 @@ impl InnerState {
                         Some(track.album.clone())
                     },
                     cover_url: track.thumbnail_url.clone(),
+                    ..Default::default()
                 })
             } else {
                 None
@@ -360,10 +365,14 @@ impl InnerState {
             filename: None,
             error: None,
             download_subtitles: false,
-            sponsorblock: false,
+            sponsorblock: self.config.sponsorblock_enabled && self.config.sponsorblock_categories.contains("music_offtopic"),
             auto_fetch_lyrics: self.config.auto_fetch_lyrics,
             metadata_overrides: eff_overrides,
             smart_folders: self.config.smart_folders,
+            sponsorblock_categories: self.config.sponsorblock_categories.clone(),
+            embed_chapters: self.config.embed_chapters,
+            split_chapters: self.config.split_chapters,
+            po_token: self.config.po_token.clone(),
         };
         self.try_enqueue_item(item, false)
     }
@@ -372,6 +381,41 @@ impl InnerState {
         self.version += 1;
         if let Some(ref handle) = self.app_handle {
             let _ = handle.emit("state-changed", self.version);
+        }
+    }
+
+    pub fn bump_progress(&self, item_id: u64, percent: Option<f32>, stage_label: &str) {
+        if let Some(ref handle) = self.app_handle {
+            let total = self.queue.len().max(1);
+            let sum_pct: f32 = self
+                .queue
+                .iter()
+                .map(|q| match q.status.as_str() {
+                    "done" | "cancelled" | "error" => 100.0,
+                    _ => q.percent.unwrap_or(0.0).clamp(0.0, 100.0),
+                })
+                .sum();
+            let active_count = self
+                .queue
+                .iter()
+                .filter(|q| q.status == "pending" || q.status == "downloading")
+                .count();
+            let overall_pct = (sum_pct / total as f32).clamp(0.0, 100.0);
+            let overall_lbl = if active_count > 0 {
+                format!("Активных: {active_count} · {overall_pct:.0}%")
+            } else {
+                String::new()
+            };
+            let _ = handle.emit(
+                "download-progress",
+                serde_json::json!({
+                    "item_id": item_id,
+                    "percent": percent,
+                    "stage_label": stage_label,
+                    "overall_percent": overall_pct,
+                    "overall_label": overall_lbl,
+                }),
+            );
         }
     }
 
@@ -393,11 +437,15 @@ impl InnerState {
 
     pub fn notify(&mut self, msg: impl Into<String>, severity: &str) {
         self.next_toast_id += 1;
-        self.toast = Some(ToastEvent {
+        let toast = ToastEvent {
             id: self.next_toast_id,
             message: msg.into(),
             severity: severity.to_string(),
-        });
+        };
+        if let Some(ref handle) = self.app_handle {
+            let _ = handle.emit("app-toast", &toast);
+        }
+        self.toast = Some(toast);
         self.bump();
     }
 
@@ -482,6 +530,7 @@ pub struct SharedBackend {
     pub media_keys_flag: Arc<AtomicBool>,
     pub exit_requested_flag: Arc<AtomicBool>,
     pub media_bridge: Arc<std::sync::RwLock<Option<MediaControlsBridge>>>,
+    pub compact_restore_bounds: Arc<Mutex<Option<(f64, f64, i32, i32, bool)>>>,
 }
 
 impl SharedBackend {
@@ -568,6 +617,7 @@ impl SharedBackend {
             media_keys_flag,
             exit_requested_flag,
             media_bridge: Arc::new(std::sync::RwLock::new(None)),
+            compact_restore_bounds: Arc::new(Mutex::new(None)),
         };
 
         backend.spawn_queue_dispatcher();
@@ -710,7 +760,9 @@ impl SharedBackend {
                                                 } else {
                                                     q.stage_label = stage_label;
                                                 }
-                                                st.bump();
+                                                let q_pct = q.percent;
+                                                let q_lbl = q.stage_label.clone();
+                                                st.bump_progress(iid, q_pct, &q_lbl);
                                             }
                                         }
                                         DownloadProgressEvent::Log { text, level } => {
@@ -838,15 +890,21 @@ impl SharedBackend {
     pub fn spawn_subscription_scheduler(&self) {
         let this = self.clone();
         tokio::spawn(async move {
+            let mut last_check = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(3600 * 24))
+                .unwrap_or_else(std::time::Instant::now);
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                let should_run = {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let (should_run, interval_secs) = {
                     let st = this.inner.lock().await;
-                    st.config.auto_check_subscriptions
+                    let iv = (st.config.auto_check_interval_hours.max(1) as u64) * 3600;
+                    let ready = st.config.auto_check_subscriptions
                         && !st.config.subscribed_channels.is_empty()
-                        && !st.subscriptions.checking
+                        && !st.subscriptions.checking;
+                    (ready, iv)
                 };
-                if should_run {
+                if should_run && last_check.elapsed().as_secs() >= interval_secs {
+                    last_check = std::time::Instant::now();
                     let _ = this.check_subscriptions_internal().await;
                 }
             }
@@ -956,6 +1014,10 @@ impl SharedBackend {
                     auto_fetch_lyrics: false,
                     metadata_overrides: None,
                     smart_folders: false,
+                    sponsorblock_categories: st.config.sponsorblock_categories.clone(),
+                    embed_chapters: st.config.embed_chapters,
+                    split_chapters: st.config.split_chapters,
+                    po_token: st.config.po_token.clone(),
                 };
                 st.try_enqueue_item(item, false);
             }
@@ -1072,6 +1134,24 @@ pub async fn save_settings(
     if let Some(v) = payload.get("clipboard_watch").and_then(|x| x.as_bool()) {
         st.config.clipboard_watch = v;
     }
+    if let Some(v) = payload.get("normalize_volume").and_then(|x| x.as_bool()) {
+        st.config.normalize_volume = v;
+    }
+    if let Some(v) = payload.get("sponsorblock_categories").and_then(|x| x.as_str()) {
+        st.config.sponsorblock_categories = crate::presets::normalize_sponsorblock_categories(v);
+    }
+    if let Some(v) = payload.get("embed_chapters").and_then(|x| x.as_bool()) {
+        st.config.embed_chapters = v;
+    }
+    if let Some(v) = payload.get("split_chapters").and_then(|x| x.as_bool()) {
+        st.config.split_chapters = v;
+    }
+    if let Some(v) = payload.get("po_token") {
+        st.config.po_token = v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    if let Some(v) = payload.get("video_quality_stream").and_then(|x| x.as_str()) {
+        st.config.video_quality_stream = v.trim().to_string();
+    }
     st.config = st.config.normalized();
     state
         .minimize_to_tray_flag
@@ -1086,13 +1166,26 @@ pub async fn save_settings(
 
     let (vd, _) = resolve_video_dir(&st.config);
     let (md, _) = resolve_music_dir(&st.config);
-    st.music_library = scan_music_library(&md, &state.media_server);
-    st.video_library = scan_video_library(&vd, &state.media_server);
     let should_kick_auto_update = !old_auto_update
         && st.config.auto_update
         && !st.updates.checking
         && !st.updates.downloading
         && st.updates.ready_version.is_none();
+    drop(st);
+
+    let srv_m = state.media_server.clone();
+    let srv_v = state.media_server.clone();
+    let (mus_res, vid_res) = tokio::join!(
+        tokio::task::spawn_blocking(move || scan_music_library(&md, &srv_m)),
+        tokio::task::spawn_blocking(move || scan_video_library(&vd, &srv_v)),
+    );
+    let mut st = state.inner.lock().await;
+    if let Ok(m) = mus_res {
+        st.music_library = m;
+    }
+    if let Ok(v) = vid_res {
+        st.video_library = v;
+    }
     st.notify("Настройки сохранены", "success");
     let snap = st.snapshot();
     drop(st);
@@ -1526,10 +1619,14 @@ pub async fn confirm_download(
                     filename: None,
                     error: None,
                     download_subtitles: download_subtitles && !is_aud,
-                    sponsorblock: sponsorblock && !is_aud,
+                    sponsorblock: sponsorblock && (!is_aud || st.config.sponsorblock_categories.contains("music_offtopic")),
                     auto_fetch_lyrics: st.config.auto_fetch_lyrics && is_aud,
                     metadata_overrides: None,
                     smart_folders: is_aud && st.config.smart_folders,
+                    sponsorblock_categories: st.config.sponsorblock_categories.clone(),
+                    embed_chapters: st.config.embed_chapters,
+                    split_chapters: st.config.split_chapters,
+                    po_token: st.config.po_token.clone(),
                 };
                 if st.try_enqueue_item(item, false) {
                     enqueued_cnt += 1;
@@ -1893,6 +1990,21 @@ pub async fn check_subscriptions_now(state: State<'_, SharedBackend>) -> Result<
     state.check_subscriptions_internal().await
 }
 
+fn resolve_contained_library_path(raw: &str, cfg: &AppConfig) -> Result<(PathBuf, bool), String> {
+    let pb = PathBuf::from(raw.trim());
+    let canon_pb = pb
+        .canonicalize()
+        .map_err(|_| "Файл в медиатеке не найден.".to_string())?;
+    let (v_dir, _) = resolve_video_dir(cfg);
+    let (m_dir, _) = resolve_music_dir(cfg);
+    let in_v = v_dir.canonicalize().map(|c| canon_pb.starts_with(&c)).unwrap_or(false);
+    let in_m = m_dir.canonicalize().map(|c| canon_pb.starts_with(&c)).unwrap_or(false);
+    if !in_v && !in_m {
+        return Err("Операция разрешена только для файлов внутри медиатеки.".into());
+    }
+    Ok((canon_pb, in_v))
+}
+
 #[tauri::command]
 pub async fn open_online_player(
     url: String,
@@ -1904,7 +2016,11 @@ pub async fn open_online_player(
     state: State<'_, SharedBackend>,
 ) -> Result<(), String> {
     if is_local_file.unwrap_or(false) {
-        let stream_url = state.media_server.register_file(PathBuf::from(&url));
+        let verified_path = {
+            let st = state.inner.lock().await;
+            resolve_contained_library_path(&url, &st.config)?.0
+        };
+        let stream_url = state.media_server.register_file(verified_path);
         let mut st = state.inner.lock().await;
         st.player = PlayerModalState {
             open: true,
@@ -1925,7 +2041,7 @@ pub async fn open_online_player(
         return Ok(());
     }
 
-    let (proxy, cb, cf) = {
+    let (proxy, cb, cf, v_qual_stream, po_token) = {
         let mut st = state.inner.lock().await;
         st.player = PlayerModalState {
             open: true,
@@ -1947,12 +2063,30 @@ pub async fn open_online_player(
             st.config.proxy.clone(),
             st.config.cookies_browser.clone(),
             st.config.cookies_file.clone(),
+            st.config.video_quality_stream.clone(),
+            st.config.po_token.clone(),
         )
     };
 
     let backend = state.inner().clone();
     tokio::spawn(async move {
-        let res = resolve_online_streams(&url, false, &proxy, &cb, cf.as_deref()).await;
+        let max_h = match v_qual_stream.as_str() {
+            "480" => Some(480),
+            "720" => Some(720),
+            "1080" => Some(1080),
+            "best" => None,
+            _ => Some(1080),
+        };
+        let res = resolve_online_streams_with_options(
+            &url,
+            false,
+            max_h,
+            &proxy,
+            &cb,
+            cf.as_deref(),
+            po_token.as_deref(),
+        )
+        .await;
         let mut st = backend.inner.lock().await;
         if !st.player.open || st.player.url != url {
             return;
@@ -1997,12 +2131,13 @@ pub async fn resolve_music_play_url(
     track: SearchResultEntry,
     state: State<'_, SharedBackend>,
 ) -> Result<serde_json::Value, String> {
-    let (proxy, cb, cf) = {
+    let (proxy, cb, cf, po_token) = {
         let st = state.inner.lock().await;
         (
             st.config.proxy.clone(),
             st.config.cookies_browser.clone(),
             st.config.cookies_file.clone(),
+            st.config.po_token.clone(),
         )
     };
 
@@ -2038,7 +2173,16 @@ pub async fn resolve_music_play_url(
         )
         .await?
     } else {
-        resolve_online_streams(&actual_url, true, &proxy, &cb, cf.as_deref()).await?
+        resolve_online_streams_with_options(
+            &actual_url,
+            true,
+            None,
+            &proxy,
+            &cb,
+            cf.as_deref(),
+            po_token.as_deref(),
+        )
+        .await?
     };
 
     let proxied = state
@@ -2242,6 +2386,7 @@ pub async fn confirm_probed_music_download(
                     Some(sp.album.clone())
                 },
                 cover_url: sp.thumbnail_url.clone().or_else(|| entry.thumbnail_url.clone()),
+                ..Default::default()
             })
         } else {
             None
@@ -2327,11 +2472,23 @@ pub async fn enqueue_music_batch(
 
 #[tauri::command]
 pub async fn refresh_libraries(state: State<'_, SharedBackend>) -> Result<RuntimeSnapshot, String> {
+    let (v_dir, m_dir) = {
+        let st = state.inner.lock().await;
+        (resolve_video_dir(&st.config).0, resolve_music_dir(&st.config).0)
+    };
+    let srv_m = state.media_server.clone();
+    let srv_v = state.media_server.clone();
+    let (mus_res, vid_res) = tokio::join!(
+        tokio::task::spawn_blocking(move || scan_music_library(&m_dir, &srv_m)),
+        tokio::task::spawn_blocking(move || scan_video_library(&v_dir, &srv_v)),
+    );
     let mut st = state.inner.lock().await;
-    let (v_dir, _) = resolve_video_dir(&st.config);
-    let (m_dir, _) = resolve_music_dir(&st.config);
-    st.music_library = scan_music_library(&m_dir, &state.media_server);
-    st.video_library = scan_video_library(&v_dir, &state.media_server);
+    if let Ok(m) = mus_res {
+        st.music_library = m;
+    }
+    if let Ok(v) = vid_res {
+        st.video_library = v;
+    }
     st.bump();
     Ok(st.snapshot())
 }
@@ -2366,9 +2523,85 @@ pub async fn create_playlist(
         id: format!("pl_{}", &uuid::Uuid::new_v4().to_string()[..8]),
         name: cleaned.to_string(),
         track_paths: Vec::new(),
+        online_tracks: Vec::new(),
     });
     save_config(&st.config, Some(&st.config_path))?;
     st.notify(format!("Плейлист «{cleaned}» создан"), "success");
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn rename_playlist(
+    playlist_id: String,
+    name: String,
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let cleaned = name.trim();
+    if cleaned.is_empty() {
+        return Err("Введите новое название плейлиста.".into());
+    }
+    let mut st = state.inner.lock().await;
+    let Some(pl) = st.config.music_playlists.iter_mut().find(|p| p.id == playlist_id) else {
+        return Err("Плейлист не найден.".into());
+    };
+    pl.name = cleaned.to_string();
+    save_config(&st.config, Some(&st.config_path))?;
+    st.notify(format!("Плейлист переименован в «{cleaned}»"), "success");
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn reorder_playlist_track(
+    playlist_id: String,
+    from_idx: usize,
+    to_idx: usize,
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let mut st = state.inner.lock().await;
+    if let Some(pl) = st.config.music_playlists.iter_mut().find(|p| p.id == playlist_id) {
+        if from_idx < pl.track_paths.len() && to_idx < pl.track_paths.len() && from_idx != to_idx {
+            let item = pl.track_paths.remove(from_idx);
+            pl.track_paths.insert(to_idx, item);
+        }
+    }
+    save_config(&st.config, Some(&st.config_path))?;
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn toggle_online_favorite(
+    track: OnlineTrackBookmark,
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let mut st = state.inner.lock().await;
+    if let Some(pos) = st.config.online_favorites.iter().position(|t| t.url == track.url) {
+        st.config.online_favorites.remove(pos);
+    } else {
+        st.config.online_favorites.push(track);
+    }
+    save_config(&st.config, Some(&st.config_path))?;
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn toggle_online_track_in_playlist(
+    playlist_id: String,
+    track: OnlineTrackBookmark,
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let mut st = state.inner.lock().await;
+    if let Some(pl) = st.config.music_playlists.iter_mut().find(|p| p.id == playlist_id) {
+        if let Some(pos) = pl.online_tracks.iter().position(|t| t.url == track.url) {
+            pl.online_tracks.remove(pos);
+        } else {
+            pl.online_tracks.push(track);
+        }
+    }
+    save_config(&st.config, Some(&st.config_path))?;
     st.bump();
     Ok(st.snapshot())
 }
@@ -2415,23 +2648,67 @@ pub async fn edit_track_tags(
     title: String,
     artist: String,
     album: String,
+    year: Option<u32>,
+    genre: Option<String>,
+    track_number: Option<u32>,
+    cover_url: Option<String>,
+    cover_local_path: Option<String>,
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
-    let proxy = {
+    let (proxy, canon_pb, m_dir) = {
         let st = state.inner.lock().await;
-        st.config.proxy.clone()
+        let (verified, _) = resolve_contained_library_path(&path, &st.config)?;
+        (
+            st.config.proxy.clone(),
+            verified,
+            resolve_music_dir(&st.config).0,
+        )
     };
     let overrides = MetadataOverrides {
         title: Some(title),
         artist: Some(artist),
         album: Some(album),
-        cover_url: None,
+        cover_url,
+        cover_local_path,
+        genre: Some(genre.unwrap_or_default()),
+        year,
+        track_number,
+        clear_empty_optional: true,
     };
-    apply_audio_tags_and_cover(&PathBuf::from(&path), &overrides, &proxy).await?;
+    apply_audio_tags_and_cover(&canon_pb, &overrides, &proxy).await?;
+    let srv_single = state.media_server.clone();
+    let pb_single = canon_pb.clone();
+    let updated_single = tokio::task::spawn_blocking(move || scan_single_music_track(&pb_single, &srv_single))
+        .await
+        .ok()
+        .flatten();
+    if let Some(tr) = updated_single {
+        let mut st = state.inner.lock().await;
+        if let Some(slot) = st.music_library.iter_mut().find(|x| x.path == path || PathBuf::from(&x.path) == canon_pb) {
+            *slot = tr;
+        } else {
+            drop(st);
+            let srv_scan = state.media_server.clone();
+            let scanned = tokio::task::spawn_blocking(move || scan_music_library(&m_dir, &srv_scan))
+                .await
+                .unwrap_or_default();
+            let mut st2 = state.inner.lock().await;
+            st2.music_library = scanned;
+            st2.notify("Теги и обложка трека обновлены", "success");
+            st2.bump();
+            return Ok(st2.snapshot());
+        }
+        st.notify("Теги и обложка трека обновлены", "success");
+        st.bump();
+        return Ok(st.snapshot());
+    }
+    let srv_scan = state.media_server.clone();
+    let scanned = tokio::task::spawn_blocking(move || scan_music_library(&m_dir, &srv_scan))
+        .await
+        .unwrap_or_default();
     let mut st = state.inner.lock().await;
-    let m_dir = resolve_music_dir(&st.config).0;
-    st.music_library = scan_music_library(&m_dir, &state.media_server);
-    st.notify("Теги трека обновлены", "success");
+    st.music_library = scanned;
+    st.notify("Теги и обложка трека обновлены", "success");
     st.bump();
     Ok(st.snapshot())
 }
@@ -2441,52 +2718,54 @@ pub async fn delete_library_file(
     path: String,
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
-    let pb = PathBuf::from(&path);
-    let mut st = state.inner.lock().await;
-    let (v_dir, _) = resolve_video_dir(&st.config);
-    let (m_dir, _) = resolve_music_dir(&st.config);
-    let allowed = pb.canonicalize().ok().map(|canon_pb| {
-        let in_v = v_dir.canonicalize().map(|c| canon_pb.starts_with(&c)).unwrap_or(false);
-        let in_m = m_dir.canonicalize().map(|c| canon_pb.starts_with(&c)).unwrap_or(false);
-        (canon_pb, in_v || in_m, in_v)
-    });
-    if let Some((canon_pb, is_allowed, in_video_dir)) = allowed {
-        if !is_allowed {
-            return Err("Удаление разрешено только для файлов внутри медиатеки.".into());
-        }
-        if canon_pb.is_file() {
-            let parent = canon_pb.parent().map(|p| p.to_path_buf());
-            let stem = canon_pb.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
-            std::fs::remove_file(&canon_pb).map_err(|e| format!("Не удалось удалить файл: {e}"))?;
-            if in_video_dir {
-                if let (Some(parent_dir), Some(stem_str)) = (parent, stem) {
-                    if let Ok(rd) = std::fs::read_dir(parent_dir) {
-                        for ent in rd.filter_map(Result::ok) {
-                            let ep = ent.path();
-                            if ep.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("srt")).unwrap_or(false) {
-                                let ename = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                                if ename.strip_prefix(&stem_str).map(|rest| rest.starts_with('.')).unwrap_or(false) {
-                                    let _ = std::fs::remove_file(&ep);
-                                }
+    let (canon_pb, in_video_dir, v_dir, m_dir) = {
+        let st = state.inner.lock().await;
+        let (canon, in_v) = resolve_contained_library_path(&path, &st.config)?;
+        (canon, in_v, resolve_video_dir(&st.config).0, resolve_music_dir(&st.config).0)
+    };
+    if canon_pb.is_file() {
+        let parent = canon_pb.parent().map(|p| p.to_path_buf());
+        let stem = canon_pb.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
+        std::fs::remove_file(&canon_pb).map_err(|e| format!("Не удалось удалить файл: {e}"))?;
+        if in_video_dir {
+            if let (Some(parent_dir), Some(stem_str)) = (parent, stem) {
+                if let Ok(rd) = std::fs::read_dir(parent_dir) {
+                    for ent in rd.filter_map(Result::ok) {
+                        let ep = ent.path();
+                        if ep.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("srt")).unwrap_or(false) {
+                            let ename = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            if ename.strip_prefix(&stem_str).map(|rest| rest.starts_with('.')).unwrap_or(false) {
+                                let _ = std::fs::remove_file(&ep);
                             }
                         }
                     }
                 }
-            } else {
-                let lrc_sidecar = crate::lyrics::lrc_sidecar_path(&canon_pb);
-                if lrc_sidecar.is_file() {
-                    let _ = std::fs::remove_file(&lrc_sidecar);
-                }
+            }
+        } else {
+            let lrc_sidecar = crate::lyrics::lrc_sidecar_path(&canon_pb);
+            if lrc_sidecar.is_file() {
+                let _ = std::fs::remove_file(&lrc_sidecar);
             }
         }
     }
+    let srv_m = state.media_server.clone();
+    let srv_v = state.media_server.clone();
+    let (mus_res, vid_res) = tokio::join!(
+        tokio::task::spawn_blocking(move || scan_music_library(&m_dir, &srv_m)),
+        tokio::task::spawn_blocking(move || scan_video_library(&v_dir, &srv_v)),
+    );
+    let mut st = state.inner.lock().await;
     st.config.music_favorites.retain(|p| p != &path);
     for pl in &mut st.config.music_playlists {
         pl.track_paths.retain(|p| p != &path);
     }
     let _ = save_config(&st.config, Some(&st.config_path));
-    st.music_library = scan_music_library(&m_dir, &state.media_server);
-    st.video_library = scan_video_library(&v_dir, &state.media_server);
+    if let Ok(m) = mus_res {
+        st.music_library = m;
+    }
+    if let Ok(v) = vid_res {
+        st.video_library = v;
+    }
     st.notify("Файл удалён", "info");
     st.bump();
     Ok(st.snapshot())
@@ -2940,11 +3219,16 @@ pub async fn retry_history_download(
                     artist: if entry.artist.is_empty() { None } else { Some(entry.artist.clone()) },
                     album: if entry.album.is_empty() { None } else { Some(entry.album.clone()) },
                     cover_url: None,
+                    ..Default::default()
                 })
             } else {
                 None
             },
             smart_folders: is_aud && st.config.smart_folders,
+            sponsorblock_categories: st.config.sponsorblock_categories.clone(),
+            embed_chapters: st.config.embed_chapters,
+            split_chapters: st.config.split_chapters,
+            po_token: st.config.po_token.clone(),
         };
         st.try_enqueue_item(item, true);
         st.notify(format!("Повторная загрузка: {}", entry.title), "info");
@@ -2988,21 +3272,21 @@ pub async fn fetch_track_lyrics(
     force_refresh: bool,
     state: State<'_, SharedBackend>,
 ) -> Result<LyricsResponse, String> {
-    let proxy = {
+    let (proxy, m_dir, verified_pb) = {
         let st = state.inner.lock().await;
-        st.config.proxy.clone()
+        let pb = match file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) if save_to_file => Some(resolve_contained_library_path(raw, &st.config)?.0),
+            Some(raw) => Some(PathBuf::from(raw)),
+            None => None,
+        };
+        (st.config.proxy.clone(), resolve_music_dir(&st.config).0, pb)
     };
-    let pb = file_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
     let res = resolve_lyrics_for_track(
         &title,
         &artist,
         &album,
         duration_seconds,
-        pb.as_deref(),
+        verified_pb.as_deref(),
         save_to_file,
         force_refresh,
         &proxy,
@@ -3010,9 +3294,12 @@ pub async fn fetch_track_lyrics(
     .await?;
 
     if res.saved_to_file {
+        let srv_scan = state.media_server.clone();
+        let scanned = tokio::task::spawn_blocking(move || scan_music_library(&m_dir, &srv_scan))
+            .await
+            .unwrap_or_default();
         let mut st = state.inner.lock().await;
-        let m_dir = resolve_music_dir(&st.config).0;
-        st.music_library = scan_music_library(&m_dir, &state.media_server);
+        st.music_library = scanned;
         st.bump();
     }
     Ok(res)
@@ -3024,14 +3311,21 @@ pub async fn save_track_lyrics(
     raw_lrc: String,
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
-    let pb = PathBuf::from(file_path.trim());
+    let (pb, m_dir) = {
+        let st = state.inner.lock().await;
+        let (canon, _) = resolve_contained_library_path(&file_path, &st.config)?;
+        (canon, resolve_music_dir(&st.config).0)
+    };
     if !pb.is_file() {
         return Err("Аудиофайл для сохранения .lrc не найден.".into());
     }
     let saved = save_local_lrc(&pb, &raw_lrc)?;
+    let srv_scan = state.media_server.clone();
+    let scanned = tokio::task::spawn_blocking(move || scan_music_library(&m_dir, &srv_scan))
+        .await
+        .unwrap_or_default();
     let mut st = state.inner.lock().await;
-    let m_dir = resolve_music_dir(&st.config).0;
-    st.music_library = scan_music_library(&m_dir, &state.media_server);
+    st.music_library = scanned;
     st.notify(
         format!(
             "Текст сохранён: {}",
@@ -3143,14 +3437,63 @@ pub async fn import_profile_backup(state: State<'_, SharedBackend>) -> Result<Ru
 
 #[tauri::command]
 pub async fn start_lan_sync(state: State<'_, SharedBackend>) -> Result<RuntimeSnapshot, String> {
+    start_lan_sync_selective(Some(false), None, state).await
+}
+
+#[tauri::command]
+pub async fn start_lan_sync_selective(
+    include_videos: Option<bool>,
+    playlist_id: Option<String>,
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let inc_vid = include_videos.unwrap_or(false);
+    let (m_dir, v_dir) = {
+        let st = state.inner.lock().await;
+        (resolve_music_dir(&st.config).0, resolve_video_dir(&st.config).0)
+    };
+    let srv_m = state.media_server.clone();
+    let srv_v = state.media_server.clone();
+    let (mus_res, vid_res) = tokio::join!(
+        tokio::task::spawn_blocking(move || scan_music_library(&m_dir, &srv_m)),
+        async move {
+            if inc_vid {
+                Some(tokio::task::spawn_blocking(move || scan_video_library(&v_dir, &srv_v)).await)
+            } else {
+                None
+            }
+        }
+    );
     let (mgr, tracks, playlists, favorites, profile) = {
         let mut st = state.inner.lock().await;
-        let m_dir = resolve_music_dir(&st.config).0;
-        st.music_library = scan_music_library(&m_dir, &state.media_server);
+        if let Ok(m) = mus_res {
+            st.music_library = m;
+        }
+        if let Some(Ok(v)) = vid_res {
+            st.video_library = v;
+        }
+        let mut chosen: Vec<MediaLibraryTrack> = if let Some(pid) = playlist_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let paths: HashSet<String> = st
+                .config
+                .music_playlists
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.track_paths.iter().cloned().collect())
+                .unwrap_or_default();
+            st.music_library
+                .iter()
+                .filter(|t| paths.contains(&t.path))
+                .cloned()
+                .collect()
+        } else {
+            st.music_library.clone()
+        };
+        if inc_vid {
+            chosen.extend(st.video_library.clone());
+        }
         let profile = build_profile_backup(&st.config, &st.download_history);
         (
             st.lan_sync.clone(),
-            st.music_library.clone(),
+            chosen,
             st.config.music_playlists.clone(),
             st.config.music_favorites.clone(),
             profile,
@@ -3158,7 +3501,7 @@ pub async fn start_lan_sync(state: State<'_, SharedBackend>) -> Result<RuntimeSn
     };
     let snap = mgr.start(&tracks, &playlists, &favorites, profile).await?;
     let mut st = state.inner.lock().await;
-    st.add_log(format!("Wi-Fi передача запущена: {} (PIN {})", snap.http_url, snap.token), "info");
+    st.add_log(format!("Wi-Fi передача запущена: {} (PIN {}, файлов: {})", snap.http_url, snap.token, snap.track_count), "info");
     st.bump();
     Ok(st.snapshot())
 }
@@ -3176,57 +3519,130 @@ pub async fn fetch_radio_tracks(
     video_id: String,
     title: Option<String>,
     artist: Option<String>,
+    duration_seconds: Option<u64>,
+    mood: Option<String>,
+    seedless: Option<bool>,
+    exclude_ids: Option<Vec<String>>,
     state: State<'_, SharedBackend>,
 ) -> Result<Vec<SearchResultEntry>, String> {
-    let (proxy, cookies_browser, cookies_file) = {
+    let (proxy, cookies_browser, cookies_file, fav_seeds, lib_seeds, stats_seeds) = {
         let st = state.inner.lock().await;
         (
             st.config.proxy.clone(),
             st.config.cookies_browser.clone(),
             st.config.cookies_file.clone(),
+            st.config.online_favorites.clone(),
+            st.music_library.iter().take(12).map(|t| (t.artist.clone(), t.title.clone(), t.duration_seconds)).collect::<Vec<_>>(),
+            st.config.play_stats.clone(),
         )
     };
     let mut seed_id = extract_youtube_video_id(&video_id).unwrap_or_default();
-    if seed_id.is_empty() {
-        let q_title = title.as_deref().unwrap_or("").trim();
-        let q_artist = artist.as_deref().unwrap_or("").trim();
-        let query = format!("{q_artist} {q_title}").trim().to_string();
-        if !query.is_empty() {
-            if let Ok(found) =
-                search_ytmusic(&query, &proxy, &cookies_browser, cookies_file.as_deref()).await
-            {
-                if let Some(first) = found.first() {
-                    seed_id = extract_youtube_video_id(&first.id)
-                        .or_else(|| extract_youtube_video_id(&first.url))
-                        .unwrap_or_else(|| first.id.clone());
-                }
+    let mood_clean = mood.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let mut seed_query = if seed_id.is_empty() || seedless.unwrap_or(false) {
+        if !mood_clean.is_empty() && mood_clean != "all" {
+            match mood_clean.as_str() {
+                "energy" => "phonk electronic workout hits".to_string(),
+                "chill" => "chill lofi beats indie".to_string(),
+                "night" => "synthwave dark ambient night drive".to_string(),
+                _ => mood_clean.clone(),
+            }
+        } else {
+            let cleaned = clean_potok_seed_query(artist.as_deref().unwrap_or(""), title.as_deref().unwrap_or(""));
+            if !cleaned.is_empty() {
+                cleaned
+            } else if let Some(top_stat) = stats_seeds.iter().max_by_key(|s| s.play_count) {
+                clean_potok_seed_query(&top_stat.artist, &top_stat.title)
+            } else if let Some(fav) = fav_seeds.first() {
+                seed_id = extract_youtube_video_id(&fav.url).unwrap_or_default();
+                clean_potok_seed_query(&fav.artist, &fav.title)
+            } else if let Some((a, t, _)) = lib_seeds.first() {
+                clean_potok_seed_query(a, t)
+            } else {
+                "popular electronic indie hits".to_string()
+            }
+        }
+    } else {
+        clean_potok_seed_query(artist.as_deref().unwrap_or(""), title.as_deref().unwrap_or(""))
+    };
+
+    if seed_id.is_empty() && !seed_query.trim().is_empty() {
+        if let Ok(found) =
+            search_ytmusic(&seed_query, &proxy, &cookies_browser, cookies_file.as_deref()).await
+        {
+            if let Some(best) = pick_best_potok_seed_candidate(
+                &found,
+                artist.as_deref().unwrap_or(""),
+                title.as_deref().unwrap_or(&seed_query),
+                duration_seconds.unwrap_or(0),
+            ) {
+                seed_id = extract_youtube_video_id(&best.id)
+                    .or_else(|| extract_youtube_video_id(&best.url))
+                    .unwrap_or_else(|| best.id.clone());
             }
         }
     }
     if seed_id.is_empty() {
-        return Err("Не удалось подобрать похожие треки для авто-волны.".into());
+        seed_query.clear();
+        return Err("Не удалось подобрать похожие треки для Потока (Beta).".into());
     }
-    fetch_ytmusic_radio(&seed_id, &proxy).await
+    let _ = seed_query;
+    let raw_list = fetch_ytmusic_radio_with_cookies(&seed_id, &proxy, cookies_file.as_deref()).await?;
+    let excluded: HashSet<String> = exclude_ids
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+    let mut filtered = Vec::new();
+    for tr in raw_list {
+        let vid_low = tr.id.to_lowercase();
+        let key_low = clean_potok_seed_query(&tr.artist, &tr.title).to_lowercase();
+        if excluded.contains(&vid_low) || (!key_low.is_empty() && excluded.contains(&key_low)) {
+            continue;
+        }
+        let a_low = tr.artist.trim().to_lowercase();
+        if !a_low.is_empty() {
+            let cnt = artist_counts.entry(a_low).or_insert(0);
+            if *cnt >= 2 {
+                continue;
+            }
+            *cnt += 1;
+        }
+        filtered.push(tr);
+    }
+    Ok(filtered)
 }
 
 #[tauri::command]
 pub async fn reorganize_music_library_cmd(
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
-    let mut st = state.inner.lock().await;
-    let m_dir = resolve_music_dir(&st.config).0;
-    let mut playlists = st.config.music_playlists.clone();
-    let mut favorites = st.config.music_favorites.clone();
-    let mut history = st.download_history.clone();
+    let (m_dir, mut playlists, mut favorites, mut history) = {
+        let st = state.inner.lock().await;
+        (
+            resolve_music_dir(&st.config).0,
+            st.config.music_playlists.clone(),
+            st.config.music_favorites.clone(),
+            st.download_history.clone(),
+        )
+    };
+    let srv_scan = state.media_server.clone();
+    let (moved, total, scanned, playlists, favorites, history) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (moved, total) = reorganize_music_library(&m_dir, &mut playlists, &mut favorites, &mut history)?;
+        let scanned = scan_music_library(&m_dir, &srv_scan);
+        Ok((moved, total, scanned, playlists, favorites, history))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-    let (moved, total) = reorganize_music_library(&m_dir, &mut playlists, &mut favorites, &mut history)?;
+    let mut st = state.inner.lock().await;
     st.config.music_playlists = playlists;
     st.config.music_favorites = favorites;
     st.download_history = history;
-
     save_config(&st.config, Some(&st.config_path))?;
     save_history(&st.download_history, Some(&st.history_path))?;
-    st.music_library = scan_music_library(&m_dir, &state.media_server);
+    st.music_library = scanned;
     st.notify(
         format!("Умная сортировка: перемещено {moved} из {total} треков"),
         if moved > 0 { "success" } else { "info" },
@@ -3249,6 +3665,8 @@ pub async fn pull_phone_lan_sync(
     target: String,
     pin: Option<String>,
     import_profile: bool,
+    selected_indices: Option<Vec<usize>>,
+    pull_playlists: Option<bool>,
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
     let (base_url, token, manifest) = fetch_phone_lan_manifest(&target, pin.as_deref()).await?;
@@ -3262,33 +3680,47 @@ pub async fn pull_phone_lan_sync(
             .collect();
         (m_dir, st.config.smart_folders, names)
     };
+    let sel_set: Option<HashSet<usize>> = selected_indices.map(|v| v.into_iter().collect());
 
-    let pull = pull_tracks_from_phone_lan(
+    let pull = pull_tracks_from_phone_lan_selective(
         &base_url,
         &token,
         &manifest,
         &m_dir,
         smart_folders,
         &existing_filenames,
+        sel_set.as_ref(),
     )
     .await?;
 
+    let srv_scan = state.media_server.clone();
+    let m_dir_scan = m_dir.clone();
+    let scanned_lib = tokio::task::spawn_blocking(move || scan_music_library(&m_dir_scan, &srv_scan))
+        .await
+        .map_err(|e| e.to_string())?;
+
     let mut st = state.inner.lock().await;
-    st.music_library = scan_music_library(&m_dir, &state.media_server);
+    st.music_library = scanned_lib;
     let mut subs_added = 0usize;
     let mut pls_added = 0usize;
     let mut hist_added = 0usize;
+    let want_playlists = pull_playlists.unwrap_or(true);
     if import_profile {
         let lib_snapshot = st.music_library.clone();
         let mut cfg_clone = st.config.clone();
         let mut hist_clone = st.download_history.clone();
+        let mut prof = manifest.profile.clone();
+        if !want_playlists {
+            prof.playlists.clear();
+            prof.favorite_filenames.clear();
+            prof.favorite_paths.clear();
+        }
         let (sa, pa, ha) = apply_profile_backup(
             &mut cfg_clone,
             &mut hist_clone,
             &lib_snapshot,
-            manifest.profile,
+            prof,
         );
-        // Preserve desktop video & folder organization preferences when pulling from Android
         cfg_clone.video_formats = st.config.video_formats.clone();
         cfg_clone.video_audio = st.config.video_audio.clone();
         cfg_clone.smart_folders = st.config.smart_folders;
@@ -3298,19 +3730,70 @@ pub async fn pull_phone_lan_sync(
         pls_added = pa;
         hist_added = ha;
     }
+    if want_playlists {
+        let lib_snapshot = st.music_library.clone();
+        let resolve_by_name = |fname: &str| -> Option<String> {
+            lib_snapshot
+                .iter()
+                .find(|t| t.filename.eq_ignore_ascii_case(fname))
+                .map(|t| t.path.clone())
+        };
+        for fav in &manifest.favorite_filenames {
+            if let Some(p) = resolve_by_name(fav) {
+                if !st.config.music_favorites.contains(&p) {
+                    st.config.music_favorites.push(p);
+                }
+            }
+        }
+        for mpl in &manifest.playlists {
+            let paths: Vec<String> = mpl.track_filenames.iter().filter_map(|f| resolve_by_name(f)).collect();
+            if let Some(ex) = st.config.music_playlists.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&mpl.name)) {
+                for p in paths {
+                    if !ex.track_paths.contains(&p) {
+                        ex.track_paths.push(p);
+                    }
+                }
+            } else {
+                st.config.music_playlists.push(MusicPlaylist {
+                    id: format!("pl_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                    name: mpl.name.clone(),
+                    track_paths: paths,
+                    online_tracks: Vec::new(),
+                });
+                pls_added += 1;
+            }
+        }
+    }
+
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    st.config.saved_lan_peers.retain(|p| p.target != base_url);
+    st.config.saved_lan_peers.insert(
+        0,
+        SavedLanPeer {
+            name: pull.host_name.clone(),
+            target: base_url,
+            pin: token,
+            last_sync_epoch: now_epoch,
+        },
+    );
+    st.config.saved_lan_peers.truncate(8);
+
     let _ = save_config(&st.config, Some(&st.config_path));
     let _ = save_history(&st.download_history, Some(&st.history_path));
     st.add_log(
         format!(
-            "Синхронизация с {}: скачано треков {}, .lrc {}, подписок +{}, плейлистов +{}",
-            pull.host_name, pull.downloaded_tracks, pull.lyrics_downloaded, subs_added, pls_added
+            "Синхронизация с {}: скачано треков {}, обложек {}, .lrc {}, подписок +{}, плейлистов +{}",
+            pull.host_name, pull.downloaded_tracks, pull.covers_imported, pull.lyrics_downloaded, subs_added, pls_added
         ),
         "success",
     );
     st.notify(
         format!(
-            "С телефона {}: треков +{}, текстов +{}, плейлистов +{}, подписок +{} (история +{})",
-            pull.host_name, pull.downloaded_tracks, pull.lyrics_downloaded, pls_added, subs_added, hist_added
+            "С телефона {}: треков +{}, обложек +{}, текстов +{}, плейлистов +{} (история +{})",
+            pull.host_name, pull.downloaded_tracks, pull.covers_imported, pull.lyrics_downloaded, pls_added, hist_added
         ),
         "success",
     );
@@ -3322,31 +3805,298 @@ pub async fn pull_phone_lan_sync(
 pub async fn set_compact_mini_mode(
     compact: bool,
     window: tauri::WebviewWindow,
+    state: State<'_, SharedBackend>,
 ) -> Result<bool, String> {
     if compact {
+        let was_max = window.is_maximized().unwrap_or(false);
+        let cur_size = window.inner_size().ok();
+        let cur_pos = window.outer_position().ok();
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        {
+            let mut g = state.compact_restore_bounds.lock().await;
+            let (w, h) = cur_size
+                .map(|s| ((s.width as f64) / scale, (s.height as f64) / scale))
+                .unwrap_or((1240.0, 840.0));
+            let (x, y) = cur_pos.map(|p| (p.x, p.y)).unwrap_or((100, 100));
+            *g = Some((w.max(960.0), h.max(640.0), x, y, was_max));
+        }
         let _ = window.unmaximize();
         window
             .set_min_size(Some(tauri::LogicalSize::new(380.0, 148.0)))
             .map_err(|e| format!("Ошибка min_size: {e}"))?;
         window
-            .set_size(tauri::LogicalSize::new(430.0, 168.0))
+            .set_size(tauri::LogicalSize::new(430.0, 174.0))
             .map_err(|e| format!("Ошибка resize: {e}"))?;
         let _ = window.set_always_on_top(true);
     } else {
         let _ = window.set_always_on_top(false);
+        let prev = state.compact_restore_bounds.lock().await.take();
         window
             .set_min_size(Some(tauri::LogicalSize::new(960.0, 640.0)))
             .map_err(|e| format!("Ошибка min_size: {e}"))?;
-        window
-            .set_size(tauri::LogicalSize::new(1240.0, 840.0))
-            .map_err(|e| format!("Ошибка resize: {e}"))?;
+        if let Some((w, h, x, y, was_max)) = prev {
+            let _ = window.set_size(tauri::LogicalSize::new(w, h));
+            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+            if was_max {
+                let _ = window.maximize();
+            }
+        } else {
+            let _ = window.set_size(tauri::LogicalSize::new(1240.0, 840.0));
+        }
     }
     Ok(compact)
+}
+
+#[tauri::command]
+pub async fn pick_image_file() -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Обложка (JPG/PNG/WEBP)", &["jpg", "jpeg", "png", "webp"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(picked)
+}
+
+#[tauri::command]
+pub async fn pick_m3u_file() -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Плейлист M3U/M3U8", &["m3u", "m3u8"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(picked)
+}
+
+#[tauri::command]
+pub async fn export_m3u_playlist_cmd(
+    playlist_id: String,
+    state: State<'_, SharedBackend>,
+) -> Result<Option<String>, String> {
+    let (pl, lib) = {
+        let st = state.inner.lock().await;
+        let found = st
+            .config
+            .music_playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .cloned()
+            .ok_or_else(|| "Плейлист не найден.".to_string())?;
+        (found, st.music_library.clone())
+    };
+    let content = export_m3u8_content(&pl, &lib);
+    let def_name = format!("{}.m3u8", crate::library::sanitize_folder_segment(&pl.name, "playlist"));
+    let picked = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_file_name(&def_name)
+            .add_filter("M3U8 Playlist", &["m3u8", "m3u"])
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(dest) = picked else {
+        return Ok(None);
+    };
+    std::fs::write(&dest, content).map_err(|e| format!("Ошибка записи M3U8: {e}"))?;
+    let mut st = state.inner.lock().await;
+    st.notify(format!("Плейлист «{}» экспортирован в M3U8", pl.name), "success");
+    st.bump();
+    Ok(Some(dest.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn import_m3u_playlist_cmd(
+    file_path: Option<String>,
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let chosen = match file_path {
+        Some(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
+        _ => tokio::task::spawn_blocking(|| {
+            rfd::FileDialog::new()
+                .add_filter("M3U/M3U8 Playlist", &["m3u", "m3u8"])
+                .pick_file()
+        })
+        .await
+        .map_err(|e| e.to_string())?,
+    };
+    let Some(path) = chosen else {
+        let st = state.inner.lock().await;
+        return Ok(st.snapshot());
+    };
+    let raw = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("Ошибка чтения M3U: {e}"))?;
+    let fallback_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Импорт M3U")
+        .to_string();
+    let mut st = state.inner.lock().await;
+    let pl = parse_m3u_playlist_with_base(&raw, &fallback_name, &st.music_library, path.parent());
+    let added_cnt = pl.track_paths.len() + pl.online_tracks.len();
+    let pl_name = pl.name.clone();
+    st.config.music_playlists.push(pl);
+    save_config(&st.config, Some(&st.config_path))?;
+    st.notify(format!("Плейлист «{pl_name}» импортирован (треков: {added_cnt})"), "success");
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn record_play_stat(
+    key: String,
+    title: String,
+    artist: String,
+    added_seconds: u64,
+    increment_play: bool,
+    state: State<'_, SharedBackend>,
+) -> Result<(), String> {
+    let clean_key = key.trim();
+    if clean_key.is_empty() {
+        return Ok(());
+    }
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut st = state.inner.lock().await;
+    if let Some(stat) = st.config.play_stats.iter_mut().find(|s| s.key == clean_key) {
+        if increment_play {
+            stat.play_count += 1;
+        }
+        stat.total_seconds += added_seconds;
+        stat.last_played_epoch = now_epoch;
+        if !title.trim().is_empty() {
+            stat.title = title.trim().to_string();
+        }
+        if !artist.trim().is_empty() {
+            stat.artist = artist.trim().to_string();
+        }
+    } else {
+        st.config.play_stats.push(PlayStatEntry {
+            key: clean_key.to_string(),
+            title: title.trim().to_string(),
+            artist: artist.trim().to_string(),
+            play_count: if increment_play { 1 } else { 0 },
+            total_seconds: added_seconds,
+            last_played_epoch: now_epoch,
+        });
+    }
+    st.config.play_stats.sort_by(|a, b| b.last_played_epoch.cmp(&a.last_played_epoch));
+    st.config.play_stats.truncate(400);
+    let _ = save_config(&st.config, Some(&st.config_path));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_play_stats(state: State<'_, SharedBackend>) -> Result<RuntimeSnapshot, String> {
+    let mut st = state.inner.lock().await;
+    st.config.play_stats.clear();
+    save_config(&st.config, Some(&st.config_path))?;
+    st.notify("Статистика прослушиваний очищена", "info");
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn save_video_position(
+    key: String,
+    seconds: u64,
+    state: State<'_, SharedBackend>,
+) -> Result<(), String> {
+    let clean = key.trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let mut st = state.inner.lock().await;
+    if seconds == 0 {
+        st.config.video_positions.remove(clean);
+    } else {
+        st.config.video_positions.insert(clean.to_string(), seconds);
+        if st.config.video_positions.len() > 300 {
+            let first_key = st.config.video_positions.keys().next().cloned();
+            if let Some(k) = first_key {
+                st.config.video_positions.remove(&k);
+            }
+        }
+    }
+    let _ = save_config(&st.config, Some(&st.config_path));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_custom_eq_preset(
+    name: String,
+    bands: Vec<f32>,
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let cleaned = name.trim();
+    if cleaned.is_empty() {
+        return Err("Введите имя пресета EQ.".into());
+    }
+    let mut norm_bands = bands;
+    norm_bands.resize(10, 0.0);
+    for b in &mut norm_bands {
+        *b = if b.is_finite() { b.clamp(-12.0, 12.0) } else { 0.0 };
+    }
+    let mut st = state.inner.lock().await;
+    if let Some(ex) = st.config.custom_eq_presets.iter_mut().find(|p| p.name.eq_ignore_ascii_case(cleaned)) {
+        ex.bands = norm_bands.clone();
+    } else {
+        st.config.custom_eq_presets.push(CustomEqPreset {
+            name: cleaned.to_string(),
+            bands: norm_bands.clone(),
+        });
+    }
+    st.config.eq_preset = format!("user:{cleaned}");
+    st.config.eq_bands = norm_bands;
+    st.config = st.config.normalized();
+    save_config(&st.config, Some(&st.config_path))?;
+    st.notify(format!("Пресет EQ «{cleaned}» сохранён"), "success");
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn delete_custom_eq_preset(
+    name: String,
+    state: State<'_, SharedBackend>,
+) -> Result<RuntimeSnapshot, String> {
+    let trimmed = name.trim();
+    let mut st = state.inner.lock().await;
+    st.config.custom_eq_presets.retain(|p| !p.name.eq_ignore_ascii_case(trimmed));
+    if let Some(active_user) = st.config.eq_preset.strip_prefix("user:") {
+        if active_user.eq_ignore_ascii_case(trimmed) {
+            st.config.eq_preset = "normal".to_string();
+            st.config.eq_bands = vec![0.0; 10];
+        }
+    }
+    save_config(&st.config, Some(&st.config_path))?;
+    st.bump();
+    Ok(st.snapshot())
+}
+
+#[tauri::command]
+pub async fn test_network_proxy(
+    proxy: Option<String>,
+    state: State<'_, SharedBackend>,
+) -> Result<String, String> {
+    let eff = match proxy {
+        Some(p) if !p.trim().is_empty() => normalize_proxy_setting(Some(&p)),
+        _ => state.inner.lock().await.config.proxy.clone(),
+    };
+    test_network_proxy_connection(&eff).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::youtube::resolve_online_streams;
 
     #[tokio::test]
     #[ignore = "requires live internet access"]

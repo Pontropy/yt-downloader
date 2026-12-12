@@ -789,3 +789,25 @@ body.compact-mini-mode #music-miniplayer .mp-right {
   flex-wrap: wrap; justify-content: flex-end; gap: 4px;
 }
 body.compact-mini-mode #mp-vol { width: 70px; }
+
+/* v1.3.0: Potok (Beta), Audio Visualizer, Stats, Video Controls */
+.potok-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 11px 14px;
+  border-radius: 14px; border: 1px solid color-mix(in srgb, var(--primary) 42%, var(--border));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--primary) 13%, var(--panel)), var(--panel));
+}
+.potok-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.potok-title-row { display: flex; align-items: center; gap: 7px; }
+.potok-title { font-size: 14.5px; font-weight: 800; }
+.mp-visualizer {
+  width: 84px; height: 28px; border-radius: 6px;
+  background: color-mix(in srgb, var(--surface) 70%, transparent); flex-shrink: 0;
+}
+body.compact-mini-mode .mp-visualizer { display: none; }
+.stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 10px; }
+.stat-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;
+}
+.stat-card-num { font-size: 20px; font-weight: 800; color: var(--primary); }
+.stat-card-lbl { font-size: 11.5px; color: var(--muted); }

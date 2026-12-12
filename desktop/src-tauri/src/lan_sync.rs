@@ -1,23 +1,91 @@
-use lofty::picture::PictureType;
+use futures_util::StreamExt;
+use lofty::config::WriteOptions;
+use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::*;
 use lofty::probe::Probe;
+use lofty::tag::Tag;
 use qrcode::render::svg;
 use qrcode::QrCode;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::SeekFrom;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::config::{MusicPlaylist, ProfileBackup};
-use crate::library::{sanitize_folder_segment, smart_music_target_dir, MediaLibraryTrack};
+use crate::library::{
+    extract_audio_cover_bytes, sanitize_folder_segment, smart_music_target_dir, MediaLibraryTrack,
+};
 use crate::lyrics::lrc_sidecar_path;
 use crate::proxy_server::parse_http_range;
+
+fn de_opt_u32_flex<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flex {
+        Num(u32),
+        Str(String),
+        Null,
+    }
+    match Option::<Flex>::deserialize(deserializer)? {
+        Some(Flex::Num(n)) => Ok(Some(n)),
+        Some(Flex::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(trimmed.split('/').next().and_then(|p| p.trim().parse::<u32>().ok()))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn is_safe_lan_rel_path(raw: &str) -> bool {
+    raw.starts_with('/')
+        && !raw.starts_with("//")
+        && !raw.contains(['?', '#', '@', '\\', '\r', '\n'])
+}
+
+fn allowlisted_media_ext(raw_ext: &str) -> &'static str {
+    match raw_ext.trim().to_ascii_lowercase().as_str() {
+        "mp3" => "mp3",
+        "flac" => "flac",
+        "m4a" => "m4a",
+        "opus" => "opus",
+        "ogg" => "ogg",
+        "wav" => "wav",
+        "aac" => "aac",
+        "mp4" => "mp4",
+        "mkv" => "mkv",
+        "webm" => "webm",
+        "mov" => "mov",
+        _ => "mp3",
+    }
+}
+
+fn sanitize_content_disposition_name(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '/' | '\r' | '\n' | '\0' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    if clean.trim().is_empty() {
+        "track.bin".to_string()
+    } else {
+        clean
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanTrackManifestItem {
@@ -35,6 +103,14 @@ pub struct LanTrackManifestItem {
     pub download_path: String,
     pub lrc_path: Option<String>,
     pub cover_path: Option<String>,
+    #[serde(default)]
+    pub genre: String,
+    #[serde(default)]
+    pub year: String,
+    #[serde(default, deserialize_with = "de_opt_u32_flex")]
+    pub track_number: Option<u32>,
+    #[serde(default)]
+    pub is_video: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,7 +245,7 @@ impl LanSyncManager {
         for (idx, tr) in tracks.iter().enumerate() {
             let pb = PathBuf::from(&tr.path);
             let lrc_exists = lrc_sidecar_path(&pb).is_file();
-            let has_cover = tr.cover_url.is_some();
+            let has_cover = tr.cover_url.is_some() || extract_audio_cover_bytes(&pb).is_some();
             track_files.push(pb);
             manifest_tracks.push(LanTrackManifestItem {
                 index: idx,
@@ -186,6 +262,10 @@ impl LanSyncManager {
                 download_path: format!("/api/track/{idx}"),
                 lrc_path: if lrc_exists { Some(format!("/api/lrc/{idx}")) } else { None },
                 cover_path: if has_cover { Some(format!("/api/cover/{idx}")) } else { None },
+                genre: tr.genre.clone(),
+                year: tr.year.clone(),
+                track_number: tr.track_number,
+                is_video: tr.is_video,
             });
         }
 
@@ -401,17 +481,38 @@ async fn write_json_or_bytes(
     Ok(())
 }
 
+async fn read_lan_http_head(stream: &mut TcpStream) -> Result<String, ()> {
+    let mut raw = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let deadline = std::time::Duration::from_secs(5);
+    loop {
+        if raw.len() >= 16_384 {
+            break;
+        }
+        let n = tokio::time::timeout(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.windows(2).any(|w| w == b"\n\n") {
+            break;
+        }
+    }
+    if raw.is_empty() {
+        return Err(());
+    }
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
 async fn handle_lan_connection(
     mgr: LanSyncManager,
     mut stream: TcpStream,
     peer_ip: String,
 ) -> Result<(), ()> {
-    let mut buf = vec![0u8; 8192];
-    let n = stream.read(&mut buf).await.map_err(|_| ())?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req_text = String::from_utf8_lossy(&buf[..n]);
+    let req_text = read_lan_http_head(&mut stream).await?;
     let mut lines = req_text.lines();
     let first = lines.next().unwrap_or("");
     let parts: Vec<&str> = first.split_whitespace().collect();
@@ -498,11 +599,11 @@ async fn handle_lan_connection(
             let _ = write_json_or_bytes(&mut stream, "404 Not Found", "text/plain", b"Not found").await;
             return Ok(());
         };
-        let Ok(mut file) = File::open(track_path) else {
+        let Ok(mut file) = tokio::fs::File::open(track_path).await else {
             let _ = write_json_or_bytes(&mut stream, "404 Not Found", "text/plain", b"Missing file").await;
             return Ok(());
         };
-        let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
         let (status, start, end) = if total == 0 {
             ("200 OK", 0, 0)
         } else {
@@ -510,6 +611,7 @@ async fn handle_lan_connection(
         };
         let chunk_len = if total == 0 { 0 } else { end - start + 1 };
         let fname = track_path.file_name().and_then(|s| s.to_str()).unwrap_or("track.bin");
+        let safe_disp_name = sanitize_content_disposition_name(fname);
         let content_range_hdr = if status == "206 Partial Content" {
             format!("Content-Range: bytes {start}-{end}/{total}\r\n")
         } else {
@@ -520,21 +622,21 @@ async fn handle_lan_connection(
              Content-Type: application/octet-stream\r\n\
              Content-Length: {chunk_len}\r\n\
              {content_range_hdr}\
-             Content-Disposition: attachment; filename=\"{}\"\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Content-Disposition: attachment; filename=\"{safe_disp_name}\"\r\n\
              Accept-Ranges: bytes\r\n\
-             Connection: close\r\n\r\n",
-            fname.replace('"', "")
+             Connection: close\r\n\r\n"
         );
         if stream.write_all(hdr.as_bytes()).await.is_err() {
             return Ok(());
         }
         if method == "GET" && chunk_len > 0 {
-            let _ = file.seek(SeekFrom::Start(start));
+            let _ = file.seek(SeekFrom::Start(start)).await;
             let mut remaining = chunk_len;
             let mut buf = vec![0u8; 65_536];
             while remaining > 0 {
                 let want = (remaining as usize).min(buf.len());
-                let Ok(read_n) = file.read(&mut buf[..want]) else {
+                let Ok(read_n) = file.read(&mut buf[..want]).await else {
                     break;
                 };
                 if read_n == 0 {
@@ -559,7 +661,7 @@ async fn handle_lan_connection(
         if let Ok(idx) = idx_str.parse::<usize>() {
             if let Some(track_path) = sess.track_files.get(idx) {
                 let lrc = lrc_sidecar_path(track_path);
-                if let Ok(bytes) = std::fs::read(&lrc) {
+                if let Ok(bytes) = tokio::fs::read(&lrc).await {
                     let _ = write_json_or_bytes(&mut stream, "200 OK", "text/plain; charset=utf-8", &bytes).await;
                     return Ok(());
                 }
@@ -571,17 +673,14 @@ async fn handle_lan_connection(
 
     if let Some(idx_str) = path.strip_prefix("/api/cover/") {
         if let Ok(idx) = idx_str.parse::<usize>() {
-            if let Some(track_path) = sess.track_files.get(idx) {
-                if let Ok(probe) = Probe::open(track_path) {
-                    if let Ok(tagged) = probe.read() {
-                        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                            if let Some(pic) = tag.get_picture_type(PictureType::CoverFront).or_else(|| tag.pictures().first()) {
-                                let mime = pic.mime_type().map(|m| m.as_str()).unwrap_or("image/jpeg");
-                                let _ = write_json_or_bytes(&mut stream, "200 OK", mime, pic.data()).await;
-                                return Ok(());
-                            }
-                        }
-                    }
+            if let Some(track_path) = sess.track_files.get(idx).cloned() {
+                let cov_opt = tokio::task::spawn_blocking(move || extract_audio_cover_bytes(&track_path))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some((mime, bytes)) = cov_opt {
+                    let _ = write_json_or_bytes(&mut stream, "200 OK", &mime, &bytes).await;
+                    return Ok(());
                 }
             }
         }
@@ -600,6 +699,8 @@ pub struct PhonePullResult {
     pub downloaded_tracks: usize,
     pub skipped_existing: usize,
     pub lyrics_downloaded: usize,
+    #[serde(default)]
+    pub covers_imported: usize,
     pub imported_paths: Vec<String>,
 }
 
@@ -673,6 +774,123 @@ pub async fn fetch_phone_lan_manifest(
     Ok((base_url, token, manifest))
 }
 
+fn embed_or_save_pulled_cover(audio_path: &std::path::Path, mime: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mtype = if mime.to_ascii_lowercase().contains("png") {
+        MimeType::Png
+    } else {
+        MimeType::Jpeg
+    };
+    if let Ok(probe) = Probe::open(audio_path) {
+        if let Ok(mut tagged) = probe.read() {
+            let tag_type = tagged.primary_tag_type();
+            if tagged.primary_tag().is_none() {
+                tagged.insert_tag(Tag::new(tag_type));
+            }
+            if let Some(tag) = tagged.primary_tag_mut() {
+                let already = tag.get_picture_type(PictureType::CoverFront).is_some() || !tag.pictures().is_empty();
+                if !already {
+                    let pic = Picture::new_unchecked(PictureType::CoverFront, Some(mtype.clone()), None, bytes.to_vec());
+                    tag.push_picture(pic);
+                    if tagged.save_to_path(audio_path, WriteOptions::default()).is_ok() {
+                        return true;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    let ext = if mtype == MimeType::Png { "png" } else { "jpg" };
+    let stem = audio_path.file_stem().and_then(|s| s.to_str()).unwrap_or("cover");
+    if let Some(parent) = audio_path.parent() {
+        let sidecar = parent.join(format!("{stem}.{ext}"));
+        if !sidecar.exists() && std::fs::write(&sidecar, bytes).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+async fn backfill_pulled_extras(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    item: &LanTrackManifestItem,
+    dest_file: &std::path::Path,
+) -> (usize, usize) {
+    let mut lrc_inc = 0usize;
+    let mut cov_inc = 0usize;
+    if item.has_lrc {
+        let lrc_dest = lrc_sidecar_path(dest_file);
+        if !lrc_dest.is_file() {
+            let lrc_rel = item
+                .lrc_path
+                .as_deref()
+                .filter(|p| is_safe_lan_rel_path(p))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("/api/lrc/{}", item.index));
+            let lrc_url = format!("{base_url}{lrc_rel}?token={}", urlencoding::encode(token));
+            if let Ok(r) = client.get(&lrc_url).send().await {
+                if r.status().is_success() && r.content_length().unwrap_or(0) <= 1_048_576 {
+                    if let Ok(raw_bytes) = r.bytes().await {
+                        if raw_bytes.len() <= 1_048_576 {
+                            let txt = String::from_utf8_lossy(&raw_bytes);
+                            if !txt.trim().is_empty() && tokio::fs::write(&lrc_dest, txt.as_bytes()).await.is_ok() {
+                                lrc_inc += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let ext_low = dest_file.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let is_video_ext = matches!(ext_low.as_str(), "mp4" | "mkv" | "webm" | "mov");
+    if !item.is_video && !is_video_ext && (item.has_cover || item.cover_path.is_some()) {
+        let dest_for_probe = dest_file.to_path_buf();
+        let has_existing_cov = tokio::task::spawn_blocking(move || extract_audio_cover_bytes(&dest_for_probe).is_some())
+            .await
+            .unwrap_or(false);
+        if !has_existing_cov {
+            let cov_rel = item
+                .cover_path
+                .as_deref()
+                .filter(|p| is_safe_lan_rel_path(p))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("/api/cover/{}", item.index));
+            let cov_url = format!("{base_url}{cov_rel}?token={}", urlencoding::encode(token));
+            if let Ok(r) = client.get(&cov_url).send().await {
+                if r.status().is_success() && r.content_length().unwrap_or(0) <= 8_388_608 {
+                    let ctype = r
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("image/jpeg")
+                        .to_string();
+                    if let Ok(bytes) = r.bytes().await {
+                        if bytes.len() <= 8_388_608 {
+                            let dest_owned = dest_file.to_path_buf();
+                            let ok = tokio::task::spawn_blocking(move || {
+                                embed_or_save_pulled_cover(&dest_owned, &ctype, &bytes)
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if ok {
+                                cov_inc += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (lrc_inc, cov_inc)
+}
+
+#[allow(dead_code)]
 pub async fn pull_tracks_from_phone_lan(
     base_url: &str,
     token: &str,
@@ -681,11 +899,33 @@ pub async fn pull_tracks_from_phone_lan(
     smart_folders: bool,
     existing_filenames: &HashSet<String>,
 ) -> Result<PhonePullResult, String> {
+    pull_tracks_from_phone_lan_selective(
+        base_url,
+        token,
+        manifest,
+        music_dir,
+        smart_folders,
+        existing_filenames,
+        None,
+    )
+    .await
+}
+
+pub async fn pull_tracks_from_phone_lan_selective(
+    base_url: &str,
+    token: &str,
+    manifest: &LanSyncManifest,
+    music_dir: &std::path::Path,
+    smart_folders: bool,
+    existing_filenames: &HashSet<String>,
+    selected_indices: Option<&HashSet<usize>>,
+) -> Result<PhonePullResult, String> {
     std::fs::create_dir_all(music_dir).map_err(|e| format!("Ошибка создания папки музыки: {e}"))?;
     let client = build_lan_http_client(120)?;
     let mut downloaded_tracks = 0usize;
     let mut skipped_existing = 0usize;
     let mut lyrics_downloaded = 0usize;
+    let mut covers_imported = 0usize;
     let mut imported_paths = Vec::new();
     let mut seen_names: HashSet<String> = existing_filenames
         .iter()
@@ -693,6 +933,11 @@ pub async fn pull_tracks_from_phone_lan(
         .collect();
 
     for item in &manifest.tracks {
+        if let Some(sel) = selected_indices {
+            if !sel.contains(&item.index) {
+                continue;
+            }
+        }
         let raw_name = std::path::Path::new(&item.filename)
             .file_name()
             .and_then(|s| s.to_str())
@@ -701,11 +946,11 @@ pub async fn pull_tracks_from_phone_lan(
             std::path::Path::new(raw_name).file_stem().and_then(|s| s.to_str()).unwrap_or("track"),
             "track",
         );
-        let ext = std::path::Path::new(raw_name)
+        let raw_ext = std::path::Path::new(raw_name)
             .extension()
             .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
             .unwrap_or("mp3");
+        let ext = allowlisted_media_ext(raw_ext);
         let final_filename = format!("{safe_name}.{ext}");
 
         let target_folder = if smart_folders {
@@ -715,28 +960,29 @@ pub async fn pull_tracks_from_phone_lan(
         };
         std::fs::create_dir_all(&target_folder).map_err(|e| format!("Ошибка папки назначения: {e}"))?;
         let dest = target_folder.join(&final_filename);
+        let dedup_key = if item.artist.trim().is_empty() {
+            final_filename.to_ascii_lowercase()
+        } else {
+            format!("{}::{}", item.artist.trim().to_ascii_lowercase(), final_filename.to_ascii_lowercase())
+        };
 
-        if seen_names.contains(&final_filename.to_ascii_lowercase()) || dest.is_file() {
+        let exists_by_legacy = seen_names.contains(&final_filename.to_ascii_lowercase()) && (!smart_folders || dest.is_file());
+        if exists_by_legacy || seen_names.contains(&dedup_key) || dest.is_file() {
             skipped_existing += 1;
-            if item.has_lrc && dest.is_file() {
-                let lrc_dest = lrc_sidecar_path(&dest);
-                if !lrc_dest.is_file() {
-                    let lrc_url = format!("{base_url}/api/lrc/{}?token={}", item.index, urlencoding::encode(token));
-                    if let Ok(r) = client.get(&lrc_url).send().await {
-                        if r.status().is_success() {
-                            if let Ok(txt) = r.text().await {
-                                if !txt.trim().is_empty() && std::fs::write(&lrc_dest, txt).is_ok() {
-                                    lyrics_downloaded += 1;
-                                }
-                            }
-                        }
-                    }
-                }
+            if dest.is_file() {
+                let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &dest).await;
+                lyrics_downloaded += li;
+                covers_imported += ci;
             }
             continue;
         }
 
-        let dl_url = format!("{base_url}/api/track/{}?token={}", item.index, urlencoding::encode(token));
+        let dl_rel = if is_safe_lan_rel_path(&item.download_path) {
+            item.download_path.clone()
+        } else {
+            format!("/api/track/{}", item.index)
+        };
+        let dl_url = format!("{base_url}{dl_rel}?token={}", urlencoding::encode(token));
         let resp = client
             .get(&dl_url)
             .send()
@@ -745,27 +991,32 @@ pub async fn pull_tracks_from_phone_lan(
         if !resp.status().is_success() {
             continue;
         }
-        let bytes = resp
-            .bytes()
+        let part = target_folder.join(format!(".{final_filename}.part"));
+        let mut out_file = tokio::fs::File::create(&part)
             .await
-            .map_err(|e| format!("Ошибка чтения потока трека {}: {e}", item.title))?;
-        std::fs::write(&dest, &bytes).map_err(|e| format!("Не удалось записать файл {}: {e}", dest.display()))?;
+            .map_err(|e| format!("Не удалось создать файл {}: {e}", part.display()))?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| format!("Ошибка чтения потока трека {}: {e}", item.title))?;
+            tokio::io::AsyncWriteExt::write_all(&mut out_file, &chunk)
+                .await
+                .map_err(|e| format!("Ошибка записи трека {}: {e}", item.title))?;
+        }
+        let _ = tokio::io::AsyncWriteExt::flush(&mut out_file).await;
+        drop(out_file);
+        if tokio::fs::rename(&part, &dest).await.is_err() {
+            let _ = tokio::fs::copy(&part, &dest).await;
+            let _ = tokio::fs::remove_file(&part).await;
+        }
+
         seen_names.insert(final_filename.to_ascii_lowercase());
+        seen_names.insert(dedup_key);
         downloaded_tracks += 1;
         imported_paths.push(dest.to_string_lossy().to_string());
 
-        if item.has_lrc {
-            let lrc_url = format!("{base_url}/api/lrc/{}?token={}", item.index, urlencoding::encode(token));
-            if let Ok(r) = client.get(&lrc_url).send().await {
-                if r.status().is_success() {
-                    if let Ok(txt) = r.text().await {
-                        if !txt.trim().is_empty() && std::fs::write(lrc_sidecar_path(&dest), txt).is_ok() {
-                            lyrics_downloaded += 1;
-                        }
-                    }
-                }
-            }
-        }
+        let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &dest).await;
+        lyrics_downloaded += li;
+        covers_imported += ci;
     }
 
     Ok(PhonePullResult {
@@ -774,6 +1025,7 @@ pub async fn pull_tracks_from_phone_lan(
         downloaded_tracks,
         skipped_existing,
         lyrics_downloaded,
+        covers_imported,
         imported_paths,
     })
 }
@@ -817,6 +1069,7 @@ mod tests {
             subtitle_paths: vec![],
             has_lrc: true,
             lrc_path: Some(lrc.to_string_lossy().to_string()),
+            ..Default::default()
         };
 
         let mgr = LanSyncManager::new();
@@ -880,8 +1133,11 @@ mod tests {
 
         let mp3 = src_dir.join("Phone Track.mp3");
         let lrc = src_dir.join("Phone Track.lrc");
+        let cov = src_dir.join("Phone Track.jpg");
         std::fs::write(&mp3, b"PHONE_MP3_DATA_999").unwrap();
         std::fs::write(&lrc, b"[00:02.50]Phone lyric\n").unwrap();
+        let fake_jpg: Vec<u8> = std::iter::repeat_n(0xFFu8, 300).collect();
+        std::fs::write(&cov, &fake_jpg).unwrap();
 
         let track = MediaLibraryTrack {
             id: "ph_1".into(),
@@ -901,6 +1157,7 @@ mod tests {
             subtitle_paths: vec![],
             has_lrc: true,
             lrc_path: Some(lrc.to_string_lossy().to_string()),
+            ..Default::default()
         };
 
         let mgr = LanSyncManager::new();
@@ -908,6 +1165,7 @@ mod tests {
         let url_input = format!("ytdl-sync://127.0.0.1:{}?token={}", snap.port, snap.token);
         let (base_url, token, manifest) = fetch_phone_lan_manifest(&url_input, None).await.unwrap();
         assert_eq!(manifest.tracks.len(), 1);
+        assert!(manifest.tracks[0].has_cover);
 
         let existing = HashSet::new();
         let pull = pull_tracks_from_phone_lan(&base_url, &token, &manifest, &dst_dir, true, &existing)
@@ -915,13 +1173,234 @@ mod tests {
             .unwrap();
         assert_eq!(pull.downloaded_tracks, 1);
         assert_eq!(pull.lyrics_downloaded, 1);
+        assert_eq!(pull.covers_imported, 1);
         let expected_mp3 = dst_dir.join("Mobile Artist").join("On The Go").join("Phone Track.mp3");
         let expected_lrc = dst_dir.join("Mobile Artist").join("On The Go").join("Phone Track.lrc");
+        let expected_cov = dst_dir.join("Mobile Artist").join("On The Go").join("Phone Track.jpg");
         assert_eq!(std::fs::read(&expected_mp3).unwrap(), b"PHONE_MP3_DATA_999");
         assert_eq!(std::fs::read_to_string(&expected_lrc).unwrap(), "[00:02.50]Phone lyric\n");
+        assert_eq!(std::fs::read(&expected_cov).unwrap().len(), 300);
 
         mgr.stop();
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn lan_sync_deserializes_android_string_track_number_and_strips_crlf() {
+        let android_item = r#"{
+            "index": 0,
+            "id": "tr_1",
+            "filename": "song.mp3",
+            "title": "Song",
+            "artist": "Artist",
+            "album": "",
+            "format": "MP3",
+            "duration_seconds": 120,
+            "size_bytes": 1000,
+            "has_lrc": false,
+            "has_cover": false,
+            "download_path": "/api/track/0",
+            "lrc_path": null,
+            "cover_path": null,
+            "genre": "Electronic",
+            "year": "2026",
+            "track_number": "",
+            "is_video": false
+        }"#;
+        let item: LanTrackManifestItem = serde_json::from_str(android_item).unwrap();
+        assert_eq!(item.track_number, None);
+
+        let with_num = android_item.replace("\"track_number\": \"\"", "\"track_number\": \"3/12\"");
+        let item2: LanTrackManifestItem = serde_json::from_str(&with_num).unwrap();
+        assert_eq!(item2.track_number, Some(3));
+
+        assert_eq!(sanitize_content_disposition_name("bad\r\nX-Injected: 1\"/file.mp3"), "bad__X-Injected: 1__file.mp3");
+        assert!(!is_safe_lan_rel_path("@evil.example/cover"));
+        assert!(!is_safe_lan_rel_path("//evil.example/cover"));
+        assert!(!is_safe_lan_rel_path("/api/cover/0?token=leak"));
+        assert!(is_safe_lan_rel_path("/api/cover/0"));
+        assert_eq!(allowlisted_media_ext("exe"), "mp3");
+        assert_eq!(allowlisted_media_ext("FLAC"), "flac");
+    }
+
+    #[tokio::test]
+    async fn lan_pull_rejects_malicious_cover_path_and_unsafe_extension() {
+        let dst_dir = std::env::temp_dir().join(format!("ytdl_lansec_{}", uuid::Uuid::new_v4()));
+        let src_dir = std::env::temp_dir().join(format!("ytdl_lansrc_sec_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_mp3 = src_dir.join("Track.mp3");
+        std::fs::write(&src_mp3, b"AUDIO_BYTES").unwrap();
+
+        let track = MediaLibraryTrack {
+            id: "s1".into(),
+            path: src_mp3.to_string_lossy().to_string(),
+            filename: "Track.mp3".into(),
+            title: "Track".into(),
+            artist: "Art".into(),
+            album: "".into(),
+            format: "MP3".into(),
+            duration_seconds: 10,
+            duration_label: "0:10".into(),
+            size_bytes: 11,
+            modified_epoch: 1,
+            stream_url: String::new(),
+            cover_url: None,
+            is_video: false,
+            subtitle_paths: vec![],
+            has_lrc: false,
+            lrc_path: None,
+            ..Default::default()
+        };
+        let mgr = LanSyncManager::new();
+        let snap = mgr.start(&[track], &[], &[], ProfileBackup::default()).await.unwrap();
+        let (_, token, mut manifest) = fetch_phone_lan_manifest(
+            &format!("http://127.0.0.1:{}", snap.port),
+            Some(&snap.token),
+        )
+        .await
+        .unwrap();
+        manifest.tracks[0].filename = "../../payload.exe".into();
+        manifest.tracks[0].cover_path = Some("@127.0.0.1:9/steal".into());
+        manifest.tracks[0].download_path = "@127.0.0.1:9/steal".into();
+
+        let existing = HashSet::new();
+        let pull = pull_tracks_from_phone_lan(
+            &format!("http://127.0.0.1:{}", snap.port),
+            &token,
+            &manifest,
+            &dst_dir,
+            false,
+            &existing,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pull.downloaded_tracks, 1);
+        assert!(dst_dir.join("payload.mp3").is_file());
+        assert!(!dst_dir.parent().unwrap().join("payload.exe").exists());
+        mgr.stop();
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[tokio::test]
+    async fn lan_sync_selective_pull_bearer_range_and_existing_backfill() {
+        let parsed = parse_lan_sync_target("192.168.1.44:8765?token=111111", Some("654321")).unwrap();
+        assert_eq!(parsed, ("http://192.168.1.44:8765".into(), "654321".into()));
+        assert!(parse_lan_sync_target("192.168.1.44:8765", None).is_err());
+
+        let src_dir = std::env::temp_dir().join(format!("ytdl_lansel_src_{}", uuid::Uuid::new_v4()));
+        let dst_dir = std::env::temp_dir().join(format!("ytdl_lansel_dst_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let mp3_a = src_dir.join("Track A.mp3");
+        let lrc_a = src_dir.join("Track A.lrc");
+        let cov_a = src_dir.join("Track A.jpg");
+        let mp3_b = src_dir.join("Track B.mp3");
+        std::fs::write(&mp3_a, b"TRACK_A_BYTES_12345").unwrap();
+        std::fs::write(&lrc_a, b"[00:03.00]Track A lyric\n").unwrap();
+        std::fs::write(&cov_a, vec![0xFFu8; 320]).unwrap();
+        std::fs::write(&mp3_b, b"TRACK_B_BYTES_67890").unwrap();
+
+        let t_a = MediaLibraryTrack {
+            id: "a".into(),
+            path: mp3_a.to_string_lossy().to_string(),
+            filename: "Track A.mp3".into(),
+            title: "Track A".into(),
+            format: "MP3".into(),
+            size_bytes: 19,
+            has_lrc: true,
+            lrc_path: Some(lrc_a.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let t_b = MediaLibraryTrack {
+            id: "b".into(),
+            path: mp3_b.to_string_lossy().to_string(),
+            filename: "Track B.mp3".into(),
+            title: "Track B".into(),
+            format: "MP3".into(),
+            size_bytes: 19,
+            ..Default::default()
+        };
+
+        let mgr = LanSyncManager::new();
+        let snap = mgr.start(&[t_a, t_b], &[], &[], ProfileBackup::default()).await.unwrap();
+        let client = reqwest::Client::new();
+
+        let ping = client
+            .get(format!("http://127.0.0.1:{}/api/ping", snap.port))
+            .header("Authorization", format!("Bearer {}", snap.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ping.status().as_u16(), 200);
+        let ping_json: serde_json::Value = ping.json().await.unwrap();
+        assert_eq!(ping_json["track_count"].as_u64(), Some(2));
+
+        let range_resp = client
+            .get(format!("http://127.0.0.1:{}/api/track/0", snap.port))
+            .header("Authorization", format!("Bearer {}", snap.token))
+            .header("Range", "bytes=0-4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status().as_u16(), 206);
+        assert_eq!(&range_resp.bytes().await.unwrap()[..], b"TRACK");
+
+        let cov_resp = client
+            .get(format!("http://127.0.0.1:{}/api/cover/0?token={}", snap.port, snap.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cov_resp.status().as_u16(), 200);
+        assert_eq!(cov_resp.bytes().await.unwrap().len(), 320);
+
+        let base = format!("http://127.0.0.1:{}", snap.port);
+        let manifest = fetch_phone_lan_manifest(&base, Some(&snap.token)).await.unwrap().2;
+
+        // Selective pull of index 1 only ("Track B.mp3")
+        let sel_b = HashSet::from([1usize]);
+        let pull_b = pull_tracks_from_phone_lan_selective(
+            &base,
+            &snap.token,
+            &manifest,
+            &dst_dir,
+            false,
+            &HashSet::new(),
+            Some(&sel_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pull_b.downloaded_tracks, 1);
+        assert!(dst_dir.join("Track B.mp3").is_file());
+        assert!(!dst_dir.join("Track A.mp3").exists());
+
+        // Pre-populate Track A audio locally without cover/LRC, then backfill on sync
+        std::fs::write(dst_dir.join("Track A.mp3"), b"TRACK_A_BYTES_12345").unwrap();
+        let sel_a = HashSet::from([0usize]);
+        let existing_names = HashSet::from(["Track A.mp3".to_string()]);
+        let pull_a = pull_tracks_from_phone_lan_selective(
+            &base,
+            &snap.token,
+            &manifest,
+            &dst_dir,
+            false,
+            &existing_names,
+            Some(&sel_a),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pull_a.downloaded_tracks, 0);
+        assert_eq!(pull_a.skipped_existing, 1);
+        assert_eq!(pull_a.lyrics_downloaded, 1);
+        assert_eq!(pull_a.covers_imported, 1);
+        assert!(dst_dir.join("Track A.lrc").is_file());
+        assert!(dst_dir.join("Track A.jpg").is_file());
+
+        mgr.stop();
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
     }
 }

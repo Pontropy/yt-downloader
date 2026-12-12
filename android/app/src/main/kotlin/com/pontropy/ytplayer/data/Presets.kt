@@ -240,18 +240,38 @@ object PresetFlagBuilder {
     const val ORIGINAL_AUDIO_SELECTOR =
         "(ba[language^=und]/ba[format_note*=original]/ba[format_note*=Original]/ba[format_note!*=dub]/ba)"
 
+    private val allowedSponsorBlockCategories = linkedSetOf(
+        "sponsor",
+        "selfpromo",
+        "interaction",
+        "intro",
+        "outro",
+        "preview",
+        "filler",
+        "music_offtopic",
+    )
+
+    fun normalizeSponsorBlockCategories(categories: List<String>): List<String> =
+        categories.map { it.trim().lowercase() }
+            .filter { it in allowedSponsorBlockCategories }
+            .distinct()
+
     fun buildArgs(quality: QualityPreset, audio: AudioTrackMode): List<Pair<String, String?>> {
         return buildArgs(quality, audio.id, downloadSubtitles = false)
     }
 
     /**
-     * Build the exact yt-dlp CLI flag pairs for quality preset, audio language, subtitles, and SponsorBlock.
+     * Build the exact yt-dlp CLI flag pairs for quality preset, audio language, subtitles, SponsorBlock, chapters, and PO token.
      */
     fun buildArgs(
         quality: QualityPreset,
         audioCode: String,
         downloadSubtitles: Boolean = false,
         sponsorBlockRemoveSponsor: Boolean = false,
+        sponsorBlockCategories: List<String> = emptyList(),
+        embedChapters: Boolean = false,
+        splitChapters: Boolean = false,
+        poToken: String = "",
     ): List<Pair<String, String?>> {
         val normAudio = AudioLanguages.normalizeCode(audioCode)
         val audioSelector = if (normAudio == AudioLanguages.ORIGINAL) {
@@ -344,13 +364,66 @@ object PresetFlagBuilder {
             )
         }
 
+        val sponsorCats = normalizeSponsorBlockCategories(sponsorBlockCategories)
         val sponsorArgs = if (sponsorBlockRemoveSponsor && !quality.isAudioOnly) {
-            listOf("--sponsorblock-remove" to "sponsor")
+            listOf("--sponsorblock-remove" to (sponsorCats.ifEmpty { listOf("sponsor") }).joinToString(","))
+        } else if (sponsorBlockRemoveSponsor && quality.isAudioOnly && "music_offtopic" in sponsorCats) {
+            listOf("--sponsorblock-remove" to "music_offtopic")
         } else {
             emptyList()
         }
 
-        return baseArgs + subArgs + sponsorArgs
+        val chapterArgs = buildList {
+            if (embedChapters) add("--embed-chapters" to null)
+            if (splitChapters) add("--split-chapters" to null)
+        }
+
+        val cleanedPo = poToken.trim()
+        val poArgs = if (cleanedPo.isNotEmpty()) {
+            listOf("--extractor-args" to "youtube:po_token=$cleanedPo")
+        } else {
+            emptyList()
+        }
+
+        return baseArgs + subArgs + sponsorArgs + chapterArgs + poArgs
+    }
+}
+
+object CookiesParser {
+    fun parseNetscapeCookiesHeader(rawText: String): String {
+        if (rawText.isBlank()) return ""
+        val nowEpoch = System.currentTimeMillis() / 1000L
+        val pairs = linkedMapOf<String, String>()
+        rawText.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) return@forEach
+            val effective = when {
+                trimmed.startsWith("#HttpOnly_", ignoreCase = true) -> trimmed.substring("#HttpOnly_".length)
+                trimmed.startsWith("#") -> return@forEach
+                else -> trimmed
+            }
+            val cols = effective.split('\t')
+            if (cols.size >= 7) {
+                val domain = cols[0].trim().lowercase()
+                val allowed = domain == "youtube.com" || domain.endsWith(".youtube.com") ||
+                    domain == "google.com" || domain.endsWith(".google.com") ||
+                    domain == "youtu.be" || domain.endsWith(".youtu.be")
+                if (!allowed) return@forEach
+                val exp = cols[4].trim().toLongOrNull()
+                if (exp != null && exp > 0L && exp < nowEpoch) return@forEach
+                val name = cols[5].trim()
+                val value = cols[6].trim()
+                if (name.isNotEmpty() && !name.contains(';') && !name.contains('=') && value.isNotEmpty()) {
+                    pairs[name] = value
+                }
+            }
+        }
+        return pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    fun parseNetscapeCookiesHeader(file: java.io.File): String {
+        if (!file.isFile || file.length() <= 0L) return ""
+        return runCatching { parseNetscapeCookiesHeader(file.readText(Charsets.UTF_8)) }.getOrDefault("")
     }
 }
 

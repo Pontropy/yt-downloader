@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="brand-dot"></span>
         <span class="brand-title">YT DOWNLOADER</span>
-        <span id="app-version-pill" class="version-pill">v3.0.0 · Rust</span>
+        <span id="app-version-pill" class="version-pill">v1.3.0 · Rust</span>
       </div>
       <div class="header-pills">
         <span id="pill-proxy" class="pill" title="Текущие настройки прокси">Прокси: auto</span>
@@ -259,6 +259,24 @@
         </section>
 
         <section class="card discover-body">
+          <div id="potok-launcher-card" class="potok-card">
+            <div class="potok-head">
+              <div>
+                <div class="potok-title-row">
+                  <span class="potok-title">🌊 Поток</span>
+                  <span class="src-badge lrc">Beta</span>
+                </div>
+                <div class="hint-line">Бесконечная персональная подборка похожих треков на базе ваших вкусов</div>
+              </div>
+              <button id="btn-launch-potok" class="btn btn-primary btn-mini" type="button">▶ Запустить Поток (Beta)</button>
+            </div>
+            <div class="mode-chips">
+              <button class="mode-chip active" data-potok-mood="all" type="button">✨ Всё подряд</button>
+              <button class="mode-chip" data-potok-mood="energy" type="button">⚡ Энергия</button>
+              <button class="mode-chip" data-potok-mood="chill" type="button">☁ Чилл</button>
+              <button class="mode-chip" data-potok-mood="night" type="button">🌙 Ночной фокус</button>
+            </div>
+          </div>
           <div id="music-artist-view" class="channel-profile-view hidden"></div>
           <div id="music-search-view" class="search-results-view">
             <div id="spotify-collection-banner" class="spotify-banner hidden"></div>
@@ -285,6 +303,7 @@
               <option value="artist">По исполнителю</option>
               <option value="size">По размеру</option>
             </select>
+            <button id="btn-import-m3u" class="btn btn-secondary btn-mini" type="button" title="Импорт M3U/M3U8 плейлиста">📥 M3U</button>
             <button id="btn-new-playlist" class="btn btn-secondary" type="button">+ Плейлист</button>
             <button id="btn-refresh-mlib" class="btn btn-ghost" type="button">⟳</button>
           </div>
@@ -293,6 +312,9 @@
               <button class="mode-chip active" data-lfilter="all" type="button">Все треки</button>
               <button class="mode-chip" data-lfilter="favorites" type="button">★ Избранное</button>
               <button class="mode-chip" data-lfilter="playlists" type="button">Плейлисты</button>
+              <button class="mode-chip" data-lfilter="recent" type="button">🕒 Недавние</button>
+              <button class="mode-chip" data-lfilter="top" type="button">🔥 Топ</button>
+              <button class="mode-chip" data-lfilter="stats" type="button">📊 Статистика</button>
             </div>
             <div class="spacer"></div>
             <button id="btn-play-all-lib" class="btn btn-primary btn-mini" type="button">▶ Воспроизвести всё</button>
@@ -300,6 +322,7 @@
         </section>
 
         <section class="card discover-body">
+          <div id="music-stats-pane" class="hidden"></div>
           <div id="playlists-bar" class="playlists-grid hidden"></div>
           <div id="music-library-list" class="results-grid"></div>
         </section>
@@ -343,6 +366,7 @@
             <div id="mp-title" class="mp-title">Трек не выбран</div>
             <div id="mp-artist" class="mp-artist">—</div>
           </div>
+          <canvas id="mp-visualizer" class="mp-visualizer" width="84" height="28" title="Аудио-визуализатор"></canvas>
         </div>
         <div class="mp-center">
           <div class="mp-transport">
@@ -380,7 +404,7 @@
         </div>
         <div class="mp-right">
           <button id="mp-fav" class="q-icon-btn" type="button" title="В избранное">☆</button>
-          <button id="mp-wave-btn" class="btn btn-secondary btn-mini" type="button" title="Авто-волна YT Music после конца очереди">🌊 Волна</button>
+          <button id="mp-wave-btn" class="btn btn-secondary btn-mini" type="button" title="Поток (Beta): автопродление похожими треками">🌊 Поток</button>
           <button id="mp-queue-btn" class="btn btn-secondary btn-mini" type="button" title="Активная очередь воспроизведения (Up Next)">≡ 0</button>
           <button id="mp-lyrics-btn" class="btn btn-secondary btn-mini" type="button" title="Синхронизированный текст (.lrc) и редактор">🎤 Текст</button>
           <button id="mp-eq-btn" class="btn btn-secondary btn-mini" type="button" title="10-полосный эквалайзер">🎚 EQ</button>
@@ -486,6 +510,22 @@
           <div class="setting-switch-card">
             <label class="switch-row"><span>📝 Скачивать субтитры по умолчанию (RU / EN .srt)</span><input id="cfg-download-subtitles" type="checkbox" /></label>
             <label class="switch-row"><span>🛡 SponsorBlock по умолчанию (вырезать рекламу)</span><input id="cfg-sponsorblock" type="checkbox" /></label>
+            <label class="field-label">Категории SponsorBlock</label>
+            <select id="cfg-sb-categories" class="select-input">
+              <option value="sponsor">Реклама (sponsor)</option>
+              <option value="all">Всё лишнее (sponsor, intro, outro, selfpromo)</option>
+              <option value="music_offtopic">Для клипов и музыки (music_offtopic)</option>
+              <option value="mark:sponsor,selfpromo,intro">Только метки глав (не вырезать)</option>
+            </select>
+            <label class="switch-row"><span>📑 Вшивать главы (Embed Chapters)</span><input id="cfg-embed-chapters" type="checkbox" /></label>
+            <label class="switch-row"><span>✂ Разрезать по главам (--split-chapters)</span><input id="cfg-split-chapters" type="checkbox" /></label>
+            <label class="field-label">Макс. качество онлайн-просмотра видео</label>
+            <select id="cfg-video-stream-qual" class="select-input">
+              <option value="1080">До 1080p Full HD (по умолчанию)</option>
+              <option value="720">720p HD (экономия трафика)</option>
+              <option value="480">480p (быстрый старт)</option>
+              <option value="best">Максимум (до 4K)</option>
+            </select>
           </div>
         </div>
 
@@ -504,7 +544,8 @@
           </div>
           <div class="setting-switch-card">
             <label class="switch-row"><span>🎤 Автозагрузка текстов песен (.lrc через LRCLIB)</span><input id="cfg-auto-fetch-lyrics" type="checkbox" /></label>
-            <label class="switch-row"><span>🌊 Авто-волна похожих треков (когда очередь закончилась)</span><input id="cfg-auto-mix-wave" type="checkbox" /></label>
+            <label class="switch-row"><span>🌊 Поток (Beta): автопродление похожих треков в конце очереди</span><input id="cfg-auto-mix-wave" type="checkbox" /></label>
+            <label class="switch-row"><span>🔊 Авто-нормализация громкости треков (LUFS / Compressor)</span><input id="cfg-normalize-volume" type="checkbox" /></label>
             <label class="switch-row"><span>📂 Умные папки (Артист / Альбом) при загрузке музыки</span><input id="cfg-smart-folders" type="checkbox" /></label>
             <div style="display:flex;align-items:center;gap:10px;padding:6px 0">
               <span style="flex:1">🎚 Плавный кроссфейд между треками: <strong id="cfg-crossfade-val">Выкл</strong></span>
@@ -558,6 +599,12 @@
             <button id="btn-browse-cookies" class="btn btn-secondary" type="button">Обзор…</button>
             <button id="btn-clear-cookies" class="btn btn-ghost" type="button">Сброс</button>
           </div>
+          <label class="field-label">YouTube PO-Token (опционально, для обхода 403 / GVS)</label>
+          <div class="dir-row">
+            <input id="cfg-po-token" type="text" class="text-input" placeholder="Оставьте пустым если не требуется" />
+            <button id="btn-test-proxy" class="btn btn-secondary btn-mini" type="button">🔍 Проверить связь с YTM</button>
+          </div>
+          <div id="proxy-test-status" class="hint-line"></div>
 
           <div class="setting-switch-card">
             <div class="group-title">🔔 Подписки и фоновая проверка</div>
@@ -613,7 +660,7 @@
             <div class="update-row-head">
               <div>
                 <div class="group-title">🚀 Обновления (yt-dlp и GitHub)</div>
-                <div id="ota-current-ver" class="hint-line">Текущая версия: v3.0.0</div>
+                <div id="ota-current-ver" class="hint-line">Текущая версия: v1.3.0</div>
               </div>
               <div class="pane-actions">
                 <button id="btn-update-ytdlp" class="btn btn-secondary btn-mini" type="button">↻ Обновить yt-dlp</button>
@@ -661,11 +708,15 @@
   <div id="eq-backdrop" class="modal-backdrop hidden" aria-hidden="true">
     <div class="modal modal-wide" role="dialog" aria-modal="true">
       <div class="modal-header">
-        <h2 class="modal-title">🎚 10-полосный эквалайзер (Web Audio)</h2>
+        <h2 class="modal-title">🎚 10-полосный эквалайзер (Web Audio + Лимитер)</h2>
         <button id="eq-close-x" class="modal-close" type="button">✕</button>
       </div>
       <div class="chip-grid" id="eq-presets-row"></div>
       <div id="eq-sliders-grid" class="eq-sliders-grid"></div>
+      <div class="dir-row">
+        <input id="eq-custom-name" type="text" class="text-input" placeholder="Имя своего пресета EQ..." />
+        <button id="btn-eq-save-preset" class="btn btn-secondary btn-mini" type="button">💾 Сохранить пресет</button>
+      </div>
       <div class="modal-actions">
         <button id="btn-eq-reset" class="btn btn-ghost btn-mini" type="button">Сбросить (0 dB)</button>
         <div class="spacer"></div>
@@ -678,7 +729,7 @@
   <div id="edit-track-backdrop" class="modal-backdrop hidden" aria-hidden="true">
     <div class="modal" role="dialog" aria-modal="true">
       <div class="modal-header">
-        <h2 class="modal-title">✎ Редактировать ID3 / аудио теги</h2>
+        <h2 class="modal-title">✎ Редактировать ID3 / обложку трека</h2>
         <button id="edit-track-close-x" class="modal-close" type="button">✕</button>
       </div>
       <label class="field-label">Название трека</label>
@@ -687,6 +738,27 @@
       <input id="edit-track-artist" type="text" class="text-input" />
       <label class="field-label">Альбом</label>
       <input id="edit-track-album" type="text" class="text-input" />
+      <div class="two-col">
+        <div>
+          <label class="field-label">Жанр</label>
+          <input id="edit-track-genre" type="text" class="text-input" placeholder="Electronic / Phonk" />
+        </div>
+        <div class="two-col">
+          <div>
+            <label class="field-label">Год</label>
+            <input id="edit-track-year" type="number" min="1900" max="2099" class="text-input" placeholder="2026" />
+          </div>
+          <div>
+            <label class="field-label">№ трека</label>
+            <input id="edit-track-num" type="number" min="1" max="999" class="text-input" placeholder="1" />
+          </div>
+        </div>
+      </div>
+      <label class="field-label">Обложка (локальный файл или URL изображения)</label>
+      <div class="dir-row">
+        <input id="edit-track-cover" type="text" class="text-input" placeholder="Не менять обложку или вставьте URL / выберите файл..." />
+        <button id="btn-edit-pick-cover" class="btn btn-secondary btn-mini" type="button">🖼 Файл…</button>
+      </div>
       <div class="modal-actions">
         <div class="spacer"></div>
         <button id="btn-edit-track-cancel" class="btn btn-ghost" type="button">Отмена</button>
@@ -734,10 +806,13 @@
       </div>
 
       <div class="player-controls">
-        <button id="btn-player-play" class="btn btn-secondary btn-mini" type="button">▶ / ⏸</button>
+        <button id="btn-player-play" class="btn btn-secondary btn-mini" type="button" title="Пуск / Пауза (Space)">▶ / ⏸</button>
         <span id="player-time-cur" class="player-time">0:00</span>
         <input id="player-seek" type="range" class="player-seek" min="0" max="1000" value="0" />
         <span id="player-time-dur" class="player-time">0:00</span>
+        <button id="btn-player-mute" class="btn btn-ghost btn-mini" type="button" title="Звук (M)">🔊</button>
+        <input id="player-vol" type="range" class="mp-vol" min="0" max="1" step="0.02" value="1" title="Громкость (↑/↓)" style="width:68px" />
+        <select id="player-sub-select" class="select-input player-speed hidden" title="Субтитры (C)"></select>
         <select id="player-speed" class="select-input player-speed" title="Скорость">
           <option value="0.75">0.75x</option>
           <option value="1" selected>1.0x</option>
@@ -745,6 +820,7 @@
           <option value="1.5">1.5x</option>
           <option value="2">2.0x</option>
         </select>
+        <button id="btn-player-pip" class="btn btn-ghost btn-mini" type="button" title="Картинка в картинке (PiP)">⧉</button>
         <button id="btn-player-fs" class="btn btn-ghost btn-mini" type="button" title="На весь экран (F)">⛶</button>
       </div>
     </div>
@@ -855,7 +931,7 @@
       <div class="probe-bar-row">
         <span id="upnext-count-badge" class="src-badge">0 треков</span>
         <div class="pane-actions">
-          <button id="btn-upnext-wave" class="btn btn-secondary btn-mini" type="button">🌊 Добавить волну</button>
+          <button id="btn-upnext-wave" class="btn btn-secondary btn-mini" type="button">🌊 Добавить Поток (Beta)</button>
           <button id="btn-upnext-clear-tail" class="btn btn-ghost btn-mini" type="button">🧹 Очистить следующие</button>
         </div>
       </div>
@@ -877,6 +953,13 @@
         <button id="tab-lan-pull" class="seg-mini-btn" data-lan-tab="pull" type="button">📥 Забрать с телефона</button>
       </div>
       <div id="lan-send-pane">
+        <div class="dir-row" style="margin-bottom:8px;flex-wrap:wrap">
+          <select id="lan-send-playlist" class="select-input select-mini" style="flex:1;min-width:170px">
+            <option value="">Вся музыкальная медиатека</option>
+          </select>
+          <label class="toggle-pill" style="padding:4px 10px"><input id="lan-send-videos" type="checkbox" /><span>Включать видеотеку</span></label>
+          <button id="btn-lan-apply-filter" class="btn btn-secondary btn-mini" type="button">Применить</button>
+        </div>
         <div id="lan-sync-body" class="lan-sync-body">
           <div class="empty-state">Подготовка локального сервера...</div>
         </div>
@@ -888,7 +971,8 @@
         </div>
       </div>
       <div id="lan-pull-pane" class="hidden" style="display:flex;flex-direction:column;gap:10px">
-        <div class="muted-note">Запустите «Отдать на ПК (QR)» на телефоне (Настройки → Перенос по Wi-Fi) и введите адрес/PIN:</div>
+        <div class="muted-note">Запустите «Отдать на ПК (QR)» на телефоне (Настройки → Перенос по Wi-Fi) и введите адрес/PIN (переносятся треки, обложки, .lrc и плейлисты):</div>
+        <div id="lan-saved-peers" class="quick-tags-strip hidden"></div>
         <div class="two-col">
           <div>
             <label class="field-label">Адрес (IP:порт или ytdl-sync://...)</label>
@@ -901,10 +985,11 @@
         </div>
         <label class="switch-row"><span>Импортировать также плейлисты, избранное, подписки и историю</span><input id="lan-pull-profile" type="checkbox" checked /></label>
         <div id="lan-pull-status" class="probe-spotify-box hidden"></div>
+        <div id="lan-pull-checklist" class="playlist-list hidden" style="max-height:170px"></div>
         <div class="modal-actions">
           <button id="btn-lan-pull-probe" class="btn btn-secondary btn-mini" type="button">🔍 Проверить телефон</button>
           <div class="spacer"></div>
-          <button id="btn-lan-pull-start" class="btn btn-primary" type="button">⬇ Загрузить треки на ПК</button>
+          <button id="btn-lan-pull-start" class="btn btn-primary" type="button">⬇ Загрузить треки с обложками</button>
         </div>
       </div>
     </div>

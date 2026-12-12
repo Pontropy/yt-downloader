@@ -80,6 +80,7 @@ object SubtitleParser {
                 cues.add(SubtitleCue(startMs = startMs, endMs = endMs, text = rawText))
             }
         }
+        cues.sortBy { it.startMs }
         return cues
     }
 

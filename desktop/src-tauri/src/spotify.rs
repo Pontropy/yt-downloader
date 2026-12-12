@@ -365,6 +365,7 @@ pub async fn resolve_matching_audio_source(
         },
         album: None,
         cover_url: None,
+        ..Default::default()
     };
     Ok((chosen, overrides))
 }

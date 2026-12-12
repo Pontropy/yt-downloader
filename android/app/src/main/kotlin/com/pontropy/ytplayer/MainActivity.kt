@@ -1,11 +1,17 @@
 package com.pontropy.ytplayer
 
 import android.Manifest
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon as AndroidIcon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -53,6 +59,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -102,8 +109,10 @@ import com.pontropy.ytplayer.data.PendingDownloadSpec
 import com.pontropy.ytplayer.data.PreviewState
 import com.pontropy.ytplayer.data.ProfileBackupManager
 import com.pontropy.ytplayer.data.QueueItemStatus
+import com.pontropy.ytplayer.data.SearchResultEntry
 import com.pontropy.ytplayer.data.SearchSource
 import com.pontropy.ytplayer.data.UrlValidator
+import com.pontropy.ytplayer.data.YoutubeApiClient
 import com.pontropy.ytplayer.ui.download.DownloadPickerSheet
 import com.pontropy.ytplayer.ui.download.DownloadTabScreen
 import com.pontropy.ytplayer.ui.download.MusicSourcePickerSheet
@@ -115,10 +124,13 @@ import com.pontropy.ytplayer.ui.player.MiniPlayerBar
 import com.pontropy.ytplayer.ui.search.SearchTabScreen
 import com.pontropy.ytplayer.ui.settings.LanSyncDialog
 import com.pontropy.ytplayer.ui.settings.SettingsTabScreen
+import com.pontropy.ytplayer.ui.settings.YouTubeWebLoginDialog
 import com.pontropy.ytplayer.ui.theme.YTPlayerTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private enum class AppTab(val title: String, val icon: ImageVector) {
@@ -131,17 +143,93 @@ private enum class AppTab(val title: String, val icon: ImageVector) {
 class MainActivity : ComponentActivity() {
 
     private var pendingSharedUrl by mutableStateOf<String?>(null)
+    private var pendingSharedMultipleUrls by mutableStateOf<List<String>?>(null)
+    private var openFullPlayerNonce by mutableStateOf(0)
     private var isInPipState by mutableStateOf(false)
     private var activeVideoInFullPlayer = false
     private var pendingSnackbarMessage by mutableStateOf<Pair<Long, String>?>(null)
     private var windowFocusTick by mutableStateOf(0)
+    private var pendingCoverCallback: ((String) -> Unit)? = null
+    private var pendingExportM3uContent: String = ""
+
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            val app = application as? YTPlayerApplication ?: return
+            when (intent?.getIntExtra(EXTRA_PIP_CONTROL_CODE, -1)) {
+                PIP_CONTROL_RW -> app.playerController.seekBy(-10_000L)
+                PIP_CONTROL_PLAY_PAUSE -> app.playerController.togglePlayPause()
+                PIP_CONTROL_FF -> app.playerController.seekBy(10_000L)
+            }
+        }
+    }
+
+    private val pickCoverImageLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val cb = pendingCoverCallback
+        pendingCoverCallback = null
+        if (uri != null && cb != null) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val dest = File(cacheDir, "picked_cover_${System.currentTimeMillis()}.jpg")
+                val ok = runCatching {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { out -> input.copyTo(out) }
+                    }
+                    dest.isFile && dest.length() > 256L
+                }.getOrDefault(false)
+                if (ok) {
+                    withContext(Dispatchers.Main) { cb(dest.absolutePath) }
+                }
+            }
+        }
+    }
+
+    private val exportM3uLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("audio/x-mpegurl")
+    ) { uri ->
+        if (uri != null && pendingExportM3uContent.isNotBlank()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val res = runCatching {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(pendingExportM3uContent.toByteArray(Charsets.UTF_8))
+                    } ?: error("Ошибка записи")
+                }
+                pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
+                    onSuccess = { "Плейлист .m3u8 сохранён" },
+                    onFailure = { "Ошибка экспорта: ${it.message}" },
+                )
+            }
+        }
+    }
+
+    private val importM3uLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val app = application as YTPlayerApplication
+            lifecycleScope.launch(Dispatchers.IO) {
+                val res = runCatching {
+                    val raw = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: error("Не удалось открыть .m3u")
+                    app.libraryRepository.importM3uPlaylist("", raw)
+                }
+                pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
+                    onSuccess = { (pl, matched) ->
+                        if (pl != null) "Импортирован «${pl.name}» (совпало треков: $matched)"
+                        else "Плейлист пуст"
+                    },
+                    onFailure = { "Ошибка импорта .m3u: ${it.message}" },
+                )
+            }
+        }
+    }
 
     private val exportProfileLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
             val app = application as YTPlayerApplication
-            lifecycleScope.launch {
+            lifecycleScope.launch(Dispatchers.IO) {
                 val res = runCatching {
                     val s = app.settingsRepository.settingsFlow.first()
                     val backup = ProfileBackupManager.buildBackup(
@@ -168,7 +256,7 @@ class MainActivity : ComponentActivity() {
     ) { uri ->
         if (uri != null) {
             val app = application as YTPlayerApplication
-            lifecycleScope.launch {
+            lifecycleScope.launch(Dispatchers.IO) {
                 val res = runCatching {
                     val raw = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
                         it.readText()
@@ -230,7 +318,7 @@ class MainActivity : ComponentActivity() {
     ) { uri ->
         if (uri != null) {
             val app = application as YTPlayerApplication
-            lifecycleScope.launch {
+            lifecycleScope.launch(Dispatchers.IO) {
                 val ok = runCatching {
                     contentResolver.openInputStream(uri)?.use { input ->
                         val bytes = input.readBytes()
@@ -250,6 +338,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         applyPreferredHighRefreshRate()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(pipActionReceiver, IntentFilter(ACTION_PIP_CONTROL), RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(pipActionReceiver, IntentFilter(ACTION_PIP_CONTROL))
+        }
         handleIncomingIntent(intent)
         requestNotificationsIfNeeded()
 
@@ -295,6 +388,8 @@ class MainActivity : ComponentActivity() {
             var isFullPlayerOpen by rememberSaveable { mutableStateOf(false) }
             var isEqDialogOpen by rememberSaveable { mutableStateOf(false) }
             var isLanSyncDialogOpen by remember { mutableStateOf(false) }
+            var isYouTubeLoginOpen by remember { mutableStateOf(false) }
+            var addOnlineToPlaylistTarget by remember { mutableStateOf<SearchResultEntry?>(null) }
             var autoUpdateDialogDismissed by rememberSaveable { mutableStateOf(false) }
             var autoUpdateInDialog by remember { mutableStateOf(false) }
             var pickerUrls by remember { mutableStateOf<List<String>?>(null) }
@@ -384,6 +479,12 @@ class MainActivity : ComponentActivity() {
                 !playerState.currentEntry!!.isAudioOnly &&
                 playerState.isPlaying
 
+            LaunchedEffect(activeVideoInFullPlayer, playerState.isPlaying) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode) {
+                    runCatching { setPictureInPictureParams(buildVideoPipParams(playerState.isPlaying)) }
+                }
+            }
+
             // Handle shared URLs coming from YouTube / YouTube Music / SoundCloud / Spotify app
             LaunchedEffect(pendingSharedUrl) {
                 val shared = pendingSharedUrl ?: return@LaunchedEffect
@@ -396,6 +497,24 @@ class MainActivity : ComponentActivity() {
                 app.downloadController.fetchPreview(shared) { app.ensureEngineReady() }
                 app.downloadController.clearPlaylistState()
                 pickerUrls = listOf(shared)
+            }
+
+            LaunchedEffect(pendingSharedMultipleUrls) {
+                val urls = pendingSharedMultipleUrls ?: return@LaunchedEffect
+                pendingSharedMultipleUrls = null
+                if (urls.isNotEmpty()) {
+                    urlInput = urls.joinToString("\n")
+                    currentTab = AppTab.DOWNLOAD
+                    isFullPlayerOpen = false
+                    pickerUrls = urls
+                }
+            }
+
+            LaunchedEffect(openFullPlayerNonce, playerState.currentEntry?.id) {
+                if (openFullPlayerNonce > 0 && playerState.currentEntry != null) {
+                    isFullPlayerOpen = true
+                    openFullPlayerNonce = 0
+                }
             }
 
             // Debounced metadata preview on typing
@@ -821,6 +940,23 @@ class MainActivity : ComponentActivity() {
                                                     urlInput = item.url
                                                     currentTab = AppTab.DOWNLOAD
                                                 },
+                                                onLaunchPotok = { mood ->
+                                                    app.playerController.launchPotokFlow(mood)
+                                                    isFullPlayerOpen = true
+                                                },
+                                                isPotokLoading = playerState.waveLoading,
+                                                onlineBookmarks = settings.onlineBookmarks,
+                                                onToggleOnlineFavorite = { entry ->
+                                                    scope.launch {
+                                                        val nowFav = app.settingsRepository.toggleOnlineFavorite(entry)
+                                                        snackbarHostState.showSnackbar(
+                                                            if (nowFav) "В избранном: ${entry.title}" else "Убрано из избранного",
+                                                        )
+                                                    }
+                                                },
+                                                onAddOnlineToPlaylist = { entry ->
+                                                    addOnlineToPlaylistTarget = entry
+                                                },
                                             )
                                         }
 
@@ -851,9 +987,33 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onEditEntryTags = { entry, title, artist, album ->
                                                     scope.launch {
-                                                        app.libraryRepository.updateEntryMetadata(entry.id, title, artist, album)
-                                                        snackbarHostState.showSnackbar("Теги обновлены")
+                                                        val ok = app.libraryRepository.updateEntryMetadata(entry.id, title, artist, album)
+                                                        snackbarHostState.showSnackbar(
+                                                            if (ok) "Теги обновлены" else "Каталог обновлён, но ffmpeg не пересобрал файл",
+                                                        )
                                                     }
+                                                },
+                                                onEditEntryTagsExtended = { entry, title, artist, album, genre, year, trackNo, coverLocal ->
+                                                    scope.launch {
+                                                        val ok = app.libraryRepository.updateEntryMetadata(
+                                                            entryId = entry.id,
+                                                            title = title,
+                                                            artist = artist,
+                                                            album = album,
+                                                            genre = genre,
+                                                            year = year,
+                                                            trackNumber = trackNo,
+                                                            coverUrl = null,
+                                                            coverLocalPath = coverLocal,
+                                                        )
+                                                        snackbarHostState.showSnackbar(
+                                                            if (ok) "Теги и обложка обновлены" else "Каталог обновлён, но ffmpeg не пересобрал файл",
+                                                        )
+                                                    }
+                                                },
+                                                onPickCoverImage = { cb ->
+                                                    pendingCoverCallback = cb
+                                                    pickCoverImageLauncher.launch(arrayOf("image/*"))
                                                 },
                                                 onOpenEqualizer = { isEqDialogOpen = true },
                                                 onShareEntry = { entry -> shareMediaEntry(app, entry) },
@@ -872,6 +1032,19 @@ class MainActivity : ComponentActivity() {
                                                 onDeletePlaylist = { plId ->
                                                     scope.launch { app.libraryRepository.deletePlaylist(plId) }
                                                 },
+                                                onRenamePlaylist = { plId, name ->
+                                                    scope.launch { app.libraryRepository.renamePlaylist(plId, name) }
+                                                },
+                                                onReorderPlaylistEntry = { plId, fromIdx, toIdx ->
+                                                    scope.launch { app.libraryRepository.reorderPlaylistEntry(plId, fromIdx, toIdx) }
+                                                },
+                                                onExportPlaylistM3u = { plId ->
+                                                    pendingExportM3uContent = app.libraryRepository.exportM3uPlaylist(plId)
+                                                    exportM3uLauncher.launch("playlist.m3u8")
+                                                },
+                                                onImportPlaylistM3u = {
+                                                    importM3uLauncher.launch(arrayOf("audio/x-mpegurl", "audio/mpegurl", "text/*", "*/*"))
+                                                },
                                                 onAddEntryToPlaylist = { plId, entryId ->
                                                     scope.launch {
                                                         app.libraryRepository.addEntryToPlaylist(plId, entryId)
@@ -884,6 +1057,41 @@ class MainActivity : ComponentActivity() {
                                                     }
                                                 },
                                                 onOpenLanSync = { isLanSyncDialogOpen = true },
+                                                onlineBookmarks = settings.onlineBookmarks,
+                                                playStats = settings.playStats,
+                                                onPlayOnlineBookmark = { bm ->
+                                                    val sr = SearchResultEntry(
+                                                        id = bm.id,
+                                                        url = bm.url,
+                                                        title = bm.title,
+                                                        artist = bm.artist,
+                                                        album = bm.album,
+                                                        durationSeconds = bm.durationSeconds,
+                                                        thumbnailUrl = bm.thumbnailUrl,
+                                                        isMusic = true,
+                                                        source = MediaPlatform.fromId(bm.platform),
+                                                    )
+                                                    app.downloadController.resolveAndPlayOnline(sr, { app.ensureEngineReady() }) { remote ->
+                                                        app.playerController.playRemoteStream(remote)
+                                                    }
+                                                },
+                                                onToggleOnlineFavoriteBookmark = { bm ->
+                                                    val sr = SearchResultEntry(
+                                                        id = bm.id,
+                                                        url = bm.url,
+                                                        title = bm.title,
+                                                        artist = bm.artist,
+                                                        album = bm.album,
+                                                        durationSeconds = bm.durationSeconds,
+                                                        thumbnailUrl = bm.thumbnailUrl,
+                                                        isMusic = true,
+                                                        source = MediaPlatform.fromId(bm.platform),
+                                                    )
+                                                    scope.launch { app.settingsRepository.toggleOnlineFavorite(sr) }
+                                                },
+                                                onClearPlayStats = {
+                                                    scope.launch { app.settingsRepository.clearPlayStats() }
+                                                },
                                             )
                                         }
 
@@ -960,8 +1168,17 @@ class MainActivity : ComponentActivity() {
                                                     pickCookiesFileLauncher.launch(arrayOf("text/*", "*/*"))
                                                 },
                                                 onClearCookiesFile = {
-                                                    File(filesDir, "cookies.txt").delete()
-                                                    scope.launch { app.settingsRepository.setHasCookiesFile(false) }
+                                                    scope.launch {
+                                                        withContext(Dispatchers.IO) {
+                                                            File(filesDir, "cookies.txt").delete()
+                                                        }
+                                                        runCatching {
+                                                            val cm = android.webkit.CookieManager.getInstance()
+                                                            cm.removeAllCookies(null)
+                                                            cm.flush()
+                                                        }
+                                                        app.settingsRepository.setHasCookiesFile(false)
+                                                    }
                                                 },
                                                 onUpdateYtDlp = { app.downloadController.updateYtDlp() },
                                                 onSkipDuplicatesToggle = { enabled ->
@@ -980,7 +1197,11 @@ class MainActivity : ComponentActivity() {
                                                     scope.launch { app.settingsRepository.setSmartMusicFolders(enabled) }
                                                 },
                                                 onReorganizeMusicLibrary = {
-                                                    runCatching { app.libraryRepository.reorganizeMusicLibrary() }
+                                                    runCatching {
+                                                        app.libraryRepository.reorganizeMusicLibrary { movedMap ->
+                                                            app.historyRepository.updateMovedPaths(movedMap)
+                                                        }
+                                                    }
                                                 },
                                                 onClipboardPromptToggle = { enabled ->
                                                     scope.launch { app.settingsRepository.setClipboardQuickPrompt(enabled) }
@@ -995,6 +1216,28 @@ class MainActivity : ComponentActivity() {
                                                     importProfileLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
                                                 },
                                                 onOpenLanSync = { isLanSyncDialogOpen = true },
+                                                onNormalizeVolumeToggle = { enabled ->
+                                                    scope.launch { app.settingsRepository.setNormalizeVolume(enabled) }
+                                                },
+                                                onSponsorBlockCategoriesChanged = { cats ->
+                                                    scope.launch { app.settingsRepository.setSponsorBlockCategories(cats) }
+                                                },
+                                                onEmbedChaptersToggle = { enabled ->
+                                                    scope.launch { app.settingsRepository.setEmbedChapters(enabled) }
+                                                },
+                                                onSplitChaptersToggle = { enabled ->
+                                                    scope.launch { app.settingsRepository.setSplitChapters(enabled) }
+                                                },
+                                                onPoTokenChanged = { tok ->
+                                                    scope.launch { app.settingsRepository.setPoToken(tok) }
+                                                },
+                                                onWidgetThemeSelected = { theme ->
+                                                    scope.launch { app.settingsRepository.setWidgetTheme(theme) }
+                                                },
+                                                onOpenYouTubeWebLogin = { isYouTubeLoginOpen = true },
+                                                onTestNetworkConnection = {
+                                                    withContext(Dispatchers.IO) { YoutubeApiClient.testConnection() }
+                                                },
                                             )
                                         }
                                     }
@@ -1059,7 +1302,63 @@ class MainActivity : ComponentActivity() {
                         AudioEqualizerDialog(
                             state = playerState,
                             controller = app.playerController,
+                            customPresets = settings.customEqPresets,
                             onDismiss = { isEqDialogOpen = false },
+                        )
+                    }
+
+                    if (isYouTubeLoginOpen) {
+                        YouTubeWebLoginDialog(
+                            onCookiesCaptured = { netscapeText ->
+                                isYouTubeLoginOpen = false
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        File(filesDir, "cookies.txt").writeText(netscapeText, Charsets.UTF_8)
+                                    }
+                                    app.settingsRepository.setHasCookiesFile(true)
+                                    snackbarHostState.showSnackbar("YouTube cookies сохранены")
+                                }
+                            },
+                            onDismiss = { isYouTubeLoginOpen = false },
+                        )
+                    }
+
+                    addOnlineToPlaylistTarget?.let { targetOnline ->
+                        AlertDialog(
+                            onDismissRequest = { addOnlineToPlaylistTarget = null },
+                            title = { Text("Добавить в плейлист") },
+                            text = {
+                                Column {
+                                    if (userPlaylists.isEmpty()) {
+                                        Text("Сначала создайте плейлист во вкладке Медиатека.")
+                                    } else {
+                                        userPlaylists.forEach { pl ->
+                                            val inPl = settings.onlineBookmarks.any {
+                                                (it.id == targetOnline.id || it.url == targetOnline.url) && pl.id in it.playlistIds
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        scope.launch {
+                                                            val added = app.settingsRepository.toggleOnlineBookmarkInPlaylist(targetOnline, pl.id)
+                                                            snackbarHostState.showSnackbar(
+                                                                if (added) "Добавлено в «${pl.name}»" else "Убрано из «${pl.name}»",
+                                                            )
+                                                        }
+                                                        addOnlineToPlaylistTarget = null
+                                                    }
+                                                    .padding(vertical = 10.dp),
+                                            ) {
+                                                Text(if (inPl) "✓ ${pl.name}" else pl.name)
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { addOnlineToPlaylistTarget = null }) { Text("Закрыть") }
+                            },
                         )
                     }
 
@@ -1205,6 +1504,7 @@ class MainActivity : ComponentActivity() {
                             isInPictureInPicture = isInPipState,
                             onEnterPip = { enterVideoPipMode() },
                             onCollapse = { isFullPlayerOpen = false },
+                            customEqPresets = settings.customEqPresets,
                             onDownloadRemoteStream = { media ->
                                 val sourceUrl = media.sourceUrl.trim()
                                 if (sourceUrl.isNotBlank()) {
@@ -1261,17 +1561,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun pipAction(iconRes: Int, title: String, code: Int): RemoteAction {
+        val intent = Intent(ACTION_PIP_CONTROL).setPackage(packageName).putExtra(EXTRA_PIP_CONTROL_CODE, code)
+        val pi = PendingIntent.getBroadcast(
+            this,
+            500 + code,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return RemoteAction(AndroidIcon.createWithResource(this, iconRes), title, title, pi)
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
+    private fun buildVideoPipParams(playing: Boolean): PictureInPictureParams {
+        val actions = listOf(
+            pipAction(R.drawable.ic_widget_prev, "-10s", PIP_CONTROL_RW),
+            pipAction(if (playing) R.drawable.ic_widget_pause else R.drawable.ic_widget_play, "Play/Pause", PIP_CONTROL_PLAY_PAUSE),
+            pipAction(R.drawable.ic_widget_next, "+10s", PIP_CONTROL_FF),
+        )
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .setActions(actions)
+            .build()
+    }
+
     private fun enterVideoPipMode() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
         ) {
             runCatching {
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build()
-                enterPictureInPictureMode(params)
+                val app = application as YTPlayerApplication
+                val playing = app.playerController.state.value.isPlaying
+                enterPictureInPictureMode(buildVideoPipParams(playing))
             }
         }
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(pipActionReceiver) }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -1281,10 +1609,85 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
-        val extracted = UrlValidator.parseUrls(text).firstOrNull() ?: return
-        pendingSharedUrl = extracted
+        if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_OPEN_FULL_PLAYER, false)) {
+            openFullPlayerNonce++
+        }
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+                val extracted = UrlValidator.parseUrls(text)
+                if (extracted.size == 1) pendingSharedUrl = extracted.first()
+                else if (extracted.size > 1) pendingSharedMultipleUrls = extracted
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val listTexts = intent.getStringArrayListExtra(Intent.EXTRA_TEXT).orEmpty()
+                val urls = listTexts.flatMap { UrlValidator.parseUrls(it) }.distinct()
+                if (urls.size == 1) pendingSharedUrl = urls.first()
+                else if (urls.size > 1) pendingSharedMultipleUrls = urls
+            }
+            Intent.ACTION_VIEW -> {
+                val dataUri: Uri = intent.data ?: return
+                val scheme = dataUri.scheme?.lowercase()
+                if (scheme == "http" || scheme == "https") {
+                    val extracted = UrlValidator.parseUrls(dataUri.toString()).firstOrNull() ?: return
+                    pendingSharedUrl = extracted
+                } else {
+                    val mime = contentResolver.getType(dataUri).orEmpty().lowercase()
+                    val uriTail = dataUri.lastPathSegment.orEmpty().lowercase()
+                    val uriExt = uriTail.substringAfterLast('.', "")
+                        .takeIf { it.length in 2..5 && it.all(Char::isLetterOrDigit) }
+                    val mimeExt = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                    val ext = (mimeExt ?: uriExt ?: if (mime.startsWith("audio/")) "mp3" else "mp4").lowercase()
+                    val isAudio = mime.startsWith("audio/") || ext in setOf("mp3", "flac", "m4a", "opus", "ogg", "wav", "aac")
+                    val app = application as? YTPlayerApplication ?: return
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val cutoff = System.currentTimeMillis() - 3_600_000L
+                        cacheDir.listFiles { f ->
+                            f.isFile && f.name.startsWith("view_media_") && f.lastModified() < cutoff
+                        }?.forEach { it.delete() }
+                        val tmp = File(cacheDir, "view_media_${System.currentTimeMillis()}.$ext")
+                        val ok = runCatching {
+                            contentResolver.openInputStream(dataUri)?.use { input ->
+                                tmp.outputStream().use { out -> input.copyTo(out) }
+                            }
+                            tmp.isFile && tmp.length() > 512L
+                        }.getOrDefault(false)
+                        if (ok) {
+                            val entry = MediaEntry(
+                                id = "ext_${System.currentTimeMillis()}",
+                                title = dataUri.lastPathSegment?.substringAfterLast('/') ?: "Внешний файл",
+                                artist = "Открыто в YT Downloader",
+                                sourcePlatform = "local",
+                                sourceUrl = dataUri.toString(),
+                                filePath = tmp.absolutePath,
+                                fileName = tmp.name,
+                                qualityLabel = "Файл",
+                                audioLabel = "Оригинал",
+                                isAudioOnly = isAudio,
+                                fileSizeBytes = tmp.length(),
+                                createdAtMillis = System.currentTimeMillis(),
+                            )
+                            withContext(Dispatchers.Main) {
+                                app.playerController.playPlaylist(listOf(entry), 0)
+                                openFullPlayerNonce++
+                            }
+                        } else {
+                            tmp.delete()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_FULL_PLAYER = "com.pontropy.ytplayer.OPEN_FULL_PLAYER"
+        private const val ACTION_PIP_CONTROL = "com.pontropy.ytplayer.PIP_CONTROL"
+        private const val EXTRA_PIP_CONTROL_CODE = "pip_code"
+        private const val PIP_CONTROL_RW = 1
+        private const val PIP_CONTROL_PLAY_PAUSE = 2
+        private const val PIP_CONTROL_FF = 3
     }
 
     private fun readClipboardText(context: Context): String? {

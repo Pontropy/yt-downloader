@@ -713,7 +713,7 @@ object MetadataJsonParser {
                     album = album,
                     durationSeconds = durSec,
                     thumbnailUrl = thumb,
-                    viewCountText = "Авто-волна",
+                    viewCountText = "Поток (Beta)",
                     publishedAgo = "YT Music",
                     isMusic = true,
                     source = MediaPlatform.YOUTUBE_MUSIC,
@@ -2069,6 +2069,7 @@ class DownloadController(
                 "best[ext=mp4][height<=1080][vcodec!*=av01][protocol!*=m3u8]/" +
                 "best[ext=mp4][protocol!*=m3u8]/best"
         }
+        val itemSettings = settingsRepository.settingsFlow.first()
         val req = YoutubeDLRequest(targetEntry.url).apply {
             addOption("-f", formatExpr)
             addOption("--no-playlist")
@@ -2078,6 +2079,9 @@ class DownloadController(
             addOption("--retries", "1")
             addOption("--extractor-retries", "1")
             addOption("--socket-timeout", "10")
+            if (itemSettings.poToken.isNotBlank()) {
+                addOption("--extractor-args", "youtube:po_token=${itemSettings.poToken.trim()}")
+            }
             applyCookiesIfPresent(this)
         }
         val resp = YoutubeDL.getInstance().execute(req, "stream_${UUID.randomUUID()}")
@@ -2120,53 +2124,85 @@ class DownloadController(
 
     suspend fun fetchRadioWaveEntries(
         seedEntry: MediaEntry,
+        moodQuery: String = "",
+        excludeVideoIds: Set<String> = emptySet(),
         ensureReady: suspend () -> Boolean,
     ): List<MediaEntry> = withContext(Dispatchers.IO) {
         var seedId = MetadataJsonParser.extractYouTubeVideoId(seedEntry.sourceUrl)
         if (seedId == null) {
-            val query = "${seedEntry.artist} ${seedEntry.title}".trim()
-            if (query.isNotBlank()) {
-                val found = YoutubeApiClient.searchYtMusic(query, limit = 3)
-                seedId = found.firstOrNull()?.let { MetadataJsonParser.extractYouTubeVideoId(it.url) ?: it.id }
+            val cleanedQuery = listOfNotNull(
+                YoutubeApiClient.cleanPotokSeedQuery(seedEntry.artist, seedEntry.title).takeIf { it.isNotBlank() },
+                moodQuery.trim().takeIf { it.isNotBlank() },
+            ).joinToString(" ")
+            if (cleanedQuery.isNotBlank()) {
+                val found = YoutubeApiClient.searchYtMusic(cleanedQuery, limit = 6)
+                val best = YoutubeApiClient.pickBestPotokCandidate(found, cleanedQuery)
+                seedId = best?.let { MetadataJsonParser.extractYouTubeVideoId(it.url) ?: it.id }
             }
         }
         val cleanSeed = seedId ?: return@withContext emptyList()
-        val radioList = YoutubeApiClient.fetchYtMusicRadio(cleanSeed, limit = 12)
+        val radioList = YoutubeApiClient.fetchYtMusicRadio(cleanSeed, limit = 16)
         if (radioList.isEmpty()) return@withContext emptyList()
-        // Pre-resolve first 3 wave tracks in parallel/fast sequence so PlayerController can advance immediately
-        val out = mutableListOf<MediaEntry>()
-        for ((idx, item) in radioList.take(5).withIndex()) {
-            val resolved = if (idx < 2) {
-                runCatching { resolveSearchEntryToMediaEntry(item, ensureReady) }.getOrNull()
-            } else null
-            if (resolved != null) {
-                out.add(resolved)
-            } else {
-                // Keep SearchResult-backed entry with null streamUrl so PlayerController resolves lazily if needed
-                out.add(
-                    MediaEntry(
-                        id = "stream_${item.id}",
-                        title = item.title,
-                        artist = item.artist,
-                        album = item.album,
-                        sourcePlatform = MediaPlatform.YOUTUBE_MUSIC.id,
-                        sourceUrl = item.url,
-                        filePath = "",
-                        fileName = "WAVE_${item.id}.m4a",
-                        thumbnailUrl = item.thumbnailUrl,
-                        durationSeconds = item.durationSeconds,
-                        qualityLabel = "Волна YTM",
-                        audioLabel = "Онлайн",
-                        isAudioOnly = true,
-                        fileSizeBytes = 0L,
-                        createdAtMillis = System.currentTimeMillis(),
-                        isRemoteStream = true,
-                        streamUrl = null,
-                    )
-                )
-            }
+        resolvePotokCandidateList(radioList, excludeVideoIds, ensureReady)
+    }
+
+    suspend fun fetchPotokSeedlessEntries(
+        moodQuery: String = "",
+        excludeVideoIds: Set<String> = emptySet(),
+        ensureReady: suspend () -> Boolean,
+    ): List<MediaEntry> = withContext(Dispatchers.IO) {
+        val libTracks = libraryRepository.entries.value.filter { it.isAudioOnly && !it.isRemoteStream }
+        if (moodQuery.isBlank() && libTracks.isNotEmpty()) {
+            val favOrRandom = libTracks.filter { it.isFavorite }.ifEmpty { libTracks }.random()
+            val fromSeed = fetchRadioWaveEntries(favOrRandom, moodQuery = "", excludeVideoIds = excludeVideoIds, ensureReady = ensureReady)
+            if (fromSeed.isNotEmpty()) return@withContext fromSeed
         }
-        out
+        val effectiveQuery = when (moodQuery.trim().lowercase()) {
+            "focus", "фокус" -> "lofi instrumental beats focus"
+            "energy", "энергия" -> "electronic workout phonk energy music"
+            "chill", "спокойно" -> "chill indie ambient relax music"
+            "hits", "новинки" -> "new pop music hits 2026"
+            else -> moodQuery.trim().ifBlank { "popular music mix" }
+        }
+        val searchHits = YoutubeApiClient.searchYtMusic(effectiveQuery, limit = 10)
+        val anchor = searchHits.firstOrNull { (MetadataJsonParser.extractYouTubeVideoId(it.url) ?: it.id) !in excludeVideoIds }
+            ?: searchHits.firstOrNull()
+            ?: return@withContext emptyList()
+        val anchorId = MetadataJsonParser.extractYouTubeVideoId(anchor.url) ?: anchor.id
+        val radioList = YoutubeApiClient.fetchYtMusicRadio(anchorId, limit = 16).ifEmpty { searchHits }
+        resolvePotokCandidateList(radioList, excludeVideoIds, ensureReady)
+    }
+
+    private suspend fun resolvePotokCandidateList(
+        rawCandidates: List<SearchResultEntry>,
+        excludeVideoIds: Set<String>,
+        ensureReady: suspend () -> Boolean,
+    ): List<MediaEntry> = coroutineScope {
+        val picked = mutableListOf<SearchResultEntry>()
+        val artistCounts = HashMap<String, Int>()
+        for (item in rawCandidates) {
+            val vid = MetadataJsonParser.extractYouTubeVideoId(item.url) ?: item.id
+            if (vid in excludeVideoIds) continue
+            val artistKey = item.artist.trim().lowercase()
+            if (artistKey.isNotEmpty()) {
+                val c = artistCounts[artistKey] ?: 0
+                if (c >= 2) continue
+                artistCounts[artistKey] = c + 1
+            }
+            picked.add(item)
+            if (picked.size >= 5) break
+        }
+        if (picked.isEmpty()) {
+            val fresh = rawCandidates.filter { (MetadataJsonParser.extractYouTubeVideoId(it.url) ?: it.id) !in excludeVideoIds }
+            picked.addAll(fresh.ifEmpty { rawCandidates }.take(5))
+        }
+        picked.map { item ->
+            async(Dispatchers.IO) {
+                runCatching { resolveSearchEntryToMediaEntry(item, ensureReady) }
+                    .getOrNull()
+                    ?.copy(qualityLabel = "Поток (Beta)")
+            }
+        }.mapNotNull { it.await() }
     }
 
     fun resolveAndPlayOnline(
@@ -2647,9 +2683,15 @@ class DownloadController(
         }
 
         val currentQueue = _queue.value
+        val seenBatchKeys = HashSet<String>()
         var skippedDups = 0
         val newItems = candidateItems.filter { item ->
             val mkey = MediaKeyNormalizer.extractCanonicalMediaKey(item.url, item.title, item.artist)
+            val batchDupKey = "${item.section.id}|${item.quality.id}|$mkey"
+            if (!seenBatchKeys.add(batchDupKey)) {
+                skippedDups++
+                return@filter false
+            }
             val dupActive = currentQueue.any { q ->
                 (q.status == QueueItemStatus.PENDING || q.status == QueueItemStatus.DOWNLOADING) &&
                     q.section == item.section &&
@@ -2792,32 +2834,40 @@ class DownloadController(
 
         // Fallback direct download bypassing api.github.com JSON API rate limits
         runCatching {
-            val conn = (java.net.URL("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp")
-                .openConnection() as java.net.HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                setRequestProperty("User-Agent", "YT-Downloader-Android")
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                error("HTTP $code")
-            }
             val ytdlpDir = File(File(context.noBackupFilesDir, "youtubedl-android"), "yt-dlp")
             ytdlpDir.mkdirs()
             val tmp = File(ytdlpDir, "yt-dlp.dl")
-            conn.inputStream.use { input ->
-                tmp.outputStream().use { out -> input.copyTo(out) }
-            }
-            val header = tmp.inputStream().use { it.readNBytes(32) }.toString(Charsets.ISO_8859_1)
-            if (tmp.length() < 500_000L || !header.startsWith("#!")) {
+            var conn: java.net.HttpURLConnection? = null
+            try {
+                conn = (java.net.URL("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp")
+                    .openConnection() as java.net.HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    setRequestProperty("User-Agent", "YT-Downloader-Android")
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    error("HTTP $code")
+                }
+                conn.inputStream.use { input ->
+                    tmp.outputStream().use { out -> input.copyTo(out) }
+                }
+                val header = tmp.inputStream().use { it.readNBytes(32) }.toString(Charsets.ISO_8859_1)
+                if (tmp.length() < 500_000L || !header.startsWith("#!")) {
+                    error("Получен повреждённый файл yt-dlp")
+                }
+                val target = File(ytdlpDir, "yt-dlp")
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) {
+                    error("Не удалось заменить бинарник yt-dlp")
+                }
+                target.setExecutable(true, false)
+                "yt-dlp успешно обновлён напрямую с GitHub"
+            } finally {
                 tmp.delete()
-                error("Получен повреждённый файл yt-dlp")
+                conn?.disconnect()
             }
-            val target = File(ytdlpDir, "yt-dlp")
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
-            "yt-dlp успешно обновлён напрямую с GitHub"
         }
     }
 
@@ -2966,12 +3016,17 @@ class DownloadController(
                 if (itemDuration <= 0) itemDuration = matched.durationSeconds
             }
 
+            val dlSettings = settingsRepository.settingsFlow.first()
             val request = YoutubeDLRequest(effectiveDownloadUrl).apply {
                 PresetFlagBuilder.buildArgs(
-                    next.quality,
-                    next.audioCode,
+                    quality = next.quality,
+                    audioCode = next.audioCode,
                     downloadSubtitles = false,
                     sponsorBlockRemoveSponsor = next.sponsorBlock,
+                    sponsorBlockCategories = dlSettings.sponsorBlockCategories,
+                    embedChapters = dlSettings.embedChapters,
+                    splitChapters = dlSettings.splitChapters,
+                    poToken = dlSettings.poToken,
                 ).forEach { (flag, value) ->
                     if (value != null) addOption(flag, value) else addOption(flag)
                 }
@@ -3115,78 +3170,90 @@ class DownloadController(
                     }
             }
 
-            val outputFile = findFinalOutputFile(stagingDir, next.quality)
-                ?: throw IllegalStateException("Итоговый файл не найден после завершения yt-dlp")
-            val subFile = if (!next.quality.isAudioOnly) findSubtitleFile(subStagingDir) else null
-
-            if (next.quality.isAudioOnly && (next.metadataLocked || sourcePlatform == "spotify" || itemAlbum.isNotBlank())) {
-                withContext(Dispatchers.IO) {
-                    AudioTagger.retagAudioFile(
-                        context = context,
-                        audioFile = outputFile,
-                        title = itemTitle.ifBlank { outputFile.nameWithoutExtension },
-                        artist = itemArtist,
-                        album = itemAlbum,
-                        coverUrl = itemThumb,
-                    )
-                }
-            }
-
             val currentSettings = settingsRepository.settingsFlow.first()
+            val outputFiles = findFinalOutputFiles(stagingDir, next.quality, currentSettings.splitChapters)
+            if (outputFiles.isEmpty()) {
+                throw IllegalStateException("Итоговый файл не найден после завершения yt-dlp")
+            }
+            val subFile = if (!next.quality.isAudioOnly) findSubtitleFile(subStagingDir) else null
             val customTreeUri = if (next.quality.isAudioOnly) {
                 currentSettings.musicTreeUri
             } else {
                 currentSettings.videoTreeUri
             }
 
-            var lrcFile: File? = null
-            if (next.quality.isAudioOnly && currentSettings.autoFetchLyrics) {
-                val safeTitle = itemTitle.ifBlank { outputFile.nameWithoutExtension }
-                withTimeoutOrNull(6_000L) {
-                    LyricsClient.resolveForTrack(
-                        title = safeTitle,
-                        artist = itemArtist,
-                        album = itemAlbum,
-                        durationSeconds = itemDuration,
-                        localAudioFile = outputFile,
-                        saveToFile = true,
-                        forceRefresh = false,
-                    )
-                }?.onSuccess { res ->
-                    res.lrcPath?.let { p ->
-                        File(p).takeIf { it.isFile }?.let { lrcFile = it }
+            var lastEntry: com.pontropy.ytplayer.data.MediaEntry? = null
+            for ((partIdx, partFile) in outputFiles.withIndex()) {
+                val baseTitle = if (outputFiles.size > 1) {
+                    partFile.nameWithoutExtension
+                } else {
+                    itemTitle.ifBlank { partFile.nameWithoutExtension }
+                }
+
+                if (next.quality.isAudioOnly && (next.metadataLocked || sourcePlatform == "spotify" || itemAlbum.isNotBlank())) {
+                    withContext(Dispatchers.IO) {
+                        AudioTagger.retagAudioFile(
+                            context = context,
+                            audioFile = partFile,
+                            title = baseTitle,
+                            artist = itemArtist,
+                            album = itemAlbum,
+                            coverUrl = itemThumb,
+                        )
                     }
                 }
+
+                var lrcFile: File? = null
+                if (next.quality.isAudioOnly && currentSettings.autoFetchLyrics && outputFiles.size == 1) {
+                    withTimeoutOrNull(6_000L) {
+                        LyricsClient.resolveForTrack(
+                            title = baseTitle,
+                            artist = itemArtist,
+                            album = itemAlbum,
+                            durationSeconds = itemDuration,
+                            localAudioFile = partFile,
+                            saveToFile = true,
+                            forceRefresh = false,
+                        )
+                    }?.onSuccess { res ->
+                        res.lrcPath?.let { p ->
+                            File(p).takeIf { it.isFile }?.let { lrcFile = it }
+                        }
+                    }
+                }
+
+                val entry = libraryRepository.importDownloadedFile(
+                    stagedFile = partFile,
+                    subtitleFile = if (partIdx == 0) subFile else null,
+                    lyricsFile = lrcFile,
+                    title = baseTitle,
+                    artist = itemArtist,
+                    album = itemAlbum,
+                    sourcePlatform = sourcePlatform,
+                    sourceUrl = next.url,
+                    thumbnailUrl = itemThumb,
+                    durationSeconds = itemDuration,
+                    preset = next.quality,
+                    audioCode = next.audioCode,
+                    exportPublic = currentSettings.exportToPublicDownloads,
+                    customTreeUri = customTreeUri,
+                    formatSuffix = next.formatSuffix,
+                    smartFolders = currentSettings.smartMusicFolders,
+                )
+                lastEntry = entry
+                if (partIdx == 0) {
+                    historyRepository.recordCompletedDownload(
+                        url = next.url,
+                        title = entry.title,
+                        artist = entry.artist,
+                        album = entry.album,
+                        section = next.section.id,
+                        qualityId = next.quality.id,
+                        file = File(entry.filePath),
+                    )
+                }
             }
-
-            val entry = libraryRepository.importDownloadedFile(
-                stagedFile = outputFile,
-                subtitleFile = subFile,
-                lyricsFile = lrcFile,
-                title = itemTitle.ifBlank { outputFile.nameWithoutExtension },
-                artist = itemArtist,
-                album = itemAlbum,
-                sourcePlatform = sourcePlatform,
-                sourceUrl = next.url,
-                thumbnailUrl = itemThumb,
-                durationSeconds = itemDuration,
-                preset = next.quality,
-                audioCode = next.audioCode,
-                exportPublic = currentSettings.exportToPublicDownloads,
-                customTreeUri = customTreeUri,
-                formatSuffix = next.formatSuffix,
-                smartFolders = currentSettings.smartMusicFolders,
-            )
-
-            historyRepository.recordCompletedDownload(
-                url = next.url,
-                title = entry.title,
-                artist = entry.artist,
-                album = entry.album,
-                section = next.section.id,
-                qualityId = next.quality.id,
-                file = File(entry.filePath),
-            )
+            val entry = lastEntry!!
 
             _queue.update { list ->
                 list.map {
@@ -3252,7 +3319,11 @@ class DownloadController(
             "drm" in low ->
                 "Трек защищён DRM (SoundCloud Go+) — выберите другой источник (например YT Music)"
             "not a bot" in low || "sign in to confirm" in low || "login_required" in low ->
-                "$raw | Добавьте cookies.txt в Настройках или смените VPN"
+                "$raw | Войдите в YouTube в Настройках или укажите PO-Token"
+            "http error 403" in low || "forbidden" in low ->
+                "$raw | Поток отклонил 403 — обновите yt-dlp, cookies или PO-Token в Настройках"
+            "age" in low && ("confirm" in low || "restricted" in low) ->
+                "$raw | Видео 18+ — войдите в YouTube через WebView в Настройках"
             else -> raw
         }
     }
@@ -3329,7 +3400,10 @@ class DownloadController(
         }
     }
 
-    private fun findFinalOutputFile(dir: File, preset: QualityPreset): File? {
+    private fun findFinalOutputFile(dir: File, preset: QualityPreset): File? =
+        findFinalOutputFiles(dir, preset, splitChapters = false).firstOrNull()
+
+    private fun findFinalOutputFiles(dir: File, preset: QualityPreset, splitChapters: Boolean): List<File> {
         val preferredExts = when (preset) {
             QualityPreset.AUDIO_MP3 -> listOf("mp3", "m4a", "opus")
             QualityPreset.AUDIO_FLAC -> listOf("flac", "m4a", "opus")
@@ -3342,10 +3416,14 @@ class DownloadController(
                 !it.name.endsWith(".part") &&
                 it.extension.lowercase() !in setOf("srt", "vtt", "ass", "lrc", "jpg", "jpeg", "png", "webp", "json", "description")
         }.orEmpty()
-        for (ext in preferredExts) {
-            files.firstOrNull { it.extension.equals(ext, ignoreCase = true) }?.let { return it }
+        if (splitChapters && files.size > 1) {
+            val matched = files.filter { it.extension.lowercase() in preferredExts }.ifEmpty { files }
+            return matched.sortedBy { it.name.lowercase() }
         }
-        return files.maxByOrNull { it.length() }
+        for (ext in preferredExts) {
+            files.firstOrNull { it.extension.equals(ext, ignoreCase = true) }?.let { return listOf(it) }
+        }
+        return listOfNotNull(files.maxByOrNull { it.length() })
     }
 
     private fun findSubtitleFile(dir: File): File? {

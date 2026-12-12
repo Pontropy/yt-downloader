@@ -124,7 +124,7 @@ fun DownloadPickerSheet(
         mutableStateOf(loaded?.entries?.map { it.id }?.toSet() ?: emptySet())
     }
 
-    LaunchedEffect(urls, loadedPreview, playlistLoaded, activeSection) {
+    LaunchedEffect(urls, loadedPreview, playlistLoaded, activeSection, isProbing) {
         val validV = availableVideo.toSet()
         val validM = availableMusic.toSet()
         var nextV = selectedVideo.intersect(validV)

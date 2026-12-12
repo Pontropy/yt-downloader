@@ -161,12 +161,17 @@ object LyricsClient {
                 artistName = fallbackArtist,
             )
         } else {
-            val plainLines = raw.lines().map(String::trim).filter(String::isNotBlank).map { LyricLine(0L, it) }
+            val metaTagRegex = Regex("""^\[(?:ar|ti|al|au|by|offset|length|re|ve):[^]]*]$""", RegexOption.IGNORE_CASE)
+            val plainLines = raw.lines()
+                .map(String::trim)
+                .filter { it.isNotBlank() && !metaTagRegex.matches(it) }
+                .map { LyricLine(0L, it) }
+            if (plainLines.isEmpty()) return null
             LyricsResult(
                 source = "local",
                 synced = false,
                 lines = plainLines,
-                plainText = raw.trim(),
+                plainText = plainLines.joinToString("\n") { it.text },
                 rawLrc = null,
                 lrcPath = sidecar.absolutePath,
                 savedToFile = true,

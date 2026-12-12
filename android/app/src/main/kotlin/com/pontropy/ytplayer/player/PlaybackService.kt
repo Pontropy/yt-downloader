@@ -7,6 +7,8 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -18,19 +20,37 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import com.pontropy.ytplayer.MainActivity
+import com.pontropy.ytplayer.YTPlayerApplication
+import com.pontropy.ytplayer.data.MediaEntry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 @OptIn(UnstableApi::class)
-class PlaybackService : MediaSessionService() {
+class PlaybackService : MediaLibraryService() {
 
-    private var mediaSession: MediaSession? = null
+    private var mediaLibrarySession: MediaLibrarySession? = null
     private lateinit var player: ExoPlayer
+    private var outgoingCrossfadePlayer: ExoPlayer? = null
+    private var outgoingFadeJob: Job? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private fun createDataSourceFactory(userAgent: String): DefaultDataSource.Factory {
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -127,6 +147,12 @@ class PlaybackService : MediaSessionService() {
             .build()
 
         _activeExoPlayer.value = player
+        _audioSessionId.value = player.audioSessionId
+        player.addListener(object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                _audioSessionId.value = audioSessionId
+            }
+        })
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -138,30 +164,208 @@ class PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        mediaSession = MediaSession.Builder(this, player)
+        mediaLibrarySession = MediaLibrarySession.Builder(this, player, libraryCallback)
             .setSessionActivity(sessionActivityPendingIntent)
+            .build()
+        activeService = this
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
+        return mediaLibrarySession
+    }
+
+    fun startOutgoingCrossfade(entry: MediaEntry, positionMs: Long, durationMs: Long) {
+        if (entry.isRemoteStream || !entry.isAudioOnly || entry.filePath.isBlank()) return
+        val file = File(entry.filePath)
+        if (!file.isFile) return
+        val safeDur = durationMs.coerceIn(400L, 8_000L)
+        outgoingFadeJob?.cancel()
+        runCatching { outgoingCrossfadePlayer?.release() }
+
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build()
+        val fadeExo = ExoPlayer.Builder(this)
+            .setAudioAttributes(audioAttrs, false)
+            .build()
+        outgoingCrossfadePlayer = fadeExo
+        fadeExo.volume = 1.0f
+        fadeExo.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+        fadeExo.prepare()
+        fadeExo.seekTo(positionMs.coerceAtLeast(0L))
+        fadeExo.play()
+
+        outgoingFadeJob = serviceScope.launch {
+            val started = System.currentTimeMillis()
+            while (isActive) {
+                val frac = ((System.currentTimeMillis() - started).toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+                runCatching { fadeExo.volume = (1f - frac).coerceIn(0f, 1f) }
+                if (frac >= 1f) break
+                delay(40L)
+            }
+            runCatching {
+                fadeExo.stop()
+                fadeExo.release()
+            }
+            if (outgoingCrossfadePlayer === fadeExo) {
+                outgoingCrossfadePlayer = null
+            }
+        }
+    }
+
+    fun stopOutgoingCrossfade() {
+        outgoingFadeJob?.cancel()
+        runCatching { outgoingCrossfadePlayer?.release() }
+        outgoingCrossfadePlayer = null
+    }
+
+    fun updateAudioContentType(isAudioOnly: Boolean) {
+        val targetType = if (isAudioOnly) C.AUDIO_CONTENT_TYPE_MUSIC else C.AUDIO_CONTENT_TYPE_MOVIE
+        val attrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(targetType)
+            .build()
+        runCatching { player.setAudioAttributes(attrs, true) }
+    }
+
+    private fun entryToBrowsableItem(id: String, title: String, subtitle: String = ""): MediaItem =
+        MediaItem.Builder()
+            .setMediaId(id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                    .build(),
+            )
+            .build()
+
+    private fun entryToPlayableItem(entry: MediaEntry): MediaItem {
+        val uri = entry.streamUrl?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+            ?: entry.filePath.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)) }
+            ?: Uri.EMPTY
+        val artworkBytes = runCatching {
+            val thumb = entry.thumbnailUrl.orEmpty()
+            if (thumb.startsWith("file://", ignoreCase = true)) {
+                Uri.parse(thumb).path?.let(::File)?.takeIf { it.isFile && it.length() in 256L..512_000L }?.readBytes()
+            } else {
+                null
+            }
+        }.getOrNull()
+        return MediaItem.Builder()
+            .setMediaId(entry.id)
+            .setUri(uri)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(entry.title)
+                    .setArtist(entry.artist.ifBlank { entry.qualityLabel })
+                    .setAlbumTitle(entry.album)
+                    .setIsBrowsable(false)
+                    .setIsPlayable(true)
+                    .setMediaType(if (entry.isAudioOnly) MediaMetadata.MEDIA_TYPE_MUSIC else MediaMetadata.MEDIA_TYPE_VIDEO)
+                    .apply {
+                        entry.thumbnailUrl?.takeIf { it.isNotBlank() }?.let { setArtworkUri(Uri.parse(it)) }
+                        if (artworkBytes != null) {
+                            setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                        }
+                    }
+                    .build(),
+            )
             .build()
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
-        return mediaSession
+    private val libraryCallback = object : MediaLibrarySession.Callback {
+        override fun onGetLibraryRoot(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val root = entryToBrowsableItem(AUTO_ROOT, "YT Downloader", "Медиатека и Поток")
+            return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+        }
+
+        override fun onGetChildren(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            val app = applicationContext as? YTPlayerApplication
+            val entries = app?.libraryRepository?.entries?.value.orEmpty()
+            val playlists = app?.libraryRepository?.playlists?.value.orEmpty()
+            val items: List<MediaItem> = when {
+                parentId == AUTO_ROOT -> listOf(
+                    entryToBrowsableItem(AUTO_POTOK, "🌊 Поток (Beta)", "Случайные любимые и миксы"),
+                    entryToBrowsableItem(AUTO_FAVORITES, "⭐ Избранное", "${entries.count { it.isAudioOnly && it.isFavorite }} треков"),
+                    entryToBrowsableItem(AUTO_MUSIC, "🎵 Вся музыка", "${entries.count { it.isAudioOnly }} треков"),
+                    entryToBrowsableItem(AUTO_PLAYLISTS, "📋 Плейлисты", "${playlists.size} списков"),
+                )
+                parentId == AUTO_FAVORITES -> entries.filter { it.isAudioOnly && it.isFavorite }.map(::entryToPlayableItem)
+                parentId == AUTO_MUSIC -> entries.filter { it.isAudioOnly }.map(::entryToPlayableItem)
+                parentId == AUTO_POTOK -> {
+                    val audio = entries.filter { it.isAudioOnly }
+                    val seeds = audio.filter { it.isFavorite }.ifEmpty { audio }.shuffled().take(25)
+                    seeds.map(::entryToPlayableItem)
+                }
+                parentId == AUTO_PLAYLISTS -> playlists.map { pl ->
+                    entryToBrowsableItem("$AUTO_PLAYLIST_PREFIX${pl.id}", pl.name, "${pl.entryIds.size} треков")
+                }
+                parentId.startsWith(AUTO_PLAYLIST_PREFIX) -> {
+                    val plId = parentId.removePrefix(AUTO_PLAYLIST_PREFIX)
+                    val pl = playlists.firstOrNull { it.id == plId }
+                    val byId = entries.associateBy { it.id }
+                    pl?.entryIds?.mapNotNull { byId[it] }?.map(::entryToPlayableItem).orEmpty()
+                }
+                else -> emptyList()
+            }
+            val paged = if (page >= 0 && pageSize in 1..10_000) {
+                val from = (page.toLong() * pageSize.toLong()).coerceAtMost(items.size.toLong()).toInt()
+                items.subList(from, minOf(items.size, from + pageSize))
+            } else {
+                items
+            }
+            return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
+        }
+
+        override fun onAddMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+        ): ListenableFuture<MutableList<MediaItem>> {
+            val app = applicationContext as? YTPlayerApplication
+            val entriesById = app?.libraryRepository?.entries?.value.orEmpty().associateBy { it.id }
+            val resolved = mediaItems.map { item ->
+                val hit = entriesById[item.mediaId]
+                if (hit != null) entryToPlayableItem(hit) else item
+            }.toMutableList()
+            return Futures.immediateFuture(resolved)
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val sessionPlayer = mediaSession?.player
+        val sessionPlayer = mediaLibrarySession?.player
         if (sessionPlayer == null || !sessionPlayer.playWhenReady || sessionPlayer.mediaItemCount == 0) {
             stopSelf()
         }
     }
 
     override fun onDestroy() {
+        activeService = null
+        stopOutgoingCrossfade()
+        serviceScope.cancel()
         if (_activeExoPlayer.value === player) {
             _activeExoPlayer.value = null
+            _audioSessionId.value = C.AUDIO_SESSION_ID_UNSET
         }
-        mediaSession?.run {
+        mediaLibrarySession?.run {
             player.release()
             release()
-            mediaSession = null
+            mediaLibrarySession = null
         }
         super.onDestroy()
     }
@@ -169,9 +373,20 @@ class PlaybackService : MediaSessionService() {
     companion object {
         const val EXTRA_AUDIO_STREAM_URL = "extra_audio_stream_url"
         const val EXTRA_STREAM_USER_AGENT = "extra_stream_user_agent"
+        private const val AUTO_ROOT = "ytdl_root"
+        private const val AUTO_POTOK = "ytdl_potok"
+        private const val AUTO_FAVORITES = "ytdl_favorites"
+        private const val AUTO_MUSIC = "ytdl_music"
+        private const val AUTO_PLAYLISTS = "ytdl_playlists"
+        private const val AUTO_PLAYLIST_PREFIX = "ytdl_pl_"
         private const val DEFAULT_HTTP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         private val _activeExoPlayer = MutableStateFlow<ExoPlayer?>(null)
         val activeExoPlayer: StateFlow<ExoPlayer?> = _activeExoPlayer.asStateFlow()
+        private val _audioSessionId = MutableStateFlow(C.AUDIO_SESSION_ID_UNSET)
+        val audioSessionId: StateFlow<Int> = _audioSessionId.asStateFlow()
+        @Volatile
+        var activeService: PlaybackService? = null
+            private set
     }
 }

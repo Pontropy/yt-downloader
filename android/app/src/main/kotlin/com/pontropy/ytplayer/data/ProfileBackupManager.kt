@@ -118,6 +118,24 @@ data class PortableProfileBackup(
     val favoritePaths: List<String> = emptyList(),
     @SerialName("download_history")
     val downloadHistory: List<DownloadHistoryEntry> = emptyList(),
+    @SerialName("normalize_volume")
+    val normalizeVolume: Boolean = false,
+    @SerialName("sponsorblock_categories")
+    val sponsorBlockCategories: List<String> = DEFAULT_SPONSORBLOCK_CATEGORIES,
+    @SerialName("embed_chapters")
+    val embedChapters: Boolean = true,
+    @SerialName("split_chapters")
+    val splitChapters: Boolean = false,
+    @SerialName("po_token")
+    val poToken: String = "",
+    @SerialName("custom_eq_presets")
+    val customEqPresets: List<CustomEqPreset> = emptyList(),
+    @SerialName("online_favorites")
+    val onlineFavorites: List<OnlineTrackBookmark> = emptyList(),
+    @SerialName("play_stats")
+    val playStats: List<PlayStatEntry> = emptyList(),
+    @SerialName("saved_lan_peers")
+    val savedLanPeers: List<SavedLanPeer> = emptyList(),
 )
 
 data class ProfileImportResult(
@@ -131,6 +149,7 @@ object ProfileBackupManager {
 
     private val json = Json {
         ignoreUnknownKeys = true
+        coerceInputValues = true
         prettyPrint = true
         encodeDefaults = true
     }
@@ -183,6 +202,15 @@ object ProfileBackupManager {
             favoriteFilenames = favEntries.map { it.fileName },
             favoritePaths = favEntries.map { it.filePath },
             downloadHistory = history,
+            normalizeVolume = settings.normalizeVolume,
+            sponsorBlockCategories = settings.sponsorBlockCategories,
+            embedChapters = settings.embedChapters,
+            splitChapters = settings.splitChapters,
+            poToken = settings.poToken,
+            customEqPresets = settings.customEqPresets,
+            onlineFavorites = settings.onlineBookmarks.filter { it.isFavorite },
+            playStats = settings.playStats,
+            savedLanPeers = settings.savedLanPeers,
         )
     }
 
@@ -234,16 +262,41 @@ object ProfileBackupManager {
             customSearchPresets = mergedTags,
             recentSearchQueries = mergedRecent,
             subscribedChannels = mergedSubs,
+            normalizeVolume = backup.normalizeVolume,
+            sponsorBlockCategories = backup.sponsorBlockCategories,
+            embedChapters = backup.embedChapters,
+            splitChapters = backup.splitChapters,
+            poToken = backup.poToken,
+            customEqPresets = backup.customEqPresets,
         )
+        if (backup.onlineFavorites.isNotEmpty()) {
+            settingsRepository.mergeOnlineBookmarks(backup.onlineFavorites)
+        }
+        backup.savedLanPeers.forEach { peer ->
+            settingsRepository.upsertSavedLanPeer(peer.ip, peer.port, peer.name)
+        }
+        backup.playStats.forEach { st ->
+            if (st.mediaKey.isNotBlank()) {
+                settingsRepository.recordPlayStat(
+                    mediaKey = st.mediaKey,
+                    title = st.title,
+                    artist = st.artist,
+                    thumbnailUrl = st.thumbnailUrl,
+                    incrementPlayCount = st.playCount > 0,
+                    addSeconds = st.totalSeconds,
+                )
+            }
+        }
 
         val entries = libraryRepository.entries.value
         val byFileName = entries.associateBy { it.fileName.lowercase(Locale.ROOT) }
+        val byStem = entries.associateBy { File(it.fileName).nameWithoutExtension.lowercase(Locale.ROOT) }
         val byTitle = entries.associateBy { it.title.lowercase(Locale.ROOT) }
 
         var favUpdated = 0
         for (fname in backup.favoriteFilenames) {
             val stem = File(fname).nameWithoutExtension.lowercase(Locale.ROOT)
-            val match = byFileName[fname.lowercase(Locale.ROOT)] ?: byTitle[stem]
+            val match = byFileName[fname.lowercase(Locale.ROOT)] ?: byStem[stem] ?: byTitle[stem]
             if (match != null && !match.isFavorite) {
                 libraryRepository.toggleFavorite(match.id)
                 favUpdated++
@@ -255,7 +308,7 @@ object ProfileBackupManager {
         for (pl in backup.playlists) {
             val matchedIds = pl.trackFilenames.mapNotNull { fname ->
                 val stem = File(fname).nameWithoutExtension.lowercase(Locale.ROOT)
-                (byFileName[fname.lowercase(Locale.ROOT)] ?: byTitle[stem])?.id
+                (byFileName[fname.lowercase(Locale.ROOT)] ?: byStem[stem] ?: byTitle[stem])?.id
             }.distinct()
             var targetPl = existingPls.firstOrNull { it.name.equals(pl.name, ignoreCase = true) }
             if (targetPl == null) {

@@ -259,6 +259,113 @@ pub fn get_ytdlp_preset_args(
     Ok(args)
 }
 
+pub fn normalize_sponsorblock_categories(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return "sponsor".to_string();
+    }
+    trimmed
+}
+
+pub fn get_ytdlp_preset_args_ext(
+    quality: &str,
+    audio: &str,
+    download_subtitles: bool,
+    sponsorblock: bool,
+    sponsorblock_categories: &str,
+    embed_chapters: bool,
+    split_chapters: bool,
+) -> Result<Vec<String>, String> {
+    let mut args = get_ytdlp_preset_args(quality, audio, download_subtitles, false)?;
+    let norm_sb = normalize_sponsorblock_categories(sponsorblock_categories);
+    let is_audio = is_audio_quality(quality);
+    if sponsorblock {
+        let (mark_only, cats_raw) = if let Some(rest) = norm_sb.strip_prefix("mark:") {
+            (true, rest)
+        } else {
+            (false, norm_sb.as_str())
+        };
+        let cats = if cats_raw == "all" {
+            "sponsor,selfpromo,interaction,intro,outro"
+        } else if cats_raw == "music" {
+            "music_offtopic"
+        } else {
+            cats_raw
+        };
+        if !is_audio || cats.contains("music_offtopic") {
+            let flag = if mark_only {
+                "--sponsorblock-mark"
+            } else {
+                "--sponsorblock-remove"
+            };
+            args.extend([flag.into(), cats.into()]);
+        }
+    }
+    if embed_chapters {
+        args.push("--embed-chapters".into());
+    }
+    if split_chapters {
+        args.push("--split-chapters".into());
+    }
+    Ok(args)
+}
+
+/// Parses a Netscape cookies.txt file into a `Cookie` header string for YouTube / YT Music domains.
+pub fn parse_netscape_cookies_header(cookies_file: Option<&str>) -> Option<String> {
+    let cf = normalize_cookies_file(cookies_file)?;
+    let content = std::fs::read_to_string(cf).ok()?;
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut pairs = Vec::new();
+    let mut has_socs = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let t = trimmed
+            .strip_prefix("#HttpOnly_")
+            .or_else(|| trimmed.strip_prefix("#httponly_"))
+            .unwrap_or(trimmed);
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = t.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let domain = cols[0].trim().to_ascii_lowercase();
+        let allowed_domain = domain == "youtube.com"
+            || domain.ends_with(".youtube.com")
+            || domain == "google.com"
+            || domain.ends_with(".google.com")
+            || domain == "youtu.be"
+            || domain.ends_with(".youtu.be");
+        if !allowed_domain {
+            continue;
+        }
+        if let Ok(exp) = cols[4].trim().parse::<u64>() {
+            if exp > 0 && exp < now_epoch {
+                continue;
+            }
+        }
+        let name = cols[5].trim();
+        let val = cols[6].trim();
+        if !name.is_empty() {
+            if name == "SOCS" {
+                has_socs = true;
+            }
+            pairs.push(format!("{name}={val}"));
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    if !has_socs {
+        pairs.push("SOCS=CAI".into());
+    }
+    Some(pairs.join("; "))
+}
+
 /// Builds the subtitle language selector prioritizing any explicit audio language before `ru,en`.
 pub fn subtitle_langs_for_audio(audio: &str) -> String {
     let norm = normalize_audio_mode(Some(audio)).unwrap_or_else(|| AUDIO_ORIGINAL.to_string());
@@ -393,10 +500,13 @@ pub fn resolve_effective_proxy(proxy_setting: &str) -> Option<String> {
     detect_windows_registry_proxy()
 }
 
-pub fn build_http_client(proxy_setting: &str, timeout_secs: u64) -> Result<Client, String> {
+fn build_client_with_timeouts(proxy_setting: &str, total_timeout_secs: Option<u64>) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(timeout_secs));
+        .connect_timeout(Duration::from_secs(10));
+    if let Some(secs) = total_timeout_secs {
+        builder = builder.timeout(Duration::from_secs(secs));
+    }
     match resolve_effective_proxy(proxy_setting) {
         Some(p) if p.is_empty() => {
             builder = builder.no_proxy();
@@ -409,6 +519,14 @@ pub fn build_http_client(proxy_setting: &str, timeout_secs: u64) -> Result<Clien
         None => {}
     }
     builder.build().map_err(|e| format!("HTTP client error: {e}"))
+}
+
+pub fn build_http_client(proxy_setting: &str, timeout_secs: u64) -> Result<Client, String> {
+    build_client_with_timeouts(proxy_setting, Some(timeout_secs))
+}
+
+pub fn build_streaming_http_client(proxy_setting: &str) -> Result<Client, String> {
+    build_client_with_timeouts(proxy_setting, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,5 +652,37 @@ mod tests {
         assert!(sub_args.contains(&"--skip-download".to_string()));
         assert!(sub_args.contains(&"--ignore-errors".to_string()));
         assert!(sub_args.contains(&"es,ru,en".to_string()));
+    }
+
+    #[test]
+    fn ext_presets_support_chapters_sponsorblock_and_cookies_parse() {
+        let args = get_ytdlp_preset_args_ext(
+            QUALITY_AUDIO_MP3,
+            AUDIO_ORIGINAL,
+            false,
+            true,
+            "music_offtopic",
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(args.contains(&"--sponsorblock-remove".to_string()));
+        assert!(args.contains(&"music_offtopic".to_string()));
+        assert!(args.contains(&"--embed-chapters".to_string()));
+        assert!(args.contains(&"--split-chapters".to_string()));
+
+        let tmp = std::env::temp_dir().join(format!("ytdl_ck_{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &tmp,
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc123\n#HttpOnly_.google.com\tTRUE\t/\tTRUE\t0\tHSID\thsid99\n.notyoutube.com\tTRUE\t/\tFALSE\t0\tSPOOF\tbad\n.example.com\tTRUE\t/\tFALSE\t0\tFOO\tbar\n",
+        )
+        .unwrap();
+        let hdr = parse_netscape_cookies_header(tmp.to_str()).unwrap();
+        assert!(hdr.contains("SAPISID=abc123"));
+        assert!(hdr.contains("HSID=hsid99"));
+        assert!(hdr.contains("SOCS=CAI"));
+        assert!(!hdr.contains("FOO=bar"));
+        assert!(!hdr.contains("SPOOF=bad"));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

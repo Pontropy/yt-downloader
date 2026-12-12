@@ -1,7 +1,69 @@
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn finite_clamp(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+fn de_eq_bands_flex<'de, D>(deserializer: D) -> Result<Vec<f32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt: Option<Vec<f32>> = Option::deserialize(deserializer)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| {
+            let clean = if b.is_finite() {
+                if b.abs() > 24.0 {
+                    b / 100.0
+                } else {
+                    b
+                }
+            } else {
+                0.0
+            };
+            clean.clamp(-12.0, 12.0)
+        })
+        .collect())
+}
+
+fn de_epoch_secs_flex<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt: Option<u64> = Option::deserialize(deserializer)?;
+    let raw = opt.unwrap_or(0);
+    Ok(if raw > 10_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    })
+}
+
+fn de_sb_categories_flex<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SbVal {
+        Str(String),
+        List(Vec<String>),
+        Null,
+    }
+    match Option::<SbVal>::deserialize(deserializer)? {
+        Some(SbVal::Str(s)) => Ok(crate::presets::normalize_sponsorblock_categories(&s)),
+        Some(SbVal::List(v)) => Ok(crate::presets::normalize_sponsorblock_categories(&v.join(","))),
+        _ => Ok(default_sb_categories()),
+    }
+}
 
 use crate::presets::{
     normalize_audio_mode, normalize_cookies_browser, normalize_cookies_file,
@@ -65,12 +127,109 @@ pub struct SubscribedChannel {
     pub auto_download: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct CustomEqPreset {
+    #[serde(default)]
+    pub name: String,
+    #[serde(alias = "bands_db", default, deserialize_with = "de_eq_bands_flex")]
+    pub bands: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct OnlineTrackBookmark {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub duration_seconds: u64,
+    #[serde(default)]
+    pub duration_label: String,
+    #[serde(alias = "platform", default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PlayStatEntry {
+    #[serde(alias = "media_key", default)]
+    pub key: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub play_count: u64,
+    #[serde(default)]
+    pub total_seconds: u64,
+    #[serde(alias = "last_played_at_millis", default, deserialize_with = "de_epoch_secs_flex")]
+    pub last_played_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct SavedLanPeer {
+    pub name: String,
+    pub target: String,
+    pub pin: String,
+    pub last_sync_epoch: u64,
+}
+
+impl<'de> Deserialize<'de> for SavedLanPeer {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Helper {
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            target: String,
+            #[serde(default)]
+            ip: String,
+            #[serde(default)]
+            port: u16,
+            #[serde(default)]
+            pin: String,
+            #[serde(alias = "last_used_at_millis", default, deserialize_with = "de_epoch_secs_flex")]
+            last_sync_epoch: u64,
+        }
+        let h = Helper::deserialize(deserializer)?;
+        let target = if !h.target.trim().is_empty() {
+            h.target.trim().to_string()
+        } else if !h.ip.trim().is_empty() {
+            if h.port > 0 {
+                format!("http://{}:{}", h.ip.trim(), h.port)
+            } else {
+                format!("http://{}", h.ip.trim())
+            }
+        } else {
+            String::new()
+        };
+        Ok(SavedLanPeer {
+            name: h.name,
+            target,
+            pin: h.pin,
+            last_sync_epoch: h.last_sync_epoch,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct MusicPlaylist {
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub track_paths: Vec<String>,
+    #[serde(default)]
+    pub online_tracks: Vec<OnlineTrackBookmark>,
 }
 
 fn default_video_formats() -> Vec<String> {
@@ -114,6 +273,12 @@ fn default_music_volume() -> f32 {
 }
 fn default_music_quality() -> String {
     "audio_mp3".to_string()
+}
+fn default_sb_categories() -> String {
+    "sponsor".to_string()
+}
+fn default_video_stream_quality() -> String {
+    "1080".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +357,29 @@ pub struct AppConfig {
     pub smart_folders: bool,
     #[serde(default = "default_true")]
     pub clipboard_watch: bool,
+    // v1.3.0 features: Potok Beta, normalization, chapters/SponsorBlock, custom EQ, online favs, stats, LAN peers, video resume
+    #[serde(default)]
+    pub normalize_volume: bool,
+    #[serde(default = "default_sb_categories")]
+    pub sponsorblock_categories: String,
+    #[serde(default = "default_true")]
+    pub embed_chapters: bool,
+    #[serde(default)]
+    pub split_chapters: bool,
+    #[serde(default)]
+    pub po_token: Option<String>,
+    #[serde(default = "default_video_stream_quality")]
+    pub video_quality_stream: String,
+    #[serde(default)]
+    pub custom_eq_presets: Vec<CustomEqPreset>,
+    #[serde(default)]
+    pub online_favorites: Vec<OnlineTrackBookmark>,
+    #[serde(default)]
+    pub play_stats: Vec<PlayStatEntry>,
+    #[serde(default)]
+    pub video_positions: HashMap<String, u64>,
+    #[serde(default)]
+    pub saved_lan_peers: Vec<SavedLanPeer>,
 }
 
 impl Default for AppConfig {
@@ -233,6 +421,17 @@ impl Default for AppConfig {
             auto_mix_wave: true,
             smart_folders: false,
             clipboard_watch: true,
+            normalize_volume: false,
+            sponsorblock_categories: default_sb_categories(),
+            embed_chapters: true,
+            split_chapters: false,
+            po_token: None,
+            video_quality_stream: default_video_stream_quality(),
+            custom_eq_presets: Vec::new(),
+            online_favorites: Vec::new(),
+            play_stats: Vec::new(),
+            video_positions: HashMap::new(),
+            saved_lan_peers: Vec::new(),
         }
     }
 }
@@ -330,7 +529,7 @@ impl AppConfig {
         let mut eq_bands = self.eq_bands.clone();
         eq_bands.resize(10, 0.0);
         for b in &mut eq_bands {
-            *b = b.clamp(-12.0, 12.0);
+            *b = finite_clamp(*b, -12.0, 12.0, 0.0);
         }
 
         Self {
@@ -364,7 +563,7 @@ impl AppConfig {
                 self.eq_preset.trim().to_string()
             },
             eq_bands,
-            music_volume: self.music_volume.clamp(0.0, 1.0),
+            music_volume: finite_clamp(self.music_volume, 0.0, 1.0, 1.0),
             auto_update: self.auto_update,
             skip_duplicates: self.skip_duplicates,
             auto_fetch_lyrics: self.auto_fetch_lyrics,
@@ -374,6 +573,41 @@ impl AppConfig {
             auto_mix_wave: self.auto_mix_wave,
             smart_folders: self.smart_folders,
             clipboard_watch: self.clipboard_watch,
+            normalize_volume: self.normalize_volume,
+            sponsorblock_categories: crate::presets::normalize_sponsorblock_categories(&self.sponsorblock_categories),
+            embed_chapters: self.embed_chapters,
+            split_chapters: self.split_chapters,
+            po_token: self
+                .po_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            video_quality_stream: match self.video_quality_stream.trim() {
+                "480" | "720" | "1080" | "best" => self.video_quality_stream.trim().to_string(),
+                _ => default_video_stream_quality(),
+            },
+            custom_eq_presets: self
+                .custom_eq_presets
+                .iter()
+                .filter(|p| !p.name.trim().is_empty())
+                .take(16)
+                .map(|p| {
+                    let mut b = p.bands.clone();
+                    b.resize(10, 0.0);
+                    for v in &mut b {
+                        *v = finite_clamp(*v, -12.0, 12.0, 0.0);
+                    }
+                    CustomEqPreset {
+                        name: p.name.trim().to_string(),
+                        bands: b,
+                    }
+                })
+                .collect(),
+            online_favorites: self.online_favorites.iter().take(500).cloned().collect(),
+            play_stats: self.play_stats.iter().take(500).cloned().collect(),
+            video_positions: self.video_positions.clone(),
+            saved_lan_peers: self.saved_lan_peers.iter().take(16).cloned().collect(),
         }
     }
 }
@@ -553,6 +787,8 @@ pub struct PortablePlaylistBackup {
     pub track_filenames: Vec<String>,
     #[serde(default)]
     pub track_paths: Vec<String>,
+    #[serde(default)]
+    pub online_tracks: Vec<OnlineTrackBookmark>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,6 +853,24 @@ pub struct ProfileBackup {
     pub eq_bands: Vec<f32>,
     #[serde(default)]
     pub download_history: Vec<crate::history::DownloadHistoryEntry>,
+    #[serde(default)]
+    pub normalize_volume: bool,
+    #[serde(default = "default_sb_categories", deserialize_with = "de_sb_categories_flex")]
+    pub sponsorblock_categories: String,
+    #[serde(default = "default_true")]
+    pub embed_chapters: bool,
+    #[serde(default)]
+    pub split_chapters: bool,
+    #[serde(default)]
+    pub po_token: Option<String>,
+    #[serde(default)]
+    pub custom_eq_presets: Vec<CustomEqPreset>,
+    #[serde(default)]
+    pub online_favorites: Vec<OnlineTrackBookmark>,
+    #[serde(default)]
+    pub play_stats: Vec<PlayStatEntry>,
+    #[serde(default)]
+    pub saved_lan_peers: Vec<SavedLanPeer>,
 }
 
 fn default_schema_v1() -> u32 {
@@ -656,6 +910,15 @@ impl Default for ProfileBackup {
             eq_preset: default_eq_preset(),
             eq_bands: default_eq_bands(),
             download_history: Vec::new(),
+            normalize_volume: false,
+            sponsorblock_categories: default_sb_categories(),
+            embed_chapters: true,
+            split_chapters: false,
+            po_token: None,
+            custom_eq_presets: Vec::new(),
+            online_favorites: Vec::new(),
+            play_stats: Vec::new(),
+            saved_lan_peers: Vec::new(),
         }
     }
 }
@@ -680,6 +943,7 @@ pub fn build_profile_backup(
             name: pl.name.clone(),
             track_filenames: pl.track_paths.iter().map(|p| file_name_of(p)).collect(),
             track_paths: pl.track_paths.clone(),
+            online_tracks: pl.online_tracks.clone(),
         })
         .collect();
     ProfileBackup {
@@ -713,6 +977,15 @@ pub fn build_profile_backup(
         eq_preset: cfg.eq_preset.clone(),
         eq_bands: cfg.eq_bands.clone(),
         download_history: history.to_vec(),
+        normalize_volume: cfg.normalize_volume,
+        sponsorblock_categories: cfg.sponsorblock_categories.clone(),
+        embed_chapters: cfg.embed_chapters,
+        split_chapters: cfg.split_chapters,
+        po_token: cfg.po_token.clone(),
+        custom_eq_presets: cfg.custom_eq_presets.clone(),
+        online_favorites: cfg.online_favorites.clone(),
+        play_stats: cfg.play_stats.clone(),
+        saved_lan_peers: cfg.saved_lan_peers.clone(),
     }
 }
 
@@ -830,6 +1103,11 @@ pub fn apply_profile_backup(
                     existing.track_paths.push(r);
                 }
             }
+            for ot in pl.online_tracks {
+                if !existing.online_tracks.iter().any(|x| x.url == ot.url) {
+                    existing.online_tracks.push(ot);
+                }
+            }
         } else {
             let pid = if pl.id.trim().is_empty() {
                 format!("pl_{}", &uuid::Uuid::new_v4().to_string()[..8])
@@ -840,8 +1118,51 @@ pub fn apply_profile_backup(
                 id: pid,
                 name: pl.name,
                 track_paths: resolved_tracks,
+                online_tracks: pl.online_tracks,
             });
             playlists_merged += 1;
+        }
+    }
+
+    cfg.normalize_volume = backup.normalize_volume;
+    cfg.sponsorblock_categories = backup.sponsorblock_categories;
+    cfg.embed_chapters = backup.embed_chapters;
+    cfg.split_chapters = backup.split_chapters;
+    if cfg.po_token.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Some(pot) = backup.po_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.po_token = Some(pot.to_string());
+        }
+    }
+    for cp in backup.custom_eq_presets {
+        if !cp.name.trim().is_empty()
+            && !cfg.custom_eq_presets.iter().any(|p| p.name.eq_ignore_ascii_case(&cp.name))
+        {
+            cfg.custom_eq_presets.push(cp);
+        }
+    }
+    for fav in backup.online_favorites {
+        if !fav.url.trim().is_empty() && !cfg.online_favorites.iter().any(|x| x.url == fav.url) {
+            cfg.online_favorites.push(fav);
+        }
+    }
+    for stat in backup.play_stats {
+        if stat.key.trim().is_empty() {
+            continue;
+        }
+        if let Some(existing) = cfg.play_stats.iter_mut().find(|s| s.key == stat.key) {
+            existing.play_count = existing.play_count.max(stat.play_count);
+            existing.total_seconds = existing.total_seconds.max(stat.total_seconds);
+            existing.last_played_epoch = existing.last_played_epoch.max(stat.last_played_epoch);
+        } else {
+            cfg.play_stats.push(stat);
+        }
+    }
+    for peer in backup.saved_lan_peers {
+        if peer.target.trim().is_empty() {
+            continue;
+        }
+        if !cfg.saved_lan_peers.iter().any(|p| p.target == peer.target) {
+            cfg.saved_lan_peers.push(peer);
         }
     }
 
@@ -885,6 +1206,7 @@ mod tests {
             id: "pl_1".into(),
             name: "Night Phonk".into(),
             track_paths: vec!["a.mp3".into()],
+            ..Default::default()
         });
 
         save_config(&cfg, Some(&path)).unwrap();
@@ -922,6 +1244,7 @@ mod tests {
             subtitle_paths: vec![],
             has_lrc: false,
             lrc_path: None,
+            ..Default::default()
         }];
         let mut backup = ProfileBackup::default();
         backup.subscribed_channels.push(SubscribedChannel {
@@ -940,11 +1263,89 @@ mod tests {
             name: "Imported".into(),
             track_filenames: vec!["Track One.mp3".into()],
             track_paths: vec!["/storage/emulated/0/Music/Track One.mp3".into()],
+            ..Default::default()
         });
 
         let (subs_added, pl_added, _) = apply_profile_backup(&mut cfg, &mut hist, &lib, backup);
         assert_eq!(subs_added, 1);
         assert_eq!(pl_added, 1);
         assert_eq!(cfg.music_playlists[0].track_paths, vec!["C:\\Music\\Track One.mp3"]);
+    }
+
+    #[test]
+    fn deserializes_android_profile_backup_and_merges_losslessly() {
+        let android_json = r#"{
+            "schema_version": 1,
+            "source_platform": "android",
+            "normalize_volume": true,
+            "sponsorblock_categories": ["sponsor", "outro"],
+            "embed_chapters": true,
+            "split_chapters": false,
+            "po_token": "web.gvs+and123",
+            "custom_eq_presets": [{
+                "id": "p1",
+                "name": "Club",
+                "bands_db": [300, -200, 0, 150, 400],
+                "loudness_gain_mb": 250
+            }],
+            "online_favorites": [{
+                "id": "onl_1",
+                "title": "Song",
+                "artist": "Singer",
+                "url": "https://music.youtube.com/watch?v=abc123",
+                "platform": "ytmusic"
+            }],
+            "play_stats": [{
+                "media_key": "yt:abc123",
+                "title": "Song",
+                "artist": "Singer",
+                "play_count": 4,
+                "total_seconds": 360,
+                "last_played_at_millis": 1796600000123
+            }],
+            "saved_lan_peers": [{
+                "ip": "192.168.1.44",
+                "port": 49123,
+                "name": "Pixel 8",
+                "last_used_at_millis": 1796600005000
+            }]
+        }"#;
+        let parsed: ProfileBackup = serde_json::from_str(android_json).unwrap();
+        assert_eq!(parsed.sponsorblock_categories, "sponsor,outro");
+        assert_eq!(parsed.custom_eq_presets[0].bands, vec![3.0, -2.0, 0.0, 1.5, 4.0]);
+        assert_eq!(parsed.online_favorites[0].source, "ytmusic");
+        assert_eq!(parsed.play_stats[0].key, "yt:abc123");
+        assert_eq!(parsed.play_stats[0].last_played_epoch, 1796600000);
+        assert_eq!(parsed.saved_lan_peers[0].target, "http://192.168.1.44:49123");
+        assert_eq!(parsed.saved_lan_peers[0].last_sync_epoch, 1796600005);
+
+        let mut cfg = AppConfig::default();
+        let mut hist = Vec::new();
+        apply_profile_backup(&mut cfg, &mut hist, &[], parsed);
+        assert_eq!(cfg.po_token.as_deref(), Some("web.gvs+and123"));
+        assert_eq!(cfg.saved_lan_peers.len(), 1);
+    }
+
+    #[test]
+    fn nan_eq_bands_and_volume_do_not_corrupt_saved_config() {
+        let dir = std::env::temp_dir().join(format!("ytdl_nan_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.music_volume = f32::NAN;
+        cfg.eq_bands = vec![f32::NAN, f32::INFINITY, -20.0, 5.0];
+        let norm = cfg.normalized();
+        assert_eq!(norm.music_volume, 1.0);
+        assert_eq!(norm.eq_bands[0], 0.0);
+        assert_eq!(norm.eq_bands[1], 0.0);
+        assert_eq!(norm.eq_bands[2], -12.0);
+        assert_eq!(norm.eq_bands[3], 5.0);
+
+        save_config(&norm, Some(&path)).unwrap();
+        let (reloaded, warn) = load_config(Some(&path));
+        assert!(warn.is_none());
+        assert_eq!(reloaded.music_volume, 1.0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
