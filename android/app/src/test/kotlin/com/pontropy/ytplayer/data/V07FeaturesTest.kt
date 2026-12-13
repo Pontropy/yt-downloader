@@ -410,4 +410,28 @@ class V07FeaturesTest {
         val picked = YoutubeApiClient.pickBestPotokCandidate(listOf(karaoke, orig), "The Weeknd Starboy")
         assertEquals("o1", picked?.id)
     }
+
+    @Test
+    fun parseHttpRangeHeaderRejectsInvertedAndOutOfBoundsRanges() {
+        assertNull(parseHttpRangeHeader("bytes=200-100", 1000L))
+        assertNull(parseHttpRangeHeader("bytes=1000-1050", 1000L))
+        assertNull(parseHttpRangeHeader("bytes=-10-50", 1000L))
+        assertEquals(100L..199L, parseHttpRangeHeader("bytes=100-199", 1000L))
+        assertEquals(500L..999L, parseHttpRangeHeader("bytes=500-", 1000L))
+        assertEquals(0L..999L, parseHttpRangeHeader("bytes=0-5000", 1000L))
+    }
+
+    @Test
+    fun lanSyncClientHandlesMalformedPercentEncodingGracefully() {
+        val parsed = LanSyncClient.parseTarget("ytdl-sync://192.168.1.25:5000?token=999999&name=%ZZbad")
+        assertNull(parsed)
+    }
+
+    @Test
+    fun paginateLibraryItemsSlicesSafely() {
+        val items = (0 until 25).toList()
+        assertEquals(listOf(0, 1, 2, 3, 4), com.pontropy.ytplayer.player.paginateLibraryItems(items, 0, 5))
+        assertEquals(listOf(20, 21, 22, 23, 24), com.pontropy.ytplayer.player.paginateLibraryItems(items, 4, 5))
+        assertTrue(com.pontropy.ytplayer.player.paginateLibraryItems(items, 10, 5).isEmpty())
+    }
 }

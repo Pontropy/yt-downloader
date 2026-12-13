@@ -121,18 +121,30 @@ fun LanSyncDialog(
         }
     }
 
+    fun restartSendServer(includeVideos: Boolean) {
+        val srv = lanSyncServer ?: return
+        serverStarting = true
+        scope.launch {
+            try {
+                serverState = srv.start(
+                    scope = scope,
+                    selectedIds = selectedSendIds,
+                    includeVideos = includeVideos,
+                ) { movedCount ->
+                    scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                        serverState = serverState.copy(transferredTracks = movedCount)
+                    }
+                }
+            } finally {
+                serverStarting = false
+            }
+        }
+    }
+
     LaunchedEffect(syncDirection, lanSyncServer) {
         if (syncDirection == 1 && lanSyncServer != null && !serverState.active && !serverStarting) {
-            serverStarting = true
-            serverState = lanSyncServer.start(
-                scope = scope,
-                selectedIds = selectedSendIds,
-                includeVideos = sendIncludeVideos,
-            ) { movedCount ->
-                serverState = serverState.copy(transferredTracks = movedCount)
-            }
-            serverStarting = false
-        } else if (syncDirection != 1 && serverState.active) {
+            restartSendServer(sendIncludeVideos)
+        } else if (syncDirection != 1) {
             lanSyncServer?.stop()
             serverState = LanServerUiState()
         }
@@ -269,35 +281,13 @@ fun LanSyncDialog(
                                             .filter { !it.isRemoteStream && (it.isAudioOnly || include) }
                                             .map { it.id }
                                             .toSet()
-                                        serverStarting = true
-                                        scope.launch {
-                                            serverState = lanSyncServer.start(
-                                                scope = scope,
-                                                selectedIds = selectedSendIds,
-                                                includeVideos = include,
-                                            ) { c ->
-                                                serverState = serverState.copy(transferredTracks = c)
-                                            }
-                                            serverStarting = false
-                                        }
+                                        restartSendServer(include)
                                     },
                                 )
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
-                                    onClick = {
-                                        serverStarting = true
-                                        scope.launch {
-                                            serverState = lanSyncServer.start(
-                                                scope = scope,
-                                                selectedIds = selectedSendIds,
-                                                includeVideos = sendIncludeVideos,
-                                            ) { c ->
-                                                serverState = serverState.copy(transferredTracks = c)
-                                            }
-                                            serverStarting = false
-                                        }
-                                    },
+                                    onClick = { restartSendServer(sendIncludeVideos) },
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -322,19 +312,7 @@ fun LanSyncDialog(
                             color = MaterialTheme.colorScheme.error,
                         )
                         Button(
-                            onClick = {
-                                serverStarting = true
-                                scope.launch {
-                                    serverState = lanSyncServer.start(
-                                        scope = scope,
-                                        selectedIds = selectedSendIds,
-                                        includeVideos = sendIncludeVideos,
-                                    ) { c ->
-                                        serverState = serverState.copy(transferredTracks = c)
-                                    }
-                                    serverStarting = false
-                                }
-                            },
+                            onClick = { restartSendServer(sendIncludeVideos) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Icon(Icons.Default.QrCode2, contentDescription = null)

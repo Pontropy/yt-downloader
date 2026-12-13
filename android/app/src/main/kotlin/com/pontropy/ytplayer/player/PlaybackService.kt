@@ -26,6 +26,7 @@ import androidx.media3.session.MediaSession
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import com.pontropy.ytplayer.MainActivity
 import com.pontropy.ytplayer.YTPlayerApplication
 import com.pontropy.ytplayer.data.MediaEntry
@@ -298,38 +299,53 @@ class PlaybackService : MediaLibraryService() {
             val app = applicationContext as? YTPlayerApplication
             val entries = app?.libraryRepository?.entries?.value.orEmpty()
             val playlists = app?.libraryRepository?.playlists?.value.orEmpty()
-            val items: List<MediaItem> = when {
-                parentId == AUTO_ROOT -> listOf(
-                    entryToBrowsableItem(AUTO_POTOK, "🌊 Поток (Beta)", "Случайные любимые и миксы"),
-                    entryToBrowsableItem(AUTO_FAVORITES, "⭐ Избранное", "${entries.count { it.isAudioOnly && it.isFavorite }} треков"),
-                    entryToBrowsableItem(AUTO_MUSIC, "🎵 Вся музыка", "${entries.count { it.isAudioOnly }} треков"),
-                    entryToBrowsableItem(AUTO_PLAYLISTS, "📋 Плейлисты", "${playlists.size} списков"),
-                )
-                parentId == AUTO_FAVORITES -> entries.filter { it.isAudioOnly && it.isFavorite }.map(::entryToPlayableItem)
-                parentId == AUTO_MUSIC -> entries.filter { it.isAudioOnly }.map(::entryToPlayableItem)
-                parentId == AUTO_POTOK -> {
-                    val audio = entries.filter { it.isAudioOnly }
-                    val seeds = audio.filter { it.isFavorite }.ifEmpty { audio }.shuffled().take(25)
-                    seeds.map(::entryToPlayableItem)
+            val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
+            serviceScope.launch(Dispatchers.IO) {
+                try {
+                    val items: List<MediaItem> = when {
+                        parentId == AUTO_ROOT -> paginateLibraryItems(
+                            listOf(
+                                entryToBrowsableItem(AUTO_POTOK, "🌊 Поток (Beta)", "Случайные любимые и миксы"),
+                                entryToBrowsableItem(AUTO_FAVORITES, "⭐ Избранное", "${entries.count { it.isAudioOnly && it.isFavorite }} треков"),
+                                entryToBrowsableItem(AUTO_MUSIC, "🎵 Вся музыка", "${entries.count { it.isAudioOnly }} треков"),
+                                entryToBrowsableItem(AUTO_PLAYLISTS, "📋 Плейлисты", "${playlists.size} списков"),
+                            ),
+                            page,
+                            pageSize,
+                        )
+                        parentId == AUTO_FAVORITES -> paginateLibraryItems(
+                            entries.filter { it.isAudioOnly && it.isFavorite },
+                            page,
+                            pageSize,
+                        ).map(::entryToPlayableItem)
+                        parentId == AUTO_MUSIC -> paginateLibraryItems(
+                            entries.filter { it.isAudioOnly },
+                            page,
+                            pageSize,
+                        ).map(::entryToPlayableItem)
+                        parentId == AUTO_POTOK -> {
+                            val audio = entries.filter { it.isAudioOnly }
+                            val seeds = audio.filter { it.isFavorite }.ifEmpty { audio }.shuffled().take(25)
+                            paginateLibraryItems(seeds, page, pageSize).map(::entryToPlayableItem)
+                        }
+                        parentId == AUTO_PLAYLISTS -> paginateLibraryItems(playlists, page, pageSize).map { pl ->
+                            entryToBrowsableItem("$AUTO_PLAYLIST_PREFIX${pl.id}", pl.name, "${pl.entryIds.size} треков")
+                        }
+                        parentId.startsWith(AUTO_PLAYLIST_PREFIX) -> {
+                            val plId = parentId.removePrefix(AUTO_PLAYLIST_PREFIX)
+                            val pl = playlists.firstOrNull { it.id == plId }
+                            val byId = entries.associateBy { it.id }
+                            val plEntries = pl?.entryIds?.mapNotNull { byId[it] }.orEmpty()
+                            paginateLibraryItems(plEntries, page, pageSize).map(::entryToPlayableItem)
+                        }
+                        else -> emptyList()
+                    }
+                    future.set(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
+                } catch (t: Throwable) {
+                    future.setException(t)
                 }
-                parentId == AUTO_PLAYLISTS -> playlists.map { pl ->
-                    entryToBrowsableItem("$AUTO_PLAYLIST_PREFIX${pl.id}", pl.name, "${pl.entryIds.size} треков")
-                }
-                parentId.startsWith(AUTO_PLAYLIST_PREFIX) -> {
-                    val plId = parentId.removePrefix(AUTO_PLAYLIST_PREFIX)
-                    val pl = playlists.firstOrNull { it.id == plId }
-                    val byId = entries.associateBy { it.id }
-                    pl?.entryIds?.mapNotNull { byId[it] }?.map(::entryToPlayableItem).orEmpty()
-                }
-                else -> emptyList()
             }
-            val paged = if (page >= 0 && pageSize in 1..10_000) {
-                val from = (page.toLong() * pageSize.toLong()).coerceAtMost(items.size.toLong()).toInt()
-                items.subList(from, minOf(items.size, from + pageSize))
-            } else {
-                items
-            }
-            return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
+            return future
         }
 
         override fun onAddMediaItems(
@@ -339,11 +355,20 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MutableList<MediaItem>> {
             val app = applicationContext as? YTPlayerApplication
             val entriesById = app?.libraryRepository?.entries?.value.orEmpty().associateBy { it.id }
-            val resolved = mediaItems.map { item ->
-                val hit = entriesById[item.mediaId]
-                if (hit != null) entryToPlayableItem(hit) else item
-            }.toMutableList()
-            return Futures.immediateFuture(resolved)
+            val requested = mediaItems.toList()
+            val future = SettableFuture.create<MutableList<MediaItem>>()
+            serviceScope.launch(Dispatchers.IO) {
+                try {
+                    val resolved = requested.map { item ->
+                        val hit = entriesById[item.mediaId]
+                        if (hit != null) entryToPlayableItem(hit) else item
+                    }.toMutableList()
+                    future.set(resolved)
+                } catch (t: Throwable) {
+                    future.setException(t)
+                }
+            }
+            return future
         }
     }
 
@@ -389,4 +414,10 @@ class PlaybackService : MediaLibraryService() {
         var activeService: PlaybackService? = null
             private set
     }
+}
+
+internal fun <T> paginateLibraryItems(items: List<T>, page: Int, pageSize: Int): List<T> {
+    if (page < 0 || pageSize !in 1..10_000) return items
+    val from = (page.toLong() * pageSize.toLong()).coerceAtMost(items.size.toLong()).toInt()
+    return items.subList(from, minOf(items.size, from + pageSize))
 }

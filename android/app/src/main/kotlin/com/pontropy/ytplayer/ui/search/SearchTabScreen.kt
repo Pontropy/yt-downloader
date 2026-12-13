@@ -905,7 +905,7 @@ fun SearchTabScreen(
                             }
                         }
 
-                        items(searchState.results, key = { "${it.id}_${it.url}" }) { entry ->
+                        itemsIndexed(searchState.results, key = { idx, it -> "${idx}_${it.id}_${it.url}" }) { _, entry ->
                             val isBookmarkedFav = onlineBookmarks.any { (it.id == entry.id || it.url == entry.url) && it.isFavorite }
                             SearchResultCard(
                                 entry = entry,

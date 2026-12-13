@@ -121,6 +121,7 @@ class PlayerController(
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private var playlistEntries: MutableList<MediaEntry> = mutableListOf()
+    private var playPlaylistJob: Job? = null
     private var positionTickerJob: Job? = null
     private var sleepTickerJob: Job? = null
     private var subtitleLoadJob: Job? = null
@@ -329,11 +330,27 @@ class PlayerController(
         }
 
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-        val future = MediaController.Builder(context, token).buildAsync()
+        val future = MediaController.Builder(context, token)
+            .setListener(object : MediaController.Listener {
+                override fun onDisconnected(controller: MediaController) {
+                    if (mediaController === controller) {
+                        mediaController = null
+                        _playerInstance.value = null
+                        controllerFuture = null
+                    }
+                }
+            })
+            .buildAsync()
         controllerFuture = future
         future.addListener(
             {
-                val controller = runCatching { future.get() }.getOrNull() ?: return@addListener
+                val controller = runCatching { future.get() }.getOrNull()
+                if (controller == null) {
+                    if (controllerFuture === future) {
+                        controllerFuture = null
+                    }
+                    return@addListener
+                }
                 mediaController = controller
                 _playerInstance.value = controller
                 controller.addListener(playerListener)
@@ -427,16 +444,18 @@ class PlayerController(
 
     fun playPlaylist(entries: List<MediaEntry>, startIndex: Int) {
         if (entries.isEmpty() || startIndex !in entries.indices) return
+        playPlaylistJob?.cancel()
         ensureConnected { controller ->
-            scope.launch {
+            playPlaylistJob?.cancel()
+            playPlaylistJob = scope.launch {
                 val working = entries.toMutableList()
                 val rawStart = working[startIndex]
                 if (rawStart.isRemoteStream && rawStart.streamUrl.isNullOrBlank() && rawStart.filePath.isBlank() && streamResolver != null) {
                     val resolved = streamResolver.invoke(rawStart) ?: return@launch
                     working[startIndex] = resolved
                 }
-                playlistEntries = working
                 val mediaItems = working.map { buildMediaItem(it) }
+                playlistEntries = working
                 val startEntry = working[startIndex]
                 val resumePos = if (!startEntry.isRemoteStream &&
                     startEntry.durationSeconds >= 60 &&
@@ -544,9 +563,11 @@ class PlayerController(
         if (target.isRemoteStream && target.streamUrl.isNullOrBlank() && streamResolver != null) {
             scope.launch {
                 val resolved = streamResolver.invoke(target)
-                if (resolved != null && index in playlistEntries.indices) {
+                val builtItem = resolved?.let { buildMediaItem(it) }
+                if (index !in playlistEntries.indices || index >= controller.mediaItemCount) return@launch
+                if (resolved != null && builtItem != null) {
                     playlistEntries[index] = resolved
-                    controller.replaceMediaItem(index, buildMediaItem(resolved))
+                    controller.replaceMediaItem(index, builtItem)
                 }
                 flushPlayStats()
                 PlaybackService.activeService?.stopOutgoingCrossfade()
@@ -661,10 +682,11 @@ class PlayerController(
             toAdd.forEach { entry ->
                 MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)?.let { playedPotokIds.add(it) }
             }
+            val addedItems = if (toAdd.isNotEmpty()) toAdd.map { buildMediaItem(it) } else emptyList()
             val mc = mediaController
-            if (toAdd.isNotEmpty() && mc != null) {
+            if (addedItems.isNotEmpty() && mc != null) {
                 playlistEntries.addAll(toAdd)
-                mc.addMediaItems(toAdd.map { buildMediaItem(it) })
+                mc.addMediaItems(addedItems)
                 if (autoAdvance && mc.hasNextMediaItem()) {
                     mc.seekToNextMediaItem()
                     mc.play()

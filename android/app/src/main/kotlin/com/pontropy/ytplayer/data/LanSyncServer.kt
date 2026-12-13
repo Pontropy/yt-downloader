@@ -174,8 +174,13 @@ class LanSyncServer(
                 while (isActive && !socket.isClosed) {
                     val client = runCatching { socket.accept() }.getOrNull() ?: break
                     launch {
-                        handleClient(client) {
-                            onTransferUpdate(transferredCount.incrementAndGet())
+                        try {
+                            handleClient(client) {
+                                onTransferUpdate(transferredCount.incrementAndGet())
+                            }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
                         }
                     }
                 }
@@ -315,19 +320,12 @@ class LanSyncServer(
         var hasRange = false
 
         if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
-            val spec = rangeHeader.removePrefix("bytes=").trim()
-            val dash = spec.indexOf('-')
-            if (dash >= 0) {
-                val s = spec.substring(0, dash).toLongOrNull()
-                val e = spec.substring(dash + 1).toLongOrNull()
-                if (s != null && s < len) {
-                    start = s
-                    end = e?.coerceAtMost(len - 1L) ?: (len - 1L)
-                    if (end >= start) {
-                        status = "206 Partial Content"
-                        hasRange = true
-                    }
-                }
+            val parsedRange = parseHttpRangeHeader(rangeHeader, len)
+            if (parsedRange != null) {
+                start = parsedRange.first
+                end = parsedRange.last
+                status = "206 Partial Content"
+                hasRange = true
             }
         }
 
@@ -450,4 +448,16 @@ class LanSyncServer(
             return privates + others
         }
     }
+}
+
+internal fun parseHttpRangeHeader(rangeHeader: String?, fileLength: Long): LongRange? {
+    if (fileLength <= 0L || rangeHeader.isNullOrBlank() || !rangeHeader.startsWith("bytes=")) return null
+    val spec = rangeHeader.removePrefix("bytes=").trim()
+    val dash = spec.indexOf('-')
+    if (dash < 0) return null
+    val s = spec.substring(0, dash).toLongOrNull() ?: return null
+    if (s !in 0 until fileLength) return null
+    val e = spec.substring(dash + 1).toLongOrNull()
+    val candEnd = (e ?: (fileLength - 1L)).coerceAtMost(fileLength - 1L)
+    return if (candEnd >= s) s..candEnd else null
 }

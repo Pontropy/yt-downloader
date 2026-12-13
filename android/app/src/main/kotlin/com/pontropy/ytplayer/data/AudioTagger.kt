@@ -102,7 +102,14 @@ object AudioTagger {
             val proc = pb.start()
             runCatching { proc.outputStream.close() }
             val drainThread = Thread {
-                runCatching { proc.inputStream.use { it.copyTo(java.io.OutputStream.nullOutputStream()) } }
+                runCatching {
+                    proc.inputStream.use { input ->
+                        val sink = ByteArray(4096)
+                        while (input.read(sink) != -1) {
+                            // discard output
+                        }
+                    }
+                }
             }.apply {
                 isDaemon = true
                 start()

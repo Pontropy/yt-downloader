@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -494,7 +495,7 @@ fun DownloadPickerSheet(
                                 .fillMaxWidth()
                                 .heightIn(max = 220.dp),
                         ) {
-                            items(playlistState.entries, key = { it.id }) { item ->
+                            itemsIndexed(playlistState.entries, key = { idx, item -> "${idx}_${item.id}" }) { _, item ->
                                 val isSelected = item.id in selectedPlaylistIds
                                 Row(
                                     modifier = Modifier

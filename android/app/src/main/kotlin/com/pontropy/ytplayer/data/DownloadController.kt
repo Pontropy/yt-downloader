@@ -2722,13 +2722,15 @@ class DownloadController(
         }
         if (newItems.isEmpty()) return
 
-        val wasRunning = _progress.value.isActive
-        _queue.update { it + newItems }
-        batchItemIds = if (wasRunning) {
-            batchItemIds + newItems.map { it.id }
-        } else {
-            batchFloorPercent = 0f
-            newItems.map { it.id }.toSet()
+        synchronized(queueLock) {
+            val wasRunning = _progress.value.isActive
+            _queue.update { it + newItems }
+            batchItemIds = if (wasRunning) {
+                batchItemIds + newItems.map { it.id }
+            } else {
+                batchFloorPercent = 0f
+                newItems.map { it.id }.toSet()
+            }
         }
         val fmtSummary = newItems.map { it.quality.shortLabel }.distinct().take(4).joinToString(", ")
         appendLog("В очередь: ${newItems.size} задач ($fmtSummary)")
@@ -2777,20 +2779,22 @@ class DownloadController(
     }
 
     fun clearFinished() {
-        _queue.update { list ->
-            val hasFinished = list.any {
-                it.status in setOf(QueueItemStatus.DONE, QueueItemStatus.ERROR, QueueItemStatus.CANCELLED)
-            }
-            val updated = if (hasFinished) {
-                list.filterNot {
+        synchronized(queueLock) {
+            _queue.update { list ->
+                val hasFinished = list.any {
                     it.status in setOf(QueueItemStatus.DONE, QueueItemStatus.ERROR, QueueItemStatus.CANCELLED)
                 }
-            } else {
-                list.filter { it.status == QueueItemStatus.DOWNLOADING }
+                val updated = if (hasFinished) {
+                    list.filterNot {
+                        it.status in setOf(QueueItemStatus.DONE, QueueItemStatus.ERROR, QueueItemStatus.CANCELLED)
+                    }
+                } else {
+                    list.filter { it.status == QueueItemStatus.DOWNLOADING }
+                }
+                batchItemIds = updated.map { it.id }.toSet()
+                if (batchItemIds.isEmpty()) batchFloorPercent = 0f
+                updated
             }
-            batchItemIds = updated.map { it.id }.toSet()
-            if (batchItemIds.isEmpty()) batchFloorPercent = 0f
-            updated
         }
     }
 
@@ -2853,7 +2857,17 @@ class DownloadController(
                 conn.inputStream.use { input ->
                     tmp.outputStream().use { out -> input.copyTo(out) }
                 }
-                val header = tmp.inputStream().use { it.readNBytes(32) }.toString(Charsets.ISO_8859_1)
+                val headerBytes = ByteArray(32)
+                val headerRead = tmp.inputStream().use { input ->
+                    var off = 0
+                    while (off < headerBytes.size) {
+                        val n = input.read(headerBytes, off, headerBytes.size - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    off
+                }
+                val header = String(headerBytes, 0, headerRead, Charsets.ISO_8859_1)
                 if (tmp.length() < 500_000L || !header.startsWith("#!")) {
                     error("Получен повреждённый файл yt-dlp")
                 }
@@ -2895,7 +2909,7 @@ class DownloadController(
                 if (!hasPending) break
 
                 val workerJobs = (0 until maxWorkers).map {
-                    appScope.launch {
+                    appScope.launch(Dispatchers.IO) {
                         while (true) {
                             val claimed = claimNextPendingItem() ?: break
                             processSingleItem(claimed)
@@ -2943,7 +2957,11 @@ class DownloadController(
         claimed
     }
 
-    private suspend fun processSingleItem(next: QueueItem) {
+    private suspend fun processSingleItem(next: QueueItem) = withContext(Dispatchers.IO) {
+        processSingleItemInternal(next)
+    }
+
+    private suspend fun processSingleItemInternal(next: QueueItem) {
         activeProcessIds.add(next.id)
         if (next.id in cancelledIds) {
             activeProcessIds.remove(next.id)
@@ -3336,15 +3354,18 @@ class DownloadController(
         val currentQueue = _queue.value
         val active = currentQueue.filter { it.status == QueueItemStatus.DOWNLOADING }
         val pendingCount = currentQueue.count { it.status == QueueItemStatus.PENDING }
+        val (batchSnapshot, floorSnapshot) = synchronized(queueLock) {
+            batchItemIds to batchFloorPercent
+        }
         if (active.isEmpty()) {
-            val doneInBatch = currentQueue.count { it.id in batchItemIds && it.status == QueueItemStatus.DONE }
+            val doneInBatch = currentQueue.count { it.id in batchSnapshot && it.status == QueueItemStatus.DONE }
             val finishedPct = when {
-                pendingCount > 0 -> batchFloorPercent
+                pendingCount > 0 -> floorSnapshot
                 doneInBatch > 0 && completedPercent == 100f -> 100f
-                else -> completedPercent ?: batchFloorPercent
+                else -> completedPercent ?: floorSnapshot
             }
             if (pendingCount == 0) {
-                batchFloorPercent = 0f
+                synchronized(queueLock) { batchFloorPercent = 0f }
             }
             _progress.update {
                 it.copy(
@@ -3358,7 +3379,7 @@ class DownloadController(
             return
         }
 
-        val batch = currentQueue.filter { it.id in batchItemIds }.ifEmpty { active }
+        val batch = currentQueue.filter { it.id in batchSnapshot }.ifEmpty { active }
         val doneCount = batch.count { it.status == QueueItemStatus.DONE }
         val abandonedCount = batch.count {
             it.status == QueueItemStatus.ERROR || it.status == QueueItemStatus.CANCELLED
@@ -3372,8 +3393,10 @@ class DownloadController(
             null
         }
         val smoothPct = rawBatchPct?.let {
-            batchFloorPercent = maxOf(batchFloorPercent, it)
-            batchFloorPercent
+            synchronized(queueLock) {
+                batchFloorPercent = maxOf(batchFloorPercent, it)
+                batchFloorPercent
+            }
         }
         val summaryTitle = if (active.size == 1) {
             active.first().displayTitle

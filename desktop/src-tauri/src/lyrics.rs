@@ -47,8 +47,8 @@ pub fn lrc_sidecar_path(audio_path: &Path) -> PathBuf {
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
     static OFFSET_RE: OnceLock<Regex> = OnceLock::new();
-    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]").unwrap());
-    let offset_re = OFFSET_RE.get_or_init(|| Regex::new(r"(?i)^\[offset:\s*([+-]?\d+)\s*\]$").unwrap());
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"\[([0-9]{1,3}):([0-9]{2})(?:[.:]([0-9]{1,3}))?\]").unwrap());
+    let offset_re = OFFSET_RE.get_or_init(|| Regex::new(r"(?i)^\[offset:\s*([+-]?[0-9]+)\s*\]$").unwrap());
 
     let mut offset_ms: i64 = 0;
     let mut parsed: Vec<LyricLine> = Vec::new();
@@ -71,11 +71,12 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             let mins = cap[1].parse::<i64>().unwrap_or(0);
             let secs = cap[2].parse::<i64>().unwrap_or(0);
             let frac_raw = cap.get(3).map(|m| m.as_str()).unwrap_or("0");
-            let ms_part = match frac_raw.len() {
+            let frac_chars = frac_raw.chars().count();
+            let ms_part = match frac_chars {
                 0 => 0,
                 1 => frac_raw.parse::<i64>().unwrap_or(0) * 100,
                 2 => frac_raw.parse::<i64>().unwrap_or(0) * 10,
-                _ => frac_raw[..3].parse::<i64>().unwrap_or(0),
+                _ => frac_raw.chars().take(3).collect::<String>().parse::<i64>().unwrap_or(0),
             };
             let raw_t = mins * 60_000 + secs * 1_000 + ms_part - offset_ms;
             let time_ms = raw_t.max(0) as u64;
@@ -435,5 +436,13 @@ mod tests {
         let (t2, a2) = normalize_track_query("Daft Punk - Harder Better (feat. Guest)", "Локальная медиатека");
         assert_eq!(t2, "Harder Better");
         assert_eq!(a2, "Daft Punk");
+    }
+
+    #[test]
+    fn parse_lrc_ignores_non_ascii_digits_without_panicking() {
+        let lrc = "[00:10.١١]Arabic digits\n[00:12.345]Valid line\n";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0], LyricLine { time_ms: 12_345, text: "Valid line".into() });
     }
 }

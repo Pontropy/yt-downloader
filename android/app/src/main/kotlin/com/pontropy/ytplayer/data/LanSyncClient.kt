@@ -107,7 +107,11 @@ object LanSyncClient {
                 .split('&')
                 .mapNotNull {
                     val idx = it.indexOf('=')
-                    if (idx > 0) it.substring(0, idx) to java.net.URLDecoder.decode(it.substring(idx + 1), "UTF-8") else null
+                    if (idx > 0) {
+                        val rawVal = it.substring(idx + 1)
+                        val decoded = runCatching { java.net.URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault("")
+                        it.substring(0, idx) to decoded
+                    } else null
                 }.toMap()
             val token = pairs["token"].orEmpty().ifBlank { fallbackPin.trim() }
             if (token.isBlank()) return null

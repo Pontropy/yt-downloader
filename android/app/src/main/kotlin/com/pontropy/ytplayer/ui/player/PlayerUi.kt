@@ -43,6 +43,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.collectAsState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -265,6 +266,7 @@ fun FullPlayerOverlay(
     modifier: Modifier = Modifier,
 ) {
     val entry = state.currentEntry ?: return
+    val livePositionMs by positionMsFlow.collectAsState()
     val context = LocalContext.current
     val activity = context as? Activity
     var isFullscreenLandscape by remember { mutableStateOf(false) }
@@ -395,7 +397,7 @@ fun FullPlayerOverlay(
                 )
                 VideoGestureOverlay(
                     locked = isScreenLocked,
-                    currentPosMs = state.positionMs,
+                    currentPosMs = livePositionMs,
                     durationMs = state.durationMs,
                     onSingleTap = { showControls = !showControls },
                     onSeekDelta = { delta -> controller.seekBy(delta) },
@@ -634,6 +636,8 @@ fun FullPlayerOverlay(
                             modifier = Modifier.fillMaxSize(),
                         )
                         VideoGestureOverlay(
+                            currentPosMs = livePositionMs,
+                            durationMs = state.durationMs,
                             onSingleTap = { controller.togglePlayPause() },
                             onSeekDelta = { delta -> controller.seekBy(delta) },
                             onTogglePlayPause = { controller.togglePlayPause() },
@@ -1218,6 +1222,8 @@ private fun VideoGestureOverlay(
     val latestSeekDelta by rememberUpdatedState(onSeekDelta)
     val latestTogglePlay by rememberUpdatedState(onTogglePlayPause)
     val latestLocked by rememberUpdatedState(locked)
+    val latestPosMs by rememberUpdatedState(currentPosMs)
+    val latestDurationMs by rememberUpdatedState(durationMs)
 
     LaunchedEffect(hudSeq) {
         if (hudSeq > 0) {
@@ -1274,8 +1280,8 @@ private fun VideoGestureOverlay(
                         accumHorizontalDeltaMs += stepMs
                         val sign = if (accumHorizontalDeltaMs >= 0L) "+" else ""
                         val secs = accumHorizontalDeltaMs / 1000L
-                        val previewPos = (currentPosMs + accumHorizontalDeltaMs).coerceAtLeast(0L)
-                            .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
+                        val previewPos = (latestPosMs + accumHorizontalDeltaMs).coerceAtLeast(0L)
+                            .let { if (latestDurationMs > 0L) it.coerceAtMost(latestDurationMs) else it }
                         hudIcon = if (accumHorizontalDeltaMs >= 0L) Icons.Default.FastForward else Icons.Default.FastRewind
                         hudLabel = "${sign}${secs} сек • ${formatDurationMillis(previewPos)}"
                         seekBadgeLeft = null
