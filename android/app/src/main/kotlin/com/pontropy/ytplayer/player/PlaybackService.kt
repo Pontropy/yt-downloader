@@ -55,12 +55,24 @@ class PlaybackService : MediaLibraryService() {
     private var outgoingFadeJob: Job? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private fun createDataSourceFactory(userAgent: String): DefaultDataSource.Factory {
+    private var cachedAutoPotokEntries: List<MediaEntry> = emptyList()
+    private var cachedAutoPotokAtMs: Long = 0L
+
+    private fun createDataSourceFactory(
+        userAgent: String,
+        requestHeaders: Map<String, String> = emptyMap(),
+    ): DefaultDataSource.Factory {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000)
             .setUserAgent(userAgent)
+        if (requestHeaders.isNotEmpty()) {
+            val filtered = requestHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+            if (filtered.isNotEmpty()) {
+                httpFactory.setDefaultRequestProperties(filtered)
+            }
+        }
         return DefaultDataSource.Factory(this, httpFactory)
     }
 
@@ -95,9 +107,27 @@ class PlaybackService : MediaLibraryService() {
                 val extras = mediaItem.mediaMetadata.extras ?: mediaItem.requestMetadata.extras
                 val audioUrl = extras?.getString(EXTRA_AUDIO_STREAM_URL)?.trim()?.takeIf { it.isNotBlank() }
                 val itemUa = extras?.getString(EXTRA_STREAM_USER_AGENT)?.trim()?.takeIf { it.isNotBlank() }
-                val itemFactory = if (itemUa != null) {
-                    factoryCache.getOrPut(itemUa) {
-                        DefaultMediaSourceFactory(createDataSourceFactory(itemUa)).apply {
+                val headersBundle = extras?.getBundle(EXTRA_STREAM_HEADERS)
+                val headersMap = if (headersBundle != null && !headersBundle.isEmpty) {
+                    buildMap<String, String> {
+                        for (key in headersBundle.keySet()) {
+                            val value = headersBundle.getString(key)
+                            if (!value.isNullOrBlank()) put(key, value)
+                        }
+                    }
+                } else {
+                    emptyMap()
+                }
+                val itemFactory = if (itemUa != null || headersMap.isNotEmpty()) {
+                    val effectiveUa = itemUa ?: DEFAULT_HTTP_USER_AGENT
+                    val cacheKey = buildString {
+                        append(effectiveUa)
+                        headersMap.entries.sortedBy { it.key }.forEach { (k, v) ->
+                            append('|').append(k).append('=').append(v)
+                        }
+                    }
+                    factoryCache.getOrPut(cacheKey) {
+                        DefaultMediaSourceFactory(createDataSourceFactory(effectiveUa, headersMap)).apply {
                             customDrmProvider?.let(::setDrmSessionManagerProvider)
                             customErrorPolicy?.let(::setLoadErrorHandlingPolicy)
                         }
@@ -177,8 +207,13 @@ class PlaybackService : MediaLibraryService() {
         return mediaLibrarySession
     }
 
-    fun startOutgoingCrossfade(entry: MediaEntry, positionMs: Long, durationMs: Long) {
-        if (entry.isRemoteStream || !entry.isAudioOnly || entry.filePath.isBlank()) return
+    fun startOutgoingCrossfade(
+        entry: MediaEntry,
+        positionMs: Long,
+        durationMs: Long,
+        isMuted: Boolean = false,
+    ) {
+        if (isMuted || entry.isRemoteStream || !entry.isAudioOnly || entry.filePath.isBlank()) return
         val file = File(entry.filePath)
         if (!file.isFile) return
         val safeDur = durationMs.coerceIn(400L, 8_000L)
@@ -251,12 +286,7 @@ class PlaybackService : MediaLibraryService() {
             ?: entry.filePath.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)) }
             ?: Uri.EMPTY
         val extras = Bundle().apply {
-            entry.audioStreamUrl?.takeIf { it.isNotBlank() }?.let {
-                putString(EXTRA_AUDIO_STREAM_URL, it)
-            }
-            entry.streamUserAgent?.takeIf { it.isNotBlank() }?.let {
-                putString(EXTRA_STREAM_USER_AGENT, it)
-            }
+            putEntryStreamExtras(this, entry)
         }
         val artworkBytes = runCatching {
             val thumb = entry.thumbnailUrl.orEmpty()
@@ -298,22 +328,9 @@ class PlaybackService : MediaLibraryService() {
                     )
                 }
             }
-        val subFile = entry.subtitlePath?.takeIf { !entry.isRemoteStream }?.let(::File)
-        if (subFile != null && subFile.exists()) {
-            val mime = if (subFile.extension.equals("vtt", ignoreCase = true)) {
-                MimeTypes.TEXT_VTT
-            } else {
-                MimeTypes.APPLICATION_SUBRIP
-            }
-            val lang = Regex("""\.([a-z]{2,3})(?:\.[^.]+)?$""", RegexOption.IGNORE_CASE)
-                .find(subFile.nameWithoutExtension)?.groupValues?.getOrNull(1)?.lowercase()
-                ?: "ru"
-            val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
-                .setMimeType(mime)
-                .setLanguage(lang)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .build()
-            builder.setSubtitleConfigurations(listOf(subConfig))
+        val subConfigs = buildSubtitleConfigurations(entry)
+        if (subConfigs.isNotEmpty()) {
+            builder.setSubtitleConfigurations(subConfigs)
         }
         return builder.build()
     }
@@ -364,9 +381,13 @@ class PlaybackService : MediaLibraryService() {
                             pageSize,
                         ).map(::entryToPlayableItem)
                         parentId == AUTO_POTOK -> {
-                            val audio = entries.filter { it.isAudioOnly }
-                            val seeds = audio.filter { it.isFavorite }.ifEmpty { audio }.shuffled().take(25)
-                            paginateLibraryItems(seeds, page, pageSize).map(::entryToPlayableItem)
+                            val now = System.currentTimeMillis()
+                            if (page == 0 || cachedAutoPotokEntries.isEmpty() || now - cachedAutoPotokAtMs > 60_000L) {
+                                val audio = entries.filter { it.isAudioOnly }
+                                cachedAutoPotokEntries = audio.filter { it.isFavorite }.ifEmpty { audio }.shuffled().take(25)
+                                cachedAutoPotokAtMs = now
+                            }
+                            paginateLibraryItems(cachedAutoPotokEntries, page, pageSize).map(::entryToPlayableItem)
                         }
                         parentId == AUTO_PLAYLISTS -> paginateLibraryItems(playlists, page, pageSize).map { pl ->
                             entryToBrowsableItem("$AUTO_PLAYLIST_PREFIX${pl.id}", pl.name, "${pl.entryIds.size} треков")
@@ -405,6 +426,7 @@ class PlaybackService : MediaLibraryService() {
                             item
                         } else {
                             val hit = entriesById[item.mediaId]
+                                ?: entriesById[item.mediaId.removePrefix("stream_")]
                             if (hit != null) entryToPlayableItem(hit) else item
                         }
                     }.toMutableList()
@@ -443,6 +465,64 @@ class PlaybackService : MediaLibraryService() {
     companion object {
         const val EXTRA_AUDIO_STREAM_URL = "extra_audio_stream_url"
         const val EXTRA_STREAM_USER_AGENT = "extra_stream_user_agent"
+        const val EXTRA_STREAM_HEADERS = "extra_stream_headers"
+
+        fun putEntryStreamExtras(extras: Bundle, entry: MediaEntry) {
+            entry.audioStreamUrl?.takeIf { it.isNotBlank() }?.let {
+                extras.putString(EXTRA_AUDIO_STREAM_URL, it)
+            }
+            entry.streamUserAgent?.takeIf { it.isNotBlank() }?.let {
+                extras.putString(EXTRA_STREAM_USER_AGENT, it)
+            }
+            if (entry.streamHeaders.isNotEmpty()) {
+                val hdrBundle = Bundle()
+                entry.streamHeaders.forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) hdrBundle.putString(k, v)
+                }
+                if (!hdrBundle.isEmpty) extras.putBundle(EXTRA_STREAM_HEADERS, hdrBundle)
+            }
+        }
+
+        fun buildSubtitleConfigurations(
+            entry: MediaEntry,
+            preferredPath: String? = null,
+        ): List<MediaItem.SubtitleConfiguration> {
+            if (entry.isRemoteStream) return emptyList()
+            val primary = entry.subtitlePath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+            val extraSiblings = primary?.parentFile?.listFiles()?.filter {
+                it.isFile &&
+                    (it.extension.equals("srt", ignoreCase = true) || it.extension.equals("vtt", ignoreCase = true)) &&
+                    it.nameWithoutExtension.startsWith(entry.id)
+            }.orEmpty()
+            val ordered = buildList<File> {
+                if (primary != null) add(primary)
+                extraSiblings.sortedBy { it.name.lowercase() }.forEach { f ->
+                    if (none { it.absolutePath == f.absolutePath }) add(f)
+                }
+            }
+            return ordered.mapIndexed { idx, subFile ->
+                val mime = if (subFile.extension.equals("vtt", ignoreCase = true)) {
+                    MimeTypes.TEXT_VTT
+                } else {
+                    MimeTypes.APPLICATION_SUBRIP
+                }
+                val lang = Regex("""\.([a-z]{2,3})(?:\.[^.]+)?$""", RegexOption.IGNORE_CASE)
+                    .find(subFile.nameWithoutExtension)?.groupValues?.getOrNull(1)?.lowercase()
+                    ?: "ru"
+                val isSelected = if (!preferredPath.isNullOrBlank()) {
+                    subFile.absolutePath == preferredPath
+                } else {
+                    idx == 0
+                }
+                MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
+                    .setId(subFile.absolutePath)
+                    .setMimeType(mime)
+                    .setLanguage(lang)
+                    .setLabel(subFile.name)
+                    .setSelectionFlags(if (isSelected) C.SELECTION_FLAG_DEFAULT else 0)
+                    .build()
+            }
+        }
         private const val AUTO_ROOT = "ytdl_root"
         private const val AUTO_POTOK = "ytdl_potok"
         private const val AUTO_FAVORITES = "ytdl_favorites"

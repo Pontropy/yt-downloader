@@ -80,14 +80,16 @@ object SoundCloudApiClient {
         trackId: String,
         streamHint: String?,
     ): ResolvedStreamBundle? {
-        val cid = getClientId(forceRefresh = false)
+        var cid = getClientId(forceRefresh = false)
 
         // 1. Direct progressive transcoding URL cached during search
         if (!streamHint.isNullOrBlank() && streamHint.startsWith("sc_transcoding:")) {
             val tcUrl = streamHint.removePrefix("sc_transcoding:")
-            fetchMediaUrl(tcUrl, cid)?.let { direct ->
+            val (nextCid, direct) = fetchMediaUrl(tcUrl, cid)
+            cid = nextCid
+            direct?.let {
                 return ResolvedStreamBundle(
-                    streamUrl = direct,
+                    streamUrl = it,
                     userAgent = USER_AGENT,
                 )
             }
@@ -96,13 +98,17 @@ object SoundCloudApiClient {
         // 2. Numeric track ID lookup on SoundCloud v2 API
         val numericId = trackIdRegex.find(trackId)?.groupValues?.getOrNull(1)
         if (!numericId.isNullOrBlank()) {
-            val apiUrl = "https://api-v2.soundcloud.com/tracks/$numericId?client_id=${URLEncoder.encode(cid, "UTF-8")}"
-            val raw = httpGet(apiUrl, timeoutMs = 10_000)
+            val (nextCid, raw) = fetchWithClientRetry(cid, 10_000) { c ->
+                "https://api-v2.soundcloud.com/tracks/$numericId?client_id=${URLEncoder.encode(c, "UTF-8")}"
+            }
+            cid = nextCid
             if (!raw.isNullOrBlank()) {
                 pickTranscodingUrlFromTrackJson(raw)?.let { tcUrl ->
-                    fetchMediaUrl(tcUrl, cid)?.let { direct ->
+                    val (mediaCid, direct) = fetchMediaUrl(tcUrl, cid)
+                    cid = mediaCid
+                    direct?.let {
                         return ResolvedStreamBundle(
-                            streamUrl = direct,
+                            streamUrl = it,
                             userAgent = USER_AGENT,
                         )
                     }
@@ -112,15 +118,18 @@ object SoundCloudApiClient {
 
         // 3. Resolve permalink URL
         if (entryUrl.startsWith("http", ignoreCase = true)) {
-            val resolveUrl = "https://api-v2.soundcloud.com/resolve" +
-                "?url=${URLEncoder.encode(entryUrl, "UTF-8")}" +
-                "&client_id=${URLEncoder.encode(cid, "UTF-8")}"
-            val raw = httpGet(resolveUrl, timeoutMs = 10_000)
+            val (nextCid, raw) = fetchWithClientRetry(cid, 10_000) { c ->
+                "https://api-v2.soundcloud.com/resolve" +
+                    "?url=${URLEncoder.encode(entryUrl, "UTF-8")}" +
+                    "&client_id=${URLEncoder.encode(c, "UTF-8")}"
+            }
+            cid = nextCid
             if (!raw.isNullOrBlank()) {
                 pickTranscodingUrlFromTrackJson(raw)?.let { tcUrl ->
-                    fetchMediaUrl(tcUrl, cid)?.let { direct ->
+                    val (_, direct) = fetchMediaUrl(tcUrl, cid)
+                    direct?.let {
                         return ResolvedStreamBundle(
-                            streamUrl = direct,
+                            streamUrl = it,
                             userAgent = USER_AGENT,
                         )
                     }
@@ -208,12 +217,32 @@ object SoundCloudApiClient {
         return progressiveUrl ?: openHlsUrl
     }
 
-    private fun fetchMediaUrl(transcodingUrl: String, clientId: String): String? {
+    private fun fetchMediaUrl(transcodingUrl: String, clientId: String): Pair<String, String?> {
         val sep = if ('?' in transcodingUrl) "&" else "?"
-        val raw = httpGet("${transcodingUrl}${sep}client_id=${URLEncoder.encode(clientId, "UTF-8")}", 8_000)
-            ?: return null
-        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
-        return obj.optStr("url")?.takeIf { it.startsWith("http") && ".m3u8" !in it }
+        val (nextCid, raw) = fetchWithClientRetry(clientId, 8_000) { cid ->
+            "${transcodingUrl}${sep}client_id=${URLEncoder.encode(cid, "UTF-8")}"
+        }
+        if (raw.isNullOrBlank()) return nextCid to null
+        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+        val url = obj?.optStr("url")?.takeIf { it.startsWith("http") && ".m3u8" !in it }
+        return nextCid to url
+    }
+
+    private fun fetchWithClientRetry(
+        clientId: String,
+        timeoutMs: Int,
+        buildUrl: (String) -> String,
+    ): Pair<String, String?> {
+        var cid = clientId
+        repeat(2) { attempt ->
+            val (code, body) = httpGetWithCode(buildUrl(cid), timeoutMs = timeoutMs)
+            if ((code == 401 || code == 403) && attempt == 0) {
+                cid = getClientId(forceRefresh = true)
+                return@repeat
+            }
+            return cid to if (code in 200..299 && body.isNotBlank()) body else null
+        }
+        return cid to null
     }
 
     private fun formatPlays(plays: Long): String = when {

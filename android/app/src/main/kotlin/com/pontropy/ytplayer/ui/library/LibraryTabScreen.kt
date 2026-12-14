@@ -140,6 +140,10 @@ fun LibraryTabScreen(
     onClearPlayStats: () -> Unit = {},
     onEditEntryTagsExtended: ((entry: MediaEntry, title: String, artist: String, album: String, genre: String, year: String, trackNumber: String, coverLocalPath: String?) -> Unit)? = null,
     onPickCoverImage: (((String) -> Unit) -> Unit)? = null,
+    onRemoveOnlineBookmarkFromPlaylist: ((playlistId: String, OnlineTrackBookmark) -> Unit)? = null,
+    onPickCoverForEntry: ((entryId: String) -> Unit)? = null,
+    pickedCoverEvent: Pair<String, String>? = null,
+    onConsumePickedCover: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val defaultFilter = if (activeSection == AppSection.MUSIC) LibraryFilter.AUDIO else LibraryFilter.VIDEO
@@ -150,19 +154,27 @@ fun LibraryTabScreen(
     var showSortMenu by remember { mutableStateOf(false) }
 
     var activePlaylistId by rememberSaveable(activeSection) { mutableStateOf<String?>(null) }
-    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
-    var newPlaylistName by remember { mutableStateOf("") }
+    var showCreatePlaylistDialog by rememberSaveable { mutableStateOf(false) }
+    var newPlaylistName by rememberSaveable { mutableStateOf("") }
     var renamePlaylistTarget by remember { mutableStateOf<UserPlaylist?>(null) }
     var renamePlaylistInput by remember { mutableStateOf("") }
     var addToPlaylistTarget by remember { mutableStateOf<MediaEntry?>(null) }
-    var editTagsTarget by remember { mutableStateOf<MediaEntry?>(null) }
-    var editTitleInput by remember { mutableStateOf("") }
-    var editArtistInput by remember { mutableStateOf("") }
-    var editAlbumInput by remember { mutableStateOf("") }
-    var editGenreInput by remember { mutableStateOf("") }
-    var editYearInput by remember { mutableStateOf("") }
-    var editTrackNumberInput by remember { mutableStateOf("") }
-    var editCoverLocalPath by remember { mutableStateOf<String?>(null) }
+    var editTagsEntryId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editTitleInput by rememberSaveable { mutableStateOf("") }
+    var editArtistInput by rememberSaveable { mutableStateOf("") }
+    var editAlbumInput by rememberSaveable { mutableStateOf("") }
+    var editGenreInput by rememberSaveable { mutableStateOf("") }
+    var editYearInput by rememberSaveable { mutableStateOf("") }
+    var editTrackNumberInput by rememberSaveable { mutableStateOf("") }
+    var editCoverLocalPath by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(pickedCoverEvent) {
+        val ev = pickedCoverEvent ?: return@LaunchedEffect
+        if (ev.first == editTagsEntryId) {
+            editCoverLocalPath = ev.second
+            onConsumePickedCover()
+        }
+    }
 
     val sectionEntries = remember(entries, activeSection) {
         if (activeSection == AppSection.MUSIC) {
@@ -185,7 +197,8 @@ fun LibraryTabScreen(
         }
     }
 
-    val entryMap = remember(sectionEntries) { sectionEntries.associateBy { it.id } }
+    val allEntryMap = remember(entries) { entries.associateBy { it.id } }
+    val editTagsTarget = editTagsEntryId?.let { allEntryMap[it] }
 
     val activePlaylist = playlists.firstOrNull { it.id == activePlaylistId }
 
@@ -394,7 +407,12 @@ fun LibraryTabScreen(
             }
         } else if (selectedFilter == LibraryFilter.PLAYLISTS) {
             if (activePlaylist != null) {
-                val plEntries = activePlaylist.entryIds.mapNotNull { entryMap[it] }
+                val resolvedPairs = activePlaylist.entryIds.mapIndexedNotNull { rawIdx, eid ->
+                    allEntryMap[eid]?.let { rawIdx to it }
+                }
+                val plLocalEntries = resolvedPairs.map { it.second }
+                val plOnlineBookmarks = onlineBookmarks.filter { activePlaylist.id in it.playlistIds }
+                val combinedPlayQueue = plLocalEntries + plOnlineBookmarks.map(::onlineBookmarkToQueueEntry)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -405,7 +423,7 @@ fun LibraryTabScreen(
                         Icon(Icons.Default.ArrowBack, contentDescription = "Назад")
                     }
                     Text(
-                        text = "${activePlaylist.name} (${plEntries.size})",
+                        text = "${activePlaylist.name} (${combinedPlayQueue.size})",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.weight(1f),
@@ -421,15 +439,15 @@ fun LibraryTabScreen(
                     IconButton(onClick = { onExportPlaylistM3u(activePlaylist.id) }) {
                         Icon(Icons.Default.FileUpload, contentDescription = "Экспорт .m3u8")
                     }
-                    if (plEntries.isNotEmpty()) {
-                        TextButton(onClick = { onPlayFromList(plEntries, 0) }) {
+                    if (combinedPlayQueue.isNotEmpty()) {
+                        TextButton(onClick = { onPlayFromList(combinedPlayQueue, 0) }) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null)
                             Text("Играть")
                         }
                     }
                 }
 
-                if (plEntries.isEmpty()) {
+                if (combinedPlayQueue.isEmpty()) {
                     EmptyMessage(
                         "В плейлисте пока пусто",
                         "Добавляйте треки и видео через меню (⋮) любой карточки в медиатеке.",
@@ -440,7 +458,9 @@ fun LibraryTabScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        itemsIndexed(plEntries, key = { _, it -> "${activePlaylist.id}_${it.id}" }) { index, entry ->
+                        itemsIndexed(resolvedPairs, key = { idx, pair -> "${activePlaylist.id}_${pair.second.id}_$idx" }) { index, pair ->
+                            val rawIdx = pair.first
+                            val entry = pair.second
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -449,15 +469,19 @@ fun LibraryTabScreen(
                                 Column {
                                     if (index > 0) {
                                         IconButton(
-                                            onClick = { onReorderPlaylistEntry(activePlaylist.id, index, index - 1) },
+                                            onClick = {
+                                                onReorderPlaylistEntry(activePlaylist.id, rawIdx, resolvedPairs[index - 1].first)
+                                            },
                                             modifier = Modifier.size(26.dp),
                                         ) {
                                             Icon(Icons.Default.ArrowUpward, contentDescription = "Выше", modifier = Modifier.size(16.dp))
                                         }
                                     }
-                                    if (index < plEntries.lastIndex) {
+                                    if (index < resolvedPairs.lastIndex) {
                                         IconButton(
-                                            onClick = { onReorderPlaylistEntry(activePlaylist.id, index, index + 1) },
+                                            onClick = {
+                                                onReorderPlaylistEntry(activePlaylist.id, rawIdx, resolvedPairs[index + 1].first)
+                                            },
                                             modifier = Modifier.size(26.dp),
                                         ) {
                                             Icon(Icons.Default.ArrowDownward, contentDescription = "Ниже", modifier = Modifier.size(16.dp))
@@ -468,14 +492,14 @@ fun LibraryTabScreen(
                                     MediaEntryCard(
                                         entry = entry,
                                         isPlayingCurrent = entry.id == activeMediaId,
-                                        onClick = { onPlayFromList(plEntries, index) },
+                                        onClick = { onPlayFromList(combinedPlayQueue, index) },
                                         onPlayNext = { onPlayNext(entry) },
                                         onEnqueueEnd = { onEnqueueEnd(entry) },
                                         onToggleFavorite = { onToggleFavorite(entry) },
                                         onAddToPlaylist = { addToPlaylistTarget = entry },
                                         onEditTags = if (entry.isAudioOnly) {
                                             {
-                                                editTagsTarget = entry
+                                                editTagsEntryId = entry.id
                                                 editTitleInput = entry.title
                                                 editArtistInput = entry.artist
                                                 editAlbumInput = entry.album
@@ -489,6 +513,49 @@ fun LibraryTabScreen(
                                         onDelete = { onRemoveEntryFromPlaylist(activePlaylist.id, entry.id) },
                                         deleteLabel = "Убрать из плейлиста",
                                     )
+                                }
+                            }
+                        }
+                        itemsIndexed(plOnlineBookmarks, key = { idx, bm -> "${activePlaylist.id}_ol_${bm.id}_$idx" }) { bmIdx, bm ->
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onPlayFromList(combinedPlayQueue, plLocalEntries.size + bmIdx) },
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Icon(Icons.Default.MusicNote, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            bm.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            listOfNotNull(
+                                                bm.artist.takeIf { it.isNotBlank() },
+                                                "Онлайн · ${MediaPlatform.fromId(bm.platform).badge}",
+                                            ).joinToString(" • "),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    if (onRemoveOnlineBookmarkFromPlaylist != null) {
+                                        IconButton(onClick = { onRemoveOnlineBookmarkFromPlaylist(activePlaylist.id, bm) }) {
+                                            Icon(
+                                                Icons.Default.DeleteOutline,
+                                                contentDescription = "Убрать из плейлиста",
+                                                tint = MaterialTheme.colorScheme.error,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -540,7 +607,9 @@ fun LibraryTabScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         items(playlists, key = { it.id }) { pl ->
-                            val plEntries = pl.entryIds.mapNotNull { entryMap[it] }
+                            val plLocal = pl.entryIds.mapNotNull { allEntryMap[it] }
+                            val plOnline = onlineBookmarks.filter { pl.id in it.playlistIds }
+                            val plCombined = plLocal + plOnline.map(::onlineBookmarkToQueueEntry)
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -569,13 +638,13 @@ fun LibraryTabScreen(
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
-                                            "Элементов: ${plEntries.size}",
+                                            "Элементов: ${plCombined.size}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                    if (plEntries.isNotEmpty()) {
-                                        IconButton(onClick = { onPlayFromList(plEntries, 0) }) {
+                                    if (plCombined.isNotEmpty()) {
+                                        IconButton(onClick = { onPlayFromList(plCombined, 0) }) {
                                             Icon(
                                                 Icons.Default.PlayArrow,
                                                 contentDescription = "Воспроизвести",
@@ -763,7 +832,7 @@ fun LibraryTabScreen(
                             onAddToPlaylist = { addToPlaylistTarget = entry },
                                         onEditTags = if (entry.isAudioOnly) {
                                             {
-                                                editTagsTarget = entry
+                                                editTagsEntryId = entry.id
                                                 editTitleInput = entry.title
                                                 editArtistInput = entry.artist
                                                 editAlbumInput = entry.album
@@ -872,14 +941,14 @@ fun LibraryTabScreen(
 
     editTagsTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { editTagsTarget = null },
+            onDismissRequest = { editTagsEntryId = null },
             title = { Text("Теги и обложка") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (onPickCoverImage != null) {
+                    if (onPickCoverForEntry != null || onPickCoverImage != null) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -905,8 +974,12 @@ fun LibraryTabScreen(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    onPickCoverImage { pickedPath ->
-                                        editCoverLocalPath = pickedPath
+                                    if (onPickCoverForEntry != null) {
+                                        onPickCoverForEntry(target.id)
+                                    } else {
+                                        onPickCoverImage?.invoke { pickedPath ->
+                                            editCoverLocalPath = pickedPath
+                                        }
                                     }
                                 },
                             ) {
@@ -977,7 +1050,7 @@ fun LibraryTabScreen(
                         } else {
                             onEditEntryTags(target, editTitleInput, editArtistInput, editAlbumInput)
                         }
-                        editTagsTarget = null
+                        editTagsEntryId = null
                     },
                     enabled = editTitleInput.trim().isNotEmpty(),
                     shape = MaterialTheme.shapes.small,
@@ -986,7 +1059,7 @@ fun LibraryTabScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { editTagsTarget = null }) {
+                TextButton(onClick = { editTagsEntryId = null }) {
                     Text("Отмена")
                 }
             },
@@ -1025,6 +1098,25 @@ fun LibraryTabScreen(
         )
     }
 }
+
+private fun onlineBookmarkToQueueEntry(bm: OnlineTrackBookmark): MediaEntry = MediaEntry(
+    id = "stream_${bm.id}",
+    title = bm.title,
+    artist = bm.artist,
+    album = bm.album,
+    sourcePlatform = bm.platform,
+    sourceUrl = bm.url,
+    filePath = "",
+    fileName = "${bm.title}.m4a",
+    thumbnailUrl = bm.thumbnailUrl,
+    durationSeconds = bm.durationSeconds,
+    qualityLabel = MediaPlatform.fromId(bm.platform).badge,
+    audioLabel = "Онлайн",
+    isAudioOnly = true,
+    fileSizeBytes = 0L,
+    createdAtMillis = 0L,
+    isRemoteStream = true,
+)
 
 @Composable
 private fun EmptyMessage(title: String, subtitle: String) {

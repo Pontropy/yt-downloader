@@ -1,6 +1,7 @@
 package com.pontropy.ytplayer.data
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
@@ -1418,6 +1419,7 @@ object MetadataJsonParser {
                         streamUrl = audioUrl,
                         audioStreamUrl = null,
                         userAgent = extractUserAgent(audioFmt) ?: rootUa,
+                        headers = mergeStreamHeaders(root, audioFmt),
                     )
                 }
             } else {
@@ -1444,6 +1446,7 @@ object MetadataJsonParser {
                         userAgent = extractUserAgent(videoFmt) ?: extractUserAgent(audioFmt) ?: rootUa,
                         height = videoFmt.numInt("height"),
                         fps = videoFmt.numFloat("fps"),
+                        headers = mergeStreamHeaders(root, videoFmt, audioFmt),
                     )
                 }
             }
@@ -1457,6 +1460,7 @@ object MetadataJsonParser {
                 userAgent = rootUa,
                 height = root.numInt("height"),
                 fps = root.numFloat("fps"),
+                headers = mergeStreamHeaders(root),
             )
         }
 
@@ -1471,6 +1475,7 @@ object MetadataJsonParser {
                 userAgent = matchedFmt?.let { extractUserAgent(it) } ?: rootUa,
                 height = matchedFmt?.numInt("height"),
                 fps = matchedFmt?.numFloat("fps"),
+                headers = mergeStreamHeaders(root, matchedFmt),
             )
         }
 
@@ -1510,10 +1515,39 @@ object MetadataJsonParser {
                     userAgent = extractUserAgent(bestVideo) ?: extractUserAgent(bestAudio) ?: rootUa,
                     height = bestVideo.numInt("height"),
                     fps = bestVideo.numFloat("fps"),
+                    headers = mergeStreamHeaders(root, bestVideo, bestAudio),
                 )
             }
         }
         return null
+    }
+
+    private val skippedStreamHeaders = setOf(
+        "host",
+        "connection",
+        "range",
+        "content-length",
+        "accept-encoding",
+        "transfer-encoding",
+        "te",
+        "keep-alive",
+    )
+
+    private fun mergeStreamHeaders(vararg objects: JsonObject?): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for (obj in objects) {
+            val headers = obj?.get("http_headers") as? JsonObject ?: continue
+            for ((k, v) in headers) {
+                val trimmedKey = k.trim()
+                val lowKey = trimmedKey.lowercase(Locale.ROOT)
+                if (lowKey.isEmpty() || lowKey in skippedStreamHeaders) continue
+                val vs = runCatching { v.jsonPrimitive.contentOrNull }.getOrNull()?.trim()
+                if (!vs.isNullOrEmpty() && !vs.any { it == '\r' || it == '\n' }) {
+                    out[trimmedKey] = vs
+                }
+            }
+        }
+        return out
     }
 
     private fun extractUserAgent(obj: JsonObject?): String? {
@@ -1563,6 +1597,7 @@ data class ResolvedStreamBundle(
     val userAgent: String? = null,
     val height: Int? = null,
     val fps: Float? = null,
+    val headers: Map<String, String> = emptyMap(),
 )
 
 class DownloadController(
@@ -1675,7 +1710,11 @@ class DownloadController(
         musicAlbumJob?.cancel()
         val cur = _musicArtistState.value
         if (cur is MusicArtistUiState.Loaded) {
-            _musicArtistState.value = cur.copy(selectedAlbum = null, isAlbumLoading = false, albumError = null)
+            if (cur.standaloneAlbum) {
+                _musicArtistState.value = MusicArtistUiState.Closed
+            } else {
+                _musicArtistState.value = cur.copy(selectedAlbum = null, isAlbumLoading = false, albumError = null)
+            }
         }
     }
 
@@ -1708,7 +1747,9 @@ class DownloadController(
 
     fun openMusicAlbum(album: MusicAlbumSummary) {
         musicAlbumJob?.cancel()
-        val curLoaded = _musicArtistState.value as? MusicArtistUiState.Loaded
+        val existingLoaded = _musicArtistState.value as? MusicArtistUiState.Loaded
+        val isStandalone = existingLoaded == null || existingLoaded.standaloneAlbum
+        val curLoaded = existingLoaded
             ?: MusicArtistUiState.Loaded(
                 profile = MusicArtistProfile(
                     summary = MusicArtistSummary(
@@ -1717,6 +1758,7 @@ class DownloadController(
                         avatarUrl = album.thumbnailUrl,
                     ),
                 ),
+                standaloneAlbum = true,
             )
         val cached = cachedMusicAlbums[album.browseId]
         if (cached != null && cached.tracks.isNotEmpty()) {
@@ -1724,6 +1766,7 @@ class DownloadController(
                 selectedAlbum = cached,
                 isAlbumLoading = false,
                 albumError = null,
+                standaloneAlbum = isStandalone,
             )
             return
         }
@@ -1732,6 +1775,7 @@ class DownloadController(
                 selectedAlbum = MusicAlbumProfile(summary = album),
                 isAlbumLoading = true,
                 albumError = null,
+                standaloneAlbum = isStandalone,
             )
             val result = withContext(Dispatchers.IO) {
                 runCatching { MusicDiscoveryClient.fetchAlbumProfile(album) }
@@ -1896,13 +1940,13 @@ class DownloadController(
                         coroutineScope {
                             batch.map { sub ->
                                 async(Dispatchers.IO) {
-                                    runCatching {
+                                    runCancellableCatching {
                                         YoutubeApiClient.fetchChannelProfile(sub.toSearchEntry())
-                                    }.getOrNull()?.also { prof ->
+                                    }?.also { prof ->
                                         cachedChannelProfiles[prof.channelId] = prof
                                     }
                                 }
-                            }.mapNotNull { runCatching { it.await() }.getOrNull() }
+                            }.mapNotNull { runCancellableCatching { it.await() } }
                         }
                     }
 
@@ -2134,6 +2178,7 @@ class DownloadController(
             streamUrl = streamBundle.streamUrl,
             audioStreamUrl = streamBundle.audioStreamUrl,
             streamUserAgent = streamBundle.userAgent,
+            streamHeaders = streamBundle.headers,
             fileName = if (audioMode) "STREAM_AUDIO.m4a" else "STREAM_ONLINE.mp4",
             thumbnailUrl = (if (isSpotify) entry.thumbnailUrl else parsedMeta?.thumbnailUrl) ?: entry.thumbnailUrl,
             durationSeconds = parsedMeta?.durationSeconds?.takeIf { it > 0 } ?: entry.durationSeconds,
@@ -2398,13 +2443,13 @@ class DownloadController(
                 toEnrich.map { ch ->
                     async(Dispatchers.IO) {
                         val profile = cachedChannelProfiles[ch.channelId]
-                            ?: runCatching { YoutubeApiClient.fetchChannelProfile(ch) }.getOrNull()?.also {
+                            ?: runCancellableCatching { YoutubeApiClient.fetchChannelProfile(ch) }?.also {
                                 cachedChannelProfiles[ch.channelId] = it
                             }
                         ch.channelId to profile
                     }
                 }.mapNotNull { def ->
-                    runCatching { def.await() }.getOrNull()
+                    runCancellableCatching { def.await() }
                 }.toMap()
             }
         }.orEmpty()
@@ -2430,7 +2475,9 @@ class DownloadController(
             return
         }
         val current = _preview.value
-        if (current is PreviewState.Loaded && current.preview.url == cleaned) return
+        if ((current is PreviewState.Loaded && current.preview.url == cleaned) ||
+            (current is PreviewState.Loading && current.url == cleaned)
+        ) return
 
         previewJob?.cancel()
         previewJob = appScope.launch {
@@ -2912,6 +2959,19 @@ class DownloadController(
     private suspend fun runQueuePool(ensureReady: suspend () -> Boolean) {
         if (!ensureReady()) {
             appendLog("Ошибка: yt-dlp/ffmpeg не инициализированы")
+            _queue.update { list ->
+                list.map { item ->
+                    if (item.status == QueueItemStatus.PENDING) {
+                        item.copy(
+                            status = QueueItemStatus.ERROR,
+                            errorMessage = "Движок yt-dlp/ffmpeg не инициализирован",
+                            stageLabel = "Ошибка",
+                        )
+                    } else {
+                        item
+                    }
+                }
+            }
             synchronized(queueLock) { dispatcherJob = null }
             _progress.update {
                 it.copy(isActive = false, activeCount = 0, statusText = "Ошибка инициализации движка")
@@ -3061,6 +3121,15 @@ class DownloadController(
             }
 
             val dlSettings = settingsRepository.settingsFlow.first()
+            val splitChaptersSnapshot = dlSettings.splitChapters
+            val autoFetchLyricsSnapshot = dlSettings.autoFetchLyrics
+            val exportPublicSnapshot = dlSettings.exportToPublicDownloads
+            val smartFoldersSnapshot = dlSettings.smartMusicFolders
+            val customTreeUriSnapshot = if (next.quality.isAudioOnly) {
+                dlSettings.musicTreeUri
+            } else {
+                dlSettings.videoTreeUri
+            }
             fun buildMainRequest(fallbackClientArgs: String? = null) = YoutubeDLRequest(effectiveDownloadUrl).apply {
                 PresetFlagBuilder.buildArgs(
                     quality = next.quality,
@@ -3069,7 +3138,7 @@ class DownloadController(
                     sponsorBlockRemoveSponsor = next.sponsorBlock,
                     sponsorBlockCategories = dlSettings.sponsorBlockCategories,
                     embedChapters = dlSettings.embedChapters,
-                    splitChapters = dlSettings.splitChapters,
+                    splitChapters = splitChaptersSnapshot,
                     poToken = dlSettings.poToken,
                 ).forEach { (flag, value) ->
                     if (value != null) addOption(flag, value) else addOption(flag)
@@ -3231,17 +3300,12 @@ class DownloadController(
                     }
             }
 
-            val currentSettings = settingsRepository.settingsFlow.first()
-            val outputFiles = findFinalOutputFiles(stagingDir, next.quality, currentSettings.splitChapters)
+            val outputFiles = findFinalOutputFiles(stagingDir, next.quality, splitChaptersSnapshot)
             if (outputFiles.isEmpty()) {
                 throw IllegalStateException("Итоговый файл не найден после завершения yt-dlp")
             }
-            val subFile = if (!next.quality.isAudioOnly) findSubtitleFile(subStagingDir) else null
-            val customTreeUri = if (next.quality.isAudioOnly) {
-                currentSettings.musicTreeUri
-            } else {
-                currentSettings.videoTreeUri
-            }
+            val subFile = if (!next.quality.isAudioOnly && outputFiles.size == 1) findSubtitleFile(subStagingDir) else null
+            val customTreeUri = customTreeUriSnapshot
 
             var lastEntry: com.pontropy.ytplayer.data.MediaEntry? = null
             for ((partIdx, partFile) in outputFiles.withIndex()) {
@@ -3249,6 +3313,11 @@ class DownloadController(
                     partFile.nameWithoutExtension
                 } else {
                     itemTitle.ifBlank { partFile.nameWithoutExtension }
+                }
+                val partDuration = if (outputFiles.size > 1) {
+                    readMediaDurationSeconds(partFile) ?: itemDuration
+                } else {
+                    itemDuration
                 }
 
                 if (next.quality.isAudioOnly && (next.metadataLocked || sourcePlatform == "spotify" || itemAlbum.isNotBlank())) {
@@ -3265,13 +3334,13 @@ class DownloadController(
                 }
 
                 var lrcFile: File? = null
-                if (next.quality.isAudioOnly && currentSettings.autoFetchLyrics && outputFiles.size == 1) {
+                if (next.quality.isAudioOnly && autoFetchLyricsSnapshot && outputFiles.size == 1) {
                     withTimeoutOrNull(6_000L) {
                         LyricsClient.resolveForTrack(
                             title = baseTitle,
                             artist = itemArtist,
                             album = itemAlbum,
-                            durationSeconds = itemDuration,
+                            durationSeconds = partDuration,
                             localAudioFile = partFile,
                             saveToFile = true,
                             forceRefresh = false,
@@ -3285,7 +3354,7 @@ class DownloadController(
 
                 val entry = libraryRepository.importDownloadedFile(
                     stagedFile = partFile,
-                    subtitleFile = if (partIdx == 0) subFile else null,
+                    subtitleFile = if (outputFiles.size == 1 && partIdx == 0) subFile else null,
                     lyricsFile = lrcFile,
                     title = baseTitle,
                     artist = itemArtist,
@@ -3293,13 +3362,13 @@ class DownloadController(
                     sourcePlatform = sourcePlatform,
                     sourceUrl = next.url,
                     thumbnailUrl = itemThumb,
-                    durationSeconds = itemDuration,
+                    durationSeconds = partDuration,
                     preset = next.quality,
                     audioCode = next.audioCode,
-                    exportPublic = currentSettings.exportToPublicDownloads,
+                    exportPublic = exportPublicSnapshot,
                     customTreeUri = customTreeUri,
                     formatSuffix = next.formatSuffix,
-                    smartFolders = currentSettings.smartMusicFolders,
+                    smartFolders = smartFoldersSnapshot,
                 )
                 lastEntry = entry
                 if (partIdx == 0) {
@@ -3478,18 +3547,66 @@ class DownloadController(
             else -> listOf("mp4", "mkv", "webm")
         }
         val files = dir.listFiles()?.filter {
+            val name = it.name
+            val lowName = name.lowercase(Locale.ROOT)
+            val lowExt = it.extension.lowercase(Locale.ROOT)
             it.isFile &&
-                !it.name.endsWith(".part") &&
-                it.extension.lowercase() !in setOf("srt", "vtt", "ass", "lrc", "jpg", "jpeg", "png", "webp", "json", "description")
+                !lowName.endsWith(".part") &&
+                !lowName.endsWith(".ytdl") &&
+                ".temp." !in lowName &&
+                ".part-" !in lowName &&
+                lowExt !in setOf("srt", "vtt", "ass", "lrc", "jpg", "jpeg", "png", "webp", "json", "description", "txt")
         }.orEmpty()
         if (splitChapters && files.size > 1) {
-            val matched = files.filter { it.extension.lowercase() in preferredExts }.ifEmpty { files }
-            return matched.sortedBy { it.name.lowercase() }
+            val matched = files.filter { it.extension.lowercase(Locale.ROOT) in preferredExts }.ifEmpty { files }
+            val infoBase = dir.listFiles()?.firstOrNull {
+                it.isFile && it.name.endsWith(".info.json", ignoreCase = true)
+            }?.name?.removeSuffix(".info.json")
+            val filtered = if (matched.size > 2) {
+                val unsplitParent = if (infoBase != null) {
+                    matched.firstOrNull { it.nameWithoutExtension == infoBase }
+                } else {
+                    val strippedBases = matched.associateWith { f ->
+                        f.nameWithoutExtension.replace(Regex("""\s+\[[A-Za-z0-9_-]{6,15}]$"""), "")
+                    }
+                    matched.firstOrNull { cand ->
+                        val candBase = strippedBases[cand].orEmpty()
+                        candBase.isNotBlank() && matched.count { other ->
+                            other != cand && strippedBases[other].orEmpty().startsWith("$candBase - ")
+                        } >= 2
+                    }
+                }
+                if (unsplitParent != null) matched.filterNot { it == unsplitParent } else matched
+            } else {
+                matched
+            }
+            return filtered.sortedBy { it.name.lowercase(Locale.ROOT) }
         }
         for (ext in preferredExts) {
             files.firstOrNull { it.extension.equals(ext, ignoreCase = true) }?.let { return listOf(it) }
         }
         return listOfNotNull(files.maxByOrNull { it.length() })
+    }
+
+    private fun readMediaDurationSeconds(file: File): Int? {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(file.absolutePath)
+            val ms = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            (ms / 1000L).toInt().takeIf { it > 0 }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    private suspend inline fun <T> runCancellableCatching(crossinline block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
     }
 
     private fun findSubtitleFile(dir: File): File? {

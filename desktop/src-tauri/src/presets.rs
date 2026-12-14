@@ -318,7 +318,8 @@ pub fn parse_netscape_cookies_header(cookies_file: Option<&str>) -> Option<Strin
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut pairs = Vec::new();
+    let mut by_name: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut order: Vec<String> = Vec::new();
     let mut has_socs = false;
     for line in content.lines() {
         let trimmed = line.trim();
@@ -334,12 +335,15 @@ pub fn parse_netscape_cookies_header(cookies_file: Option<&str>) -> Option<Strin
             continue;
         }
         let domain = cols[0].trim().to_ascii_lowercase();
-        let allowed_domain = domain == "youtube.com"
-            || domain.ends_with(".youtube.com")
-            || domain == "google.com"
-            || domain.ends_with(".google.com")
-            || domain == "youtu.be"
-            || domain.ends_with(".youtu.be");
+        let allowed_domain = matches!(
+            domain.as_str(),
+            "youtube.com"
+                | ".youtube.com"
+                | "music.youtube.com"
+                | ".music.youtube.com"
+                | "google.com"
+                | ".google.com"
+        );
         if !allowed_domain {
             continue;
         }
@@ -350,16 +354,27 @@ pub fn parse_netscape_cookies_header(cookies_file: Option<&str>) -> Option<Strin
         }
         let name = cols[5].trim();
         let val = cols[6].trim();
-        if !name.is_empty() {
-            if name == "SOCS" {
-                has_socs = true;
-            }
-            pairs.push(format!("{name}={val}"));
+        if name.is_empty()
+            || name.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';' || b == b'=')
+            || val.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            continue;
         }
+        if name.starts_with("__Host-") && domain != "music.youtube.com" {
+            continue;
+        }
+        if name == "SOCS" {
+            has_socs = true;
+        }
+        if !by_name.contains_key(name) {
+            order.push(name.to_string());
+        }
+        by_name.insert(name.to_string(), format!("{name}={val}"));
     }
-    if pairs.is_empty() {
+    if order.is_empty() {
         return None;
     }
+    let mut pairs: Vec<String> = order.into_iter().filter_map(|k| by_name.remove(&k)).collect();
     if !has_socs {
         pairs.push("SOCS=CAI".into());
     }
@@ -673,13 +688,15 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("ytdl_ck_{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(
             &tmp,
-            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc123\n#HttpOnly_.google.com\tTRUE\t/\tTRUE\t0\tHSID\thsid99\n.notyoutube.com\tTRUE\t/\tFALSE\t0\tSPOOF\tbad\n.example.com\tTRUE\t/\tFALSE\t0\tFOO\tbar\n",
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc123\n#HttpOnly_.google.com\tTRUE\t/\tTRUE\t0\tHSID\thsid99\naccounts.google.com\tFALSE\t/\tTRUE\t0\tLEAK\tno\n.youtube.com\tTRUE\t/\tTRUE\t0\t__Host-BAD\tbadhost\n.notyoutube.com\tTRUE\t/\tFALSE\t0\tSPOOF\tbad\n.example.com\tTRUE\t/\tFALSE\t0\tFOO\tbar\n",
         )
         .unwrap();
         let hdr = parse_netscape_cookies_header(tmp.to_str()).unwrap();
         assert!(hdr.contains("SAPISID=abc123"));
         assert!(hdr.contains("HSID=hsid99"));
         assert!(hdr.contains("SOCS=CAI"));
+        assert!(!hdr.contains("LEAK=no"));
+        assert!(!hdr.contains("__Host-BAD=badhost"));
         assert!(!hdr.contains("FOO=bar"));
         assert!(!hdr.contains("SPOOF=bad"));
         let _ = std::fs::remove_file(&tmp);

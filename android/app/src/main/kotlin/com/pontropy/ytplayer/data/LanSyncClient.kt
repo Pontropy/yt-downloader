@@ -184,6 +184,7 @@ object LanSyncClient {
                 val entriesByLowerName = libraryRepository.entries.value
                     .associateBy { it.fileName.lowercase(Locale.ROOT) }
                     .toMutableMap()
+                val manifestFilenameToEntry = HashMap<String, MediaEntry>()
 
                 val tracksToDownload = manifest.tracks.filter { it.index in selectedIndices }
                 var importedCount = 0
@@ -203,11 +204,19 @@ object LanSyncClient {
                         ) {
                             val lrcUrl = buildTokenUrl(target.baseUrl, tr.lrcPath, target.token)
                             val destLrc = LyricsClient.lrcSidecarForAudio(existingAudio)
-                            if (runCatching { downloadToFile(lrcUrl, destLrc) }.isSuccess && destLrc.length() > 0L) {
-                                libraryRepository.attachLyricsFile(existing.id, destLrc.absolutePath)
-                                lyricsCount++
+                            val tmpLrc = File(stageDir, "backfill_${tr.index}.lrc.tmp")
+                            if (runCatching { downloadToFile(lrcUrl, tmpLrc) }.isSuccess && tmpLrc.length() > 0L) {
+                                runCatching {
+                                    destLrc.parentFile?.mkdirs()
+                                    tmpLrc.copyTo(destLrc, overwrite = true)
+                                }.onSuccess {
+                                    libraryRepository.attachLyricsFile(existing.id, destLrc.absolutePath)
+                                    lyricsCount++
+                                }
                             }
+                            tmpLrc.delete()
                         }
+                        manifestFilenameToEntry[lowerName] = existing
                         val hasExistingThumb = !existing.thumbnailUrl.isNullOrBlank() &&
                             (!existing.thumbnailUrl.startsWith("file://") ||
                                 runCatching { Uri.parse(existing.thumbnailUrl).path?.let(::File)?.isFile == true }.getOrDefault(false))
@@ -309,7 +318,9 @@ object LanSyncClient {
                         year = tr.year,
                         trackNumber = tr.trackNumber,
                     )
+                    entriesByLowerName[savedEntry.fileName.lowercase(Locale.ROOT)] = savedEntry
                     entriesByLowerName[lowerName] = savedEntry
+                    manifestFilenameToEntry[lowerName] = savedEntry
                     importedCount++
                 }
 
@@ -332,24 +343,35 @@ object LanSyncClient {
                 }
                 if (importPlaylistsAndFavs) {
                     val entries = libraryRepository.entries.value
+                    val byId = entries.associateBy { it.id }
                     val byName = entries.associateBy { it.fileName.lowercase(Locale.ROOT) }
+                    val newlyFavoritedIds = HashSet<String>()
                     for (fav in manifest.favoriteFilenames) {
-                        val hit = byName[fav.lowercase(Locale.ROOT)]
-                        if (hit != null && !hit.isFavorite) {
-                            libraryRepository.toggleFavorite(hit.id)
+                        val key = fav.lowercase(Locale.ROOT)
+                        val liveHit = manifestFilenameToEntry[key]?.let { byId[it.id] } ?: byName[key]
+                        if (liveHit != null && !liveHit.isFavorite && newlyFavoritedIds.add(liveHit.id)) {
+                            libraryRepository.toggleFavorite(liveHit.id)
                         }
                     }
-                    val currentPls = libraryRepository.playlists.value
+                    val currentPls = libraryRepository.playlists.value.toMutableList()
                     for (pl in manifest.playlists) {
-                        var targetPl = currentPls.firstOrNull { it.name.equals(pl.name, ignoreCase = true) }
-                        if (targetPl == null) {
-                            targetPl = libraryRepository.createPlaylist(pl.name)
-                            if (targetPl != null) playlistsUpdated++
+                        val plName = pl.name.trim()
+                        if (plName.isEmpty()) continue
+                        val matchedIds = pl.trackFilenames.mapNotNull { fnm ->
+                            val key = fnm.lowercase(Locale.ROOT)
+                            (manifestFilenameToEntry[key] ?: byName[key])?.id
+                        }.distinct()
+                        var targetPl = currentPls.firstOrNull { it.name.equals(plName, ignoreCase = true) }
+                        if (targetPl == null && matchedIds.isNotEmpty()) {
+                            targetPl = libraryRepository.createPlaylist(plName)
+                            if (targetPl != null) {
+                                currentPls.add(targetPl)
+                                playlistsUpdated++
+                            }
                         }
                         if (targetPl != null) {
-                            for (fnm in pl.trackFilenames) {
-                                val hit = byName[fnm.lowercase(Locale.ROOT)]
-                                if (hit != null) libraryRepository.addEntryToPlaylist(targetPl.id, hit.id)
+                            for (eid in matchedIds) {
+                                libraryRepository.addEntryToPlaylist(targetPl.id, eid)
                             }
                         }
                     }
@@ -366,6 +388,8 @@ object LanSyncClient {
             } finally {
                 stageDir.deleteRecursively()
             }
+        }.onFailure { err ->
+            if (err is kotlinx.coroutines.CancellationException) throw err
         }
     }
 

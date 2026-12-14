@@ -45,6 +45,7 @@ data class MediaEntry(
     val streamUrl: String? = null,
     val audioStreamUrl: String? = null,
     val streamUserAgent: String? = null,
+    val streamHeaders: Map<String, String> = emptyMap(),
     val isRemoteStream: Boolean = false,
     val genre: String = "",
     val year: String = "",
@@ -155,7 +156,13 @@ class MediaLibraryRepository(private val context: Context) {
     fun persistCoverUri(uri: Uri, key: String): File? {
         coversDir.mkdirs()
         val safeKey = key.replace(Regex("""[^A-Za-z0-9_-]"""), "_").take(64).ifBlank { "cover_${System.currentTimeMillis()}" }
-        val dest = File(coversDir, "${safeKey}_${System.currentTimeMillis()}.jpg")
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase(java.util.Locale.ROOT)
+        val ext = when {
+            "png" in mime -> "png"
+            "webp" in mime -> "webp"
+            else -> "jpg"
+        }
+        val dest = File(coversDir, "${safeKey}_${System.currentTimeMillis()}.$ext")
         return runCatching {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 dest.outputStream().use { out -> input.copyTo(out) }
@@ -183,6 +190,20 @@ class MediaLibraryRepository(private val context: Context) {
             val albumDir = sanitizeFolderSegment(album, "Синглы")
             return File(File(musicRoot, artistDir), albumDir)
         }
+
+        fun mimeTypeForExtension(ext: String): String = when (ext.lowercase(java.util.Locale.ROOT)) {
+            "mp3" -> "audio/mpeg"
+            "flac" -> "audio/flac"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg", "opus" -> "audio/ogg"
+            "wav" -> "audio/wav"
+            "mp4" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            else -> "application/octet-stream"
+        }
     }
 
     suspend fun importDownloadedFile(
@@ -206,7 +227,7 @@ class MediaLibraryRepository(private val context: Context) {
         year: String = "",
         trackNumber: String = "",
     ): MediaEntry = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        val (entry, targetFile, ext, isAudioTarget) = mutex.withLock {
             mediaDir.mkdirs()
             subsDir.mkdirs()
             val id = UUID.randomUUID().toString()
@@ -219,7 +240,7 @@ class MediaLibraryRepository(private val context: Context) {
             } else {
                 cleanTitleBase
             }
-            val ext = stagedFile.extension.lowercase().ifBlank {
+            val resolvedExt = stagedFile.extension.lowercase().ifBlank {
                 when (preset) {
                     QualityPreset.AUDIO_MP3 -> "mp3"
                     QualityPreset.AUDIO_FLAC -> "flac"
@@ -229,27 +250,33 @@ class MediaLibraryRepository(private val context: Context) {
                 }
             }
 
-            val isAudioTarget = preset.isAudioOnly || ext in setOf("mp3", "flac", "m4a", "opus")
-            val destParentDir = if (smartFolders && isAudioTarget) {
+            val isAudioEntry = preset.isAudioOnly || resolvedExt in setOf("mp3", "flac", "m4a", "opus", "aac", "ogg", "wav")
+            val destParentDir = if (smartFolders && isAudioEntry) {
                 smartMusicTargetDir(mediaDir, artist, album).apply { mkdirs() }
             } else {
                 mediaDir
             }
 
-            var targetFile = File(destParentDir, "$safeBase.$ext")
+            var destFile = File(destParentDir, "$safeBase.$resolvedExt")
             var counter = 1
-            while (targetFile.exists()) {
-                targetFile = File(destParentDir, "${safeBase}_$counter.$ext")
+            while (destFile.exists()) {
+                destFile = File(destParentDir, "${safeBase}_$counter.$resolvedExt")
                 counter++
             }
 
-            stagedFile.copyTo(targetFile, overwrite = true)
+            stagedFile.copyTo(destFile, overwrite = true)
             stagedFile.delete()
 
             var importedSubPath: String? = null
             if (subtitleFile != null && subtitleFile.exists()) {
                 val subExt = subtitleFile.extension.lowercase().takeIf { it in setOf("srt", "vtt") } ?: "srt"
-                val targetSub = File(subsDir, "$id.$subExt")
+                val langTag = subtitleFile.nameWithoutExtension
+                    .substringAfterLast('.', "")
+                    .trim()
+                    .lowercase(java.util.Locale.ROOT)
+                    .takeIf { it.length in 2..8 && it.all { c -> c.isLetterOrDigit() || c == '-' || c == '_' } }
+                val subFileName = if (langTag != null) "$id.$langTag.$subExt" else "$id.$subExt"
+                val targetSub = File(subsDir, subFileName)
                 runCatching {
                     subtitleFile.copyTo(targetSub, overwrite = true)
                     subtitleFile.delete()
@@ -259,41 +286,32 @@ class MediaLibraryRepository(private val context: Context) {
 
             var importedLyricsPath: String? = null
             if (lyricsFile != null && lyricsFile.exists()) {
-                val targetLrc = LyricsClient.lrcSidecarForAudio(targetFile)
+                val targetLrc = LyricsClient.lrcSidecarForAudio(destFile)
                 runCatching {
                     lyricsFile.copyTo(targetLrc, overwrite = true)
                     lyricsFile.delete()
                     importedLyricsPath = targetLrc.absolutePath
                 }
             } else {
-                val existingSidecar = LyricsClient.lrcSidecarForAudio(targetFile)
+                val existingSidecar = LyricsClient.lrcSidecarForAudio(destFile)
                 if (existingSidecar.isFile) importedLyricsPath = existingSidecar.absolutePath
             }
 
-            val exportedCustom = if (!customTreeUri.isNullOrBlank()) {
-                exportToSafFolder(targetFile, ext, customTreeUri)
-            } else {
-                false
-            }
-            if (!exportedCustom && exportPublic) {
-                exportToMediaStore(targetFile, ext, preset.isAudioOnly)
-            }
-
-            val entry = MediaEntry(
+            val created = MediaEntry(
                 id = id,
                 title = title.ifBlank { cleanTitleBase },
                 artist = artist,
                 album = album,
                 sourcePlatform = sourcePlatform,
                 sourceUrl = sourceUrl,
-                filePath = targetFile.absolutePath,
-                fileName = targetFile.name,
+                filePath = destFile.absolutePath,
+                fileName = destFile.name,
                 thumbnailUrl = thumbnailUrl,
                 durationSeconds = durationSeconds,
                 qualityLabel = preset.shortLabel,
                 audioLabel = AudioLanguages.shortLabel(audioCode),
-                isAudioOnly = preset.isAudioOnly || ext in setOf("mp3", "flac", "m4a", "opus"),
-                fileSizeBytes = targetFile.length(),
+                isAudioOnly = isAudioEntry,
+                fileSizeBytes = destFile.length(),
                 createdAtMillis = System.currentTimeMillis(),
                 subtitlePath = importedSubPath,
                 lyricsPath = importedLyricsPath,
@@ -303,12 +321,30 @@ class MediaLibraryRepository(private val context: Context) {
                 trackNumber = trackNumber,
             )
 
-            val updated = listOf(entry) + _entries.value.filter { it.filePath != entry.filePath }
+            val updated = listOf(created) + _entries.value.filter { it.filePath != created.filePath }
             _entries.value = updated
             saveToDisk(updated)
-            entry
+            QuadExport(created, destFile, resolvedExt, isAudioEntry)
         }
+
+        // Export to user SAF folder or public MediaStore outside the repository mutex.
+        val exportedCustom = if (!customTreeUri.isNullOrBlank()) {
+            exportToSafFolder(targetFile, ext, customTreeUri)
+        } else {
+            false
+        }
+        if (!exportedCustom && exportPublic) {
+            exportToMediaStore(targetFile, ext, isAudioTarget)
+        }
+        entry
     }
+
+    private data class QuadExport(
+        val entry: MediaEntry,
+        val file: File,
+        val ext: String,
+        val isAudio: Boolean,
+    )
 
     suspend fun updateEntryMetadata(
         entryId: String,
@@ -694,30 +730,29 @@ class MediaLibraryRepository(private val context: Context) {
         )
     }
 
-    private fun mimeTypeFor(ext: String): String = when (ext.lowercase()) {
-        "mp3" -> "audio/mpeg"
-        "flac" -> "audio/flac"
-        "m4a" -> "audio/mp4"
-        "opus" -> "audio/ogg"
-        else -> "video/mp4"
-    }
+    private fun mimeTypeFor(ext: String): String = mimeTypeForExtension(ext)
 
     private fun exportToSafFolder(file: File, ext: String, treeUriString: String): Boolean {
+        var newDocUri: Uri? = null
         return try {
             val treeUri = Uri.parse(treeUriString)
             val docId = DocumentsContract.getTreeDocumentId(treeUri)
             val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-            val newDocUri = DocumentsContract.createDocument(
+            val createdUri = DocumentsContract.createDocument(
                 context.contentResolver,
                 parentDocUri,
                 mimeTypeFor(ext),
                 file.name,
             ) ?: return false
-            context.contentResolver.openOutputStream(newDocUri)?.use { out ->
+            newDocUri = createdUri
+            context.contentResolver.openOutputStream(createdUri)?.use { out ->
                 file.inputStream().use { input -> input.copyTo(out) }
-            } ?: return false
+            } ?: error("SAF output stream is null")
             true
         } catch (_: Exception) {
+            newDocUri?.let { orphan ->
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, orphan) }
+            }
             false
         }
     }

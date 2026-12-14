@@ -23,7 +23,7 @@ use crate::presets::{
 };
 use crate::runtime_bundle::{
     configure_hidden_tokio_command, find_ffmpeg_bin, find_js_runtime, find_ytdlp_bin,
-    kill_process_tree,
+    kill_process_tree, run_command_with_timeout,
 };
 
 pub const PROGRESS_PREFIX: &str = "@@YT_DL@@|";
@@ -525,10 +525,13 @@ pub async fn fetch_metadata(
     let mut cmd = tokio::process::Command::new(&bin);
     configure_hidden_tokio_command(&mut cmd);
     cmd.args(&args);
-    let out = tokio::time::timeout(Duration::from_secs(22), cmd.output())
-        .await
-        .map_err(|_| "Таймаут проверки форматов (22 с)".to_string())?
-        .map_err(|e| format!("Не удалось запустить yt-dlp: {e}"))?;
+    let out = run_command_with_timeout(
+        &mut cmd,
+        22,
+        "Таймаут проверки форматов (22 с)",
+        "Не удалось запустить yt-dlp: ",
+    )
+    .await?;
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -557,10 +560,13 @@ pub async fn fetch_playlist_entries(
     let mut cmd = tokio::process::Command::new(&bin);
     configure_hidden_tokio_command(&mut cmd);
     cmd.args(&args);
-    let out = tokio::time::timeout(Duration::from_secs(25), cmd.output())
-        .await
-        .map_err(|_| "Таймаут загрузки плейлиста".to_string())?
-        .map_err(|e| format!("Ошибка запуска yt-dlp: {e}"))?;
+    let out = run_command_with_timeout(
+        &mut cmd,
+        25,
+        "Таймаут загрузки плейлиста",
+        "Ошибка запуска yt-dlp: ",
+    )
+    .await?;
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -919,11 +925,17 @@ async fn download_subtitles_best_effort<F>(
     let stderr_handle = child.stderr.take().map(|err| {
         tokio::spawn(async move {
             let mut saw_429 = false;
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(err);
+            let mut buf = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf);
                 if line.contains("429") || line.to_ascii_lowercase().contains("too many requests") {
                     saw_429 = true;
                 }
+                buf.clear();
             }
             saw_429
         })
@@ -1103,23 +1115,35 @@ pub async fn run_download_task<F>(
     let stderr = child.stderr.take();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
-    if let Some(out) = stdout {
-        let tx1 = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = tx1.send(line);
+    async fn pump_lossy_lines<R: tokio::io::AsyncRead + Unpin>(
+        pipe: R,
+        prefix: &'static str,
+        tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) {
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::new();
+        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+            if n == 0 {
+                break;
             }
-        });
+            let text = String::from_utf8_lossy(&buf)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string();
+            buf.clear();
+            let msg = if prefix.is_empty() {
+                text
+            } else {
+                format!("{prefix}{text}")
+            };
+            let _ = tx.send(msg);
+        }
+    }
+
+    if let Some(out) = stdout {
+        tokio::spawn(pump_lossy_lines(out, "", tx.clone()));
     }
     if let Some(err) = stderr {
-        let tx2 = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = tx2.send(format!("ERR::{line}"));
-            }
-        });
+        tokio::spawn(pump_lossy_lines(err, "ERR::", tx.clone()));
     }
     drop(tx);
 
@@ -1282,13 +1306,11 @@ pub async fn run_download_task<F>(
         .filter(|p| is_media_ext(p))
         .collect();
     stage_media_files.sort();
-    let chosen_stage_main = final_stage_file.clone().or_else(|| stage_media_files.first().cloned());
-
-    let files_to_move: Vec<PathBuf> = if has_split_chapters && stage_media_files.len() > 1 {
-        stage_media_files
-    } else {
-        chosen_stage_main.into_iter().collect()
-    };
+    let files_to_move = pick_stage_files_to_move(
+        final_stage_file.clone(),
+        stage_media_files,
+        has_split_chapters,
+    );
 
     let mut subs_fetched = false;
     for src_main in files_to_move {
@@ -1437,6 +1459,20 @@ pub async fn run_download_task<F>(
             error_message: Some("Файл не найден после завершения обработки.".into()),
         });
     }
+}
+
+fn pick_stage_files_to_move(
+    final_stage_file: Option<PathBuf>,
+    stage_media_files: Vec<PathBuf>,
+    has_split_chapters: bool,
+) -> Vec<PathBuf> {
+    if has_split_chapters && stage_media_files.len() > 1 {
+        return stage_media_files;
+    }
+    let chosen_stage_main = final_stage_file
+        .filter(|p| p.is_file())
+        .or_else(|| stage_media_files.into_iter().next());
+    chosen_stage_main.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -1627,6 +1663,34 @@ mod tests {
             "UTF-8 Cyrillic output dir lost: {}",
             fp.display()
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pick_stage_files_falls_back_when_after_move_path_missing_on_disk() {
+        let base = std::env::temp_dir().join(format!("yt_stage_pick_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let real_file = base.join("Me at the zoo.mp4");
+        fs::write(&real_file, b"mp4bytes").unwrap();
+        let ghost_mojibake = base.join("\u{FFFD}_missing.mp4");
+
+        let single = pick_stage_files_to_move(
+            Some(ghost_mojibake),
+            vec![real_file.clone()],
+            false,
+        );
+        assert_eq!(single, vec![real_file.clone()]);
+
+        let ch1 = base.join("Video - 001 Intro.mp4");
+        let ch2 = base.join("Video - 002 Part.mp4");
+        fs::write(&ch1, b"1").unwrap();
+        fs::write(&ch2, b"2").unwrap();
+        let multi = pick_stage_files_to_move(
+            Some(ch1.clone()),
+            vec![ch1.clone(), ch2.clone()],
+            true,
+        );
+        assert_eq!(multi, vec![ch1, ch2]);
         let _ = fs::remove_dir_all(&base);
     }
 }

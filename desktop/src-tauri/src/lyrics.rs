@@ -146,9 +146,9 @@ pub fn normalize_track_query(raw_title: &str, raw_artist: &str) -> (String, Stri
 }
 
 fn token_set(s: &str) -> HashSet<String> {
-    s.to_ascii_lowercase()
+    s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 2)
+        .filter(|w| w.chars().count() >= 2)
         .map(str::to_string)
         .collect()
 }
@@ -444,5 +444,18 @@ mod tests {
         let lines = parse_lrc(lrc);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0], LyricLine { time_ms: 12_345, text: "Valid line".into() });
+    }
+
+    #[test]
+    fn score_lrclib_candidate_matches_cyrillic_case_insensitively() {
+        let rec = LrcLibRecord {
+            track_name: Some("Группа крови".into()),
+            artist_name: Some("КИНО".into()),
+            duration: Some(284.0),
+            synced_lyrics: Some("[00:10.00]Тёплое место".into()),
+            plain_lyrics: None,
+        };
+        let score = score_lrclib_candidate(&rec, "ГРУППА КРОВИ", "Кино", 284);
+        assert!(score > 50, "Cyrillic case mismatch must score high, got {score}");
     }
 }

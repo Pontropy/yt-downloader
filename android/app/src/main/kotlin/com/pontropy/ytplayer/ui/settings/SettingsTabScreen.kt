@@ -55,6 +55,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -132,6 +133,28 @@ fun SettingsTabScreen(
     var isUpdating by remember { mutableStateOf(false) }
     var updateMessage by remember { mutableStateOf<String?>(null) }
     var subCheckMessage by remember { mutableStateOf<String?>(null) }
+    var reorgBusy by remember { mutableStateOf(false) }
+    var reorgMsg by rememberSaveable { mutableStateOf<String?>(null) }
+    var netBusy by remember { mutableStateOf(false) }
+    var crossfadeDraft by remember(settings.crossfadeSeconds) {
+        mutableIntStateOf(settings.crossfadeSeconds)
+    }
+    var poDraft by rememberSaveable { mutableStateOf(settings.poToken) }
+    var lastCommittedPo by rememberSaveable { mutableStateOf(settings.poToken) }
+    LaunchedEffect(settings.poToken) {
+        if (settings.poToken != lastCommittedPo && poDraft.trim() == lastCommittedPo) {
+            poDraft = settings.poToken
+            lastCommittedPo = settings.poToken
+        }
+    }
+    LaunchedEffect(poDraft) {
+        val trimmed = poDraft.trim()
+        if (trimmed != settings.poToken) {
+            delay(400L)
+            lastCommittedPo = trimmed
+            onPoTokenChanged(trimmed)
+        }
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -290,9 +313,6 @@ fun SettingsTabScreen(
 
                 Spacer(Modifier.height(8.dp))
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    var crossfadeDraft by remember(settings.crossfadeSeconds) {
-                        mutableIntStateOf(settings.crossfadeSeconds)
-                    }
                     Text(
                         text = if (crossfadeDraft > 0) "Кроссфейд: $crossfadeDraft сек" else "Кроссфейд: Выкл",
                         style = MaterialTheme.typography.bodyMedium,
@@ -325,8 +345,6 @@ fun SettingsTabScreen(
                     Switch(checked = settings.smartMusicFolders, onCheckedChange = onSmartFoldersToggle)
                 }
 
-                var reorgBusy by remember { mutableStateOf(false) }
-                var reorgMsg by remember { mutableStateOf<String?>(null) }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = {
@@ -752,7 +770,6 @@ fun SettingsTabScreen(
                         Spacer(Modifier.width(4.dp))
                         Text("Войти в YouTube", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    var netBusy by remember { mutableStateOf(false) }
                     OutlinedButton(
                         onClick = {
                             if (!netBusy) {
@@ -776,22 +793,6 @@ fun SettingsTabScreen(
                 }
 
                 Spacer(Modifier.height(8.dp))
-                var poDraft by remember { mutableStateOf(settings.poToken) }
-                var lastCommittedPo by remember { mutableStateOf(settings.poToken) }
-                LaunchedEffect(settings.poToken) {
-                    if (settings.poToken != lastCommittedPo && poDraft.trim() == lastCommittedPo) {
-                        poDraft = settings.poToken
-                        lastCommittedPo = settings.poToken
-                    }
-                }
-                LaunchedEffect(poDraft) {
-                    val trimmed = poDraft.trim()
-                    if (trimmed != settings.poToken) {
-                        delay(400L)
-                        lastCommittedPo = trimmed
-                        onPoTokenChanged(trimmed)
-                    }
-                }
                 OutlinedTextField(
                     value = poDraft,
                     onValueChange = { poDraft = it },

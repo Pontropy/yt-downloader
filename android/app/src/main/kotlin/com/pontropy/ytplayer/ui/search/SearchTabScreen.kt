@@ -147,6 +147,7 @@ fun SearchTabScreen(
     onResetCustomPresets: () -> Unit,
     onPickToDownload: (SearchResultEntry) -> Unit,
     onCopyToUrlField: (SearchResultEntry) -> Unit,
+    onClearSearch: () -> Unit = {},
     onLaunchPotok: ((String) -> Unit)? = null,
     isPotokLoading: Boolean = false,
     onlineBookmarks: List<OnlineTrackBookmark> = emptyList(),
@@ -327,6 +328,8 @@ fun SearchTabScreen(
                                 onLoadSubscriptionsFeed()
                             } else if (query.isNotBlank()) {
                                 submitSearch(query, item)
+                            } else if (source == SearchSource.SUBSCRIPTIONS) {
+                                onClearSearch()
                             }
                         },
                         shape = MaterialTheme.shapes.small,
@@ -685,7 +688,10 @@ fun SearchTabScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Button(
-                                onClick = { onSourceSelected(SearchSource.AUTHORS) },
+                                onClick = {
+                                    onClearSearch()
+                                    onSourceSelected(SearchSource.AUTHORS)
+                                },
                                 shape = MaterialTheme.shapes.small,
                             ) {
                                 Text("Найти авторов")

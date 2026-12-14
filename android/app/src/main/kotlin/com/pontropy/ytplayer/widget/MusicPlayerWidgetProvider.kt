@@ -125,9 +125,7 @@ class MusicPlayerWidgetProvider : AppWidgetProvider() {
             action == ACTION_PREV -> (curIdx - 1 + entries.size) % entries.size
             else -> curIdx
         }
-        withContext(Dispatchers.Main) {
-            app.playerController.playPlaylist(entries, idx)
-        }
+        app.playerController.awaitPlayPlaylist(entries, idx)
         return true
     }
 

@@ -88,7 +88,7 @@ fun DownloadPickerSheet(
         urls.size == 1 && it.url == urls.first()
     }
     val hasPlaylistUrl = urls.size == 1 && UrlValidator.isPlaylistUrl(urls.first())
-    val playlistLoaded = playlistState as? PlaylistLoadState.Loaded
+    val playlistLoaded = if (hasPlaylistUrl) playlistState as? PlaylistLoadState.Loaded else null
 
     LaunchedEffect(urls) {
         if (urls.size == 1 && UrlValidator.isPurePlaylistUrl(urls.first()) && playlistState is PlaylistLoadState.Idle) {
@@ -120,9 +120,8 @@ fun DownloadPickerSheet(
     var selectedAudio by remember(urls) { mutableStateOf(PICKER_AUDIO_FROM_SETTINGS) }
     var downloadSubs by remember(urls) { mutableStateOf(settings.downloadSubtitles) }
     var useSponsorBlock by remember(urls) { mutableStateOf(settings.sponsorBlockEnabled) }
-    var selectedPlaylistIds by remember(playlistState) {
-        val loaded = playlistState as? PlaylistLoadState.Loaded
-        mutableStateOf(loaded?.entries?.map { it.id }?.toSet() ?: emptySet())
+    var selectedPlaylistIndices by remember(playlistLoaded) {
+        mutableStateOf(playlistLoaded?.entries?.indices?.toSet() ?: emptySet())
     }
 
     LaunchedEffect(urls, loadedPreview, playlistLoaded, activeSection, isProbing) {
@@ -166,8 +165,8 @@ fun DownloadPickerSheet(
     val chosenPresets = remember(selectedVideo, selectedMusic) {
         QualityPreset.entries.filter { it in selectedVideo || it in selectedMusic }
     }
-    val targetCount = if (playlistState is PlaylistLoadState.Loaded) {
-        selectedPlaylistIds.size
+    val targetCount = if (playlistLoaded != null) {
+        selectedPlaylistIndices.size
     } else {
         urls.size
     }
@@ -470,7 +469,7 @@ fun DownloadPickerSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = "${playlistState.playlistTitle} (${selectedPlaylistIds.size}/${playlistState.entries.size})",
+                                text = "${playlistState.playlistTitle} (${selectedPlaylistIndices.size}/${playlistState.entries.size})",
                                 style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.weight(1f),
                                 maxLines = 1,
@@ -478,15 +477,15 @@ fun DownloadPickerSheet(
                             )
                             TextButton(
                                 onClick = {
-                                    selectedPlaylistIds = if (selectedPlaylistIds.size == playlistState.entries.size) {
+                                    selectedPlaylistIndices = if (selectedPlaylistIndices.size == playlistState.entries.size) {
                                         emptySet()
                                     } else {
-                                        playlistState.entries.map { it.id }.toSet()
+                                        playlistState.entries.indices.toSet()
                                     }
                                 }
                             ) {
                                 Text(
-                                    if (selectedPlaylistIds.size == playlistState.entries.size) "Снять все" else "Все"
+                                    if (selectedPlaylistIndices.size == playlistState.entries.size) "Снять все" else "Все"
                                 )
                             }
                         }
@@ -495,16 +494,16 @@ fun DownloadPickerSheet(
                                 .fillMaxWidth()
                                 .heightIn(max = 220.dp),
                         ) {
-                            itemsIndexed(playlistState.entries, key = { idx, item -> "${idx}_${item.id}" }) { _, item ->
-                                val isSelected = item.id in selectedPlaylistIds
+                            itemsIndexed(playlistState.entries, key = { idx, item -> "${idx}_${item.id}" }) { idx, item ->
+                                val isSelected = idx in selectedPlaylistIndices
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            selectedPlaylistIds = if (isSelected) {
-                                                selectedPlaylistIds - item.id
+                                            selectedPlaylistIndices = if (isSelected) {
+                                                selectedPlaylistIndices - idx
                                             } else {
-                                                selectedPlaylistIds + item.id
+                                                selectedPlaylistIndices + idx
                                             }
                                         }
                                         .padding(vertical = 4.dp),
@@ -513,10 +512,10 @@ fun DownloadPickerSheet(
                                     Checkbox(
                                         checked = isSelected,
                                         onCheckedChange = { checked ->
-                                            selectedPlaylistIds = if (checked) {
-                                                selectedPlaylistIds + item.id
+                                            selectedPlaylistIndices = if (checked) {
+                                                selectedPlaylistIndices + idx
                                             } else {
-                                                selectedPlaylistIds - item.id
+                                                selectedPlaylistIndices - idx
                                             }
                                         },
                                     )
@@ -563,9 +562,9 @@ fun DownloadPickerSheet(
                 Button(
                     onClick = {
                         val multiVideo = selectedVideo.size > 1
-                        val targets = if (playlistState is PlaylistLoadState.Loaded && selectedPlaylistIds.isNotEmpty()) {
-                            playlistState.entries
-                                .filter { it.id in selectedPlaylistIds }
+                        val targets = if (playlistLoaded != null && selectedPlaylistIndices.isNotEmpty()) {
+                            playlistLoaded.entries
+                                .filterIndexed { idx, _ -> idx in selectedPlaylistIndices }
                                 .map { entry ->
                                     PickerTarget(
                                         url = entry.url,

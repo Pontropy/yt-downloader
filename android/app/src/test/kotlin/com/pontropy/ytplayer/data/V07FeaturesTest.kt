@@ -557,4 +557,80 @@ class V07FeaturesTest {
             ),
         )
     }
+
+    @Test
+    fun mimeTypeForExtensionCoversAllAudioAndVideoFormats() {
+        assertEquals("audio/mpeg", MediaLibraryRepository.mimeTypeForExtension("mp3"))
+        assertEquals("audio/flac", MediaLibraryRepository.mimeTypeForExtension("FLAC"))
+        assertEquals("audio/mp4", MediaLibraryRepository.mimeTypeForExtension("m4a"))
+        assertEquals("audio/aac", MediaLibraryRepository.mimeTypeForExtension("aac"))
+        assertEquals("audio/ogg", MediaLibraryRepository.mimeTypeForExtension("ogg"))
+        assertEquals("audio/ogg", MediaLibraryRepository.mimeTypeForExtension("opus"))
+        assertEquals("audio/wav", MediaLibraryRepository.mimeTypeForExtension("wav"))
+        assertEquals("video/mp4", MediaLibraryRepository.mimeTypeForExtension("mp4"))
+        assertEquals("video/x-matroska", MediaLibraryRepository.mimeTypeForExtension("mkv"))
+        assertEquals("video/webm", MediaLibraryRepository.mimeTypeForExtension("webm"))
+        assertEquals("video/quicktime", MediaLibraryRepository.mimeTypeForExtension("mov"))
+        assertEquals("application/octet-stream", MediaLibraryRepository.mimeTypeForExtension("bin"))
+    }
+
+    @Test
+    fun parseDirectStreamBundlePreservesSafeHeadersAndSkipsHopByHop() {
+        val raw = """
+            {
+              "url": "https://cdn.example.com/media.m4a",
+              "http_headers": {
+                "User-Agent": "TestUA/1.0",
+                "Referer": "https://example.com/watch?v=1",
+                "Cookie": "SID=abc",
+                "Host": "evil.override",
+                "Accept-Encoding": "gzip",
+                "Range": "bytes=0-10"
+              }
+            }
+        """.trimIndent()
+        val bundle = MetadataJsonParser.parseDirectStreamBundle(raw, isAudioOnly = true)
+        assertNotNull(bundle)
+        assertEquals("TestUA/1.0", bundle!!.userAgent)
+        assertEquals("https://example.com/watch?v=1", bundle.headers["Referer"])
+        assertEquals("SID=abc", bundle.headers["Cookie"])
+        assertFalse("Host" in bundle.headers)
+        assertFalse("Accept-Encoding" in bundle.headers)
+        assertFalse("Range" in bundle.headers)
+    }
+
+    @Test
+    fun authenticatedYouTubeCookieCheckRejectsVisitorOnlyAndAcceptsSessionCookies() {
+        assertFalse(com.pontropy.ytplayer.ui.settings.hasAuthenticatedYouTubeCookie(""))
+        assertFalse(
+            com.pontropy.ytplayer.ui.settings.hasAuthenticatedYouTubeCookie(
+                "VISITOR_INFO1_LIVE=xyz; YSC=abc; NID=123",
+            ),
+        )
+        assertTrue(
+            com.pontropy.ytplayer.ui.settings.hasAuthenticatedYouTubeCookie(
+                "VISITOR_INFO1_LIVE=xyz; SAPISID=hashval/123; SID=sidval",
+            ),
+        )
+        assertTrue(
+            com.pontropy.ytplayer.ui.settings.hasAuthenticatedYouTubeCookie(
+                "LOGIN_INFO=AFmmF2swRQIhAL",
+            ),
+        )
+    }
+
+    @Test
+    fun parseHttpRangeAndPaginationHandleEdgeCasesCleanly() {
+        assertEquals(0L..99L, parseHttpRangeHeader("bytes=0-", 100L))
+        assertEquals(10L..99L, parseHttpRangeHeader("bytes=10-999", 100L))
+        assertNull(parseHttpRangeHeader("bytes=100-", 100L))
+        assertNull(parseHttpRangeHeader("bytes=50-10", 100L))
+        assertNull(parseHttpRangeHeader("bytes=0-10", 0L))
+
+        val items = listOf("a", "b", "c", "d", "e")
+        assertEquals(listOf("a", "b"), com.pontropy.ytplayer.player.paginateLibraryItems(items, 0, 2))
+        assertEquals(listOf("c", "d"), com.pontropy.ytplayer.player.paginateLibraryItems(items, 1, 2))
+        assertEquals(listOf("e"), com.pontropy.ytplayer.player.paginateLibraryItems(items, 2, 2))
+        assertEquals(emptyList<String>(), com.pontropy.ytplayer.player.paginateLibraryItems(items, 5, 2))
+    }
 }

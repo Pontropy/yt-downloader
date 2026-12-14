@@ -406,6 +406,7 @@ internal fun MusicArtistProfileScreen(
                     albumProfile = selectedAlbum,
                     isLoading = state.isAlbumLoading,
                     errorText = state.albumError,
+                    isStandalone = state.standaloneAlbum,
                     onBackToArtist = onCloseAlbum,
                     onRetryAlbum = { onOpenAlbum(selectedAlbum.summary) },
                     onPlayTrack = onPlayTrack,
@@ -903,6 +904,7 @@ private fun AlbumTracklistView(
     albumProfile: MusicAlbumProfile,
     isLoading: Boolean,
     errorText: String?,
+    isStandalone: Boolean = false,
     onBackToArtist: () -> Unit,
     onRetryAlbum: () -> Unit,
     onPlayTrack: (SearchResultEntry) -> Unit,
@@ -923,7 +925,7 @@ private fun AlbumTracklistView(
             ) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("К профилю артиста")
+                Text(if (isStandalone) "Назад к поиску" else "К профилю артиста")
             }
         }
 

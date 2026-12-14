@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tar::Archive;
+use tokio::io::AsyncReadExt;
 use xz2::read::XzDecoder;
 
 #[cfg(has_embedded_bundle)]
@@ -305,6 +306,58 @@ pub async fn kill_process_tree(child: &mut tokio::process::Child) {
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+/// Spawns `cmd`, drains stdout/stderr concurrently, and tears down the entire process tree on timeout.
+pub async fn run_command_with_timeout(
+    cmd: &mut tokio::process::Command,
+    timeout_secs: u64,
+    timeout_msg: &str,
+    spawn_err_prefix: &str,
+) -> Result<std::process::Output, String> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("{spawn_err_prefix}{e}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = out_task.await.unwrap_or_default();
+            let stderr = err_task.await.unwrap_or_default();
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Ok(Err(e)) => {
+            kill_process_tree(&mut child).await;
+            let _ = out_task.await;
+            let _ = err_task.await;
+            Err(format!("{spawn_err_prefix}{e}"))
+        }
+        Err(_) => {
+            kill_process_tree(&mut child).await;
+            let _ = out_task.await;
+            let _ = err_task.await;
+            Err(timeout_msg.to_string())
+        }
+    }
 }
 
 pub async fn update_ytdlp_binary() -> Result<String, String> {

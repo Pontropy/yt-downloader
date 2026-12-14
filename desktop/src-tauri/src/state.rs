@@ -27,8 +27,8 @@ use crate::lan_sync::{
 };
 use crate::library::{
     apply_moved_path_map, export_m3u8_content, parse_m3u_playlist_with_base,
-    reorganize_music_library_mapped, scan_music_library, scan_single_music_track,
-    scan_video_library, MediaLibraryTrack,
+    reorganize_music_library_mapped, sanitize_folder_segment, scan_music_library,
+    scan_single_music_track, scan_video_library, MediaLibraryTrack,
 };
 use crate::lyrics::{resolve_lyrics_for_track, save_local_lrc, LyricsResponse};
 use crate::media_controls::MediaControlsBridge;
@@ -769,12 +769,24 @@ impl SharedBackend {
                         if (item.url.contains("spotify.com/") || item.url.starts_with("spotify-match://"))
                             && !cancel_flag.load(Ordering::Relaxed)
                         {
-                            let expected_title = item.title.clone().unwrap_or_default();
-                            let expected_artist = item.artist.clone().unwrap_or_default();
-                            let mut resolved_cover = item.thumbnail_url.clone();
+                            let prev_ov = item.metadata_overrides.clone();
+                            let expected_title = item
+                                .title
+                                .clone()
+                                .or_else(|| prev_ov.as_ref().and_then(|o| o.title.clone()))
+                                .unwrap_or_default();
+                            let expected_artist = item
+                                .artist
+                                .clone()
+                                .or_else(|| prev_ov.as_ref().and_then(|o| o.artist.clone()))
+                                .unwrap_or_default();
+                            let mut resolved_cover = item
+                                .thumbnail_url
+                                .clone()
+                                .or_else(|| prev_ov.as_ref().and_then(|o| o.cover_url.clone()));
                             let mut resolved_title = expected_title;
                             let mut resolved_artist = expected_artist;
-                            let mut resolved_album = None;
+                            let mut resolved_album = prev_ov.as_ref().and_then(|o| o.album.clone());
                             let mut expected_dur = 0;
 
                             let cancel_wait = cancel_notify.clone();
@@ -782,23 +794,36 @@ impl SharedBackend {
                                 _ = cancel_wait.notified() => {}
                                 _ = async {
                                     if item.url.contains("open.spotify.com/") {
-                                        if let Ok(col) = fetch_spotify_collection(&item.url, &proxy).await {
-                                            if let Some(t0) = col.tracks.first() {
-                                                if resolved_title.is_empty() {
-                                                    resolved_title = t0.title.clone();
+                                        match fetch_spotify_collection(&item.url, &proxy).await {
+                                            Ok(col) => {
+                                                if let Some(t0) = col.tracks.first() {
+                                                    if resolved_title.is_empty() {
+                                                        resolved_title = t0.title.clone();
+                                                    }
+                                                    if resolved_artist.is_empty() {
+                                                        resolved_artist = t0.artist.clone();
+                                                    }
+                                                    if resolved_album.is_none() && !t0.album.is_empty() {
+                                                        resolved_album = Some(t0.album.clone());
+                                                    }
+                                                    if resolved_cover.is_none() {
+                                                        resolved_cover = t0.thumbnail_url.clone();
+                                                    }
+                                                    expected_dur = t0.duration_seconds;
                                                 }
-                                                if resolved_artist.is_empty() {
-                                                    resolved_artist = t0.artist.clone();
+                                            }
+                                            Err(e) => {
+                                                if resolved_title.trim().is_empty() {
+                                                    spotify_failed = Some(e);
+                                                    return;
                                                 }
-                                                if !t0.album.is_empty() {
-                                                    resolved_album = Some(t0.album.clone());
-                                                }
-                                                if resolved_cover.is_none() {
-                                                    resolved_cover = t0.thumbnail_url.clone();
-                                                }
-                                                expected_dur = t0.duration_seconds;
                                             }
                                         }
+                                    }
+
+                                    if resolved_title.trim().is_empty() {
+                                        spotify_failed = Some("Не удалось получить название трека Spotify.".into());
+                                        return;
                                     }
 
                                     if cancel_flag.load(Ordering::Relaxed) {
@@ -819,6 +844,13 @@ impl SharedBackend {
                                             item.url = matched.url;
                                             overrides.album = overrides.album.or(resolved_album);
                                             overrides.cover_url = overrides.cover_url.or(resolved_cover);
+                                            if let Some(prev) = prev_ov {
+                                                overrides.title = overrides.title.or(prev.title);
+                                                overrides.artist = overrides.artist.or(prev.artist);
+                                                overrides.genre = overrides.genre.or(prev.genre);
+                                                overrides.year = overrides.year.or(prev.year);
+                                                overrides.track_number = overrides.track_number.or(prev.track_number);
+                                            }
                                             item.metadata_overrides = Some(overrides);
                                             let mut st = worker_this.inner.lock().await;
                                             st.add_log(
@@ -1349,6 +1381,7 @@ pub async fn schedule_preview(raw_text: String, state: State<'_, SharedBackend>)
         Some(u) if classify_url(u) != MediaUrlKind::Invalid => u.clone(),
         _ => {
             let mut st = state.inner.lock().await;
+            st.preview_seq += 1;
             st.preview = PreviewState::default();
             st.bump();
             return Ok(());
@@ -1800,6 +1833,9 @@ pub async fn search_media(
             st.search.music_albums.clear();
             st.music_artist.open = false;
             st.music_artist.selected_album = None;
+        } else {
+            st.channel.open = false;
+            st.channel_seq += 1;
         }
 
         // Record history unless raw URL
@@ -2816,7 +2852,10 @@ pub async fn edit_track_tags(
     if let Some(tr) = updated_single {
         let mut st = state.inner.lock().await;
         if let Some(slot) = st.music_library.iter_mut().find(|x| x.path == path || PathBuf::from(&x.path) == canon_pb) {
-            *slot = tr;
+            let kept_path = slot.path.clone();
+            let mut updated_tr = tr;
+            updated_tr.path = kept_path;
+            *slot = updated_tr;
         } else {
             drop(st);
             let srv_scan = state.media_server.clone();
@@ -3660,12 +3699,14 @@ fn prepare_potok_seed(
 ) -> (String, String) {
     let mood_clean = mood.unwrap_or("").trim().to_ascii_lowercase();
     let has_explicit_mood = !mood_clean.is_empty() && mood_clean != "all";
-    let is_seedless = seedless.unwrap_or(false) || has_explicit_mood;
+    let seedless_flag = seedless.unwrap_or(false);
+    let is_seedless = seedless_flag || has_explicit_mood;
     let mut seed_id = if is_seedless {
         String::new()
     } else {
         extract_youtube_video_id(video_id).unwrap_or_default()
     };
+    let active_cleaned = clean_potok_seed_query(artist.unwrap_or(""), title.unwrap_or(""));
     let seed_query = if seed_id.is_empty() || is_seedless {
         if has_explicit_mood {
             match mood_clean.as_str() {
@@ -3675,22 +3716,43 @@ fn prepare_potok_seed(
                 _ => mood_clean,
             }
         } else {
-            let cleaned = clean_potok_seed_query(artist.unwrap_or(""), title.unwrap_or(""));
-            if !cleaned.is_empty() {
-                cleaned
-            } else if let Some(top_stat) = stats_seeds.iter().max_by_key(|s| s.play_count) {
+            if !seedless_flag && !active_cleaned.is_empty() {
+                active_cleaned.clone()
+            } else if let Some(top_stat) = stats_seeds
+                .iter()
+                .filter(|s| {
+                    let q = clean_potok_seed_query(&s.artist, &s.title);
+                    !q.is_empty() && (active_cleaned.is_empty() || q != active_cleaned)
+                })
+                .max_by_key(|s| s.play_count)
+                .or_else(|| stats_seeds.iter().max_by_key(|s| s.play_count))
+            {
                 clean_potok_seed_query(&top_stat.artist, &top_stat.title)
-            } else if let Some(fav) = fav_seeds.first() {
+            } else if let Some(fav) = fav_seeds
+                .iter()
+                .find(|f| {
+                    let fid = extract_youtube_video_id(&f.url).unwrap_or_default();
+                    fid.is_empty() || fid != video_id
+                })
+                .or_else(|| fav_seeds.first())
+            {
                 seed_id = extract_youtube_video_id(&fav.url).unwrap_or_default();
                 clean_potok_seed_query(&fav.artist, &fav.title)
-            } else if let Some((a, t, _)) = lib_seeds.first() {
+            } else if let Some((a, t, _)) = lib_seeds
+                .iter()
+                .find(|(a, t, _)| {
+                    let q = clean_potok_seed_query(a, t);
+                    !q.is_empty() && (active_cleaned.is_empty() || q != active_cleaned)
+                })
+                .or_else(|| lib_seeds.first())
+            {
                 clean_potok_seed_query(a, t)
             } else {
                 "popular electronic indie hits".to_string()
             }
         }
     } else {
-        clean_potok_seed_query(artist.unwrap_or(""), title.unwrap_or(""))
+        active_cleaned
     };
     (seed_id, seed_query)
 }
@@ -3717,6 +3779,8 @@ pub async fn fetch_radio_tracks(
             st.config.play_stats.clone(),
         )
     };
+    let mood_clean = mood.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let has_explicit_mood = !mood_clean.is_empty() && mood_clean != "all";
     let (mut seed_id, mut seed_query) = prepare_potok_seed(
         &video_id,
         title.as_deref(),
@@ -3732,11 +3796,20 @@ pub async fn fetch_radio_tracks(
         if let Ok(found) =
             search_ytmusic(&seed_query, &proxy, &cookies_browser, cookies_file.as_deref()).await
         {
+            let (cand_artist, cand_title, cand_dur) = if has_explicit_mood || seedless.unwrap_or(false) {
+                ("", seed_query.as_str(), 0)
+            } else {
+                (
+                    artist.as_deref().unwrap_or(""),
+                    title.as_deref().unwrap_or(&seed_query),
+                    duration_seconds.unwrap_or(0),
+                )
+            };
             if let Some(best) = pick_best_potok_seed_candidate(
                 &found,
-                artist.as_deref().unwrap_or(""),
-                title.as_deref().unwrap_or(&seed_query),
-                duration_seconds.unwrap_or(0),
+                cand_artist,
+                cand_title,
+                cand_dur,
             ) {
                 seed_id = extract_youtube_video_id(&best.id)
                     .or_else(|| extract_youtube_video_id(&best.url))
@@ -3914,9 +3987,20 @@ pub async fn pull_phone_lan_sync(
     if want_playlists {
         let lib_snapshot = st.music_library.clone();
         let resolve_by_name = |fname: &str| -> Option<String> {
+            let safe_stem = sanitize_folder_segment(
+                std::path::Path::new(fname).file_stem().and_then(|s| s.to_str()).unwrap_or(fname),
+                "track",
+            );
+            let fn_ext = std::path::Path::new(fname).extension().and_then(|s| s.to_str()).unwrap_or("");
+            let sanitized_fnm = if fn_ext.is_empty() {
+                safe_stem
+            } else {
+                format!("{safe_stem}.{fn_ext}")
+            };
             lib_snapshot
                 .iter()
                 .find(|t| t.filename.eq_ignore_ascii_case(fname))
+                .or_else(|| lib_snapshot.iter().find(|t| t.filename.eq_ignore_ascii_case(&sanitized_fnm)))
                 .map(|t| t.path.clone())
         };
         for fav in &manifest.favorite_filenames {

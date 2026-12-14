@@ -83,11 +83,15 @@ object AudioTagger {
 
             val ffmpegLibDir = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
             val pythonLibDir = File(context.noBackupFilesDir, "youtubedl-android/packages/python/usr/lib")
-            if (!ffmpegLibDir.isDirectory) {
-                runCatching { com.yausername.ffmpeg.FFmpeg.getInstance().init(context) }
-            }
-            if (!pythonLibDir.isDirectory) {
-                runCatching { com.yausername.youtubedl_android.YoutubeDL.getInstance().init(context) }
+            if (!ffmpegLibDir.isDirectory || !pythonLibDir.isDirectory) {
+                synchronized(com.pontropy.ytplayer.YTPlayerApplication.engineProcessLock) {
+                    if (!ffmpegLibDir.isDirectory) {
+                        runCatching { com.yausername.ffmpeg.FFmpeg.getInstance().init(context) }
+                    }
+                    if (!pythonLibDir.isDirectory) {
+                        runCatching { com.yausername.youtubedl_android.YoutubeDL.getInstance().init(context) }
+                    }
+                }
             }
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
             val env = pb.environment()

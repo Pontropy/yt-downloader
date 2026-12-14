@@ -296,17 +296,22 @@ fun FullPlayerOverlay(
     }
 
     var hadEnteredFullscreen by remember { mutableStateOf(false) }
+    var isSeekDragging by remember { mutableStateOf(false) }
 
-    LaunchedEffect(isFullscreenLandscape, isInPictureInPicture) {
+    LaunchedEffect(isFullscreenLandscape, entry.isAudioOnly, isInPictureInPicture) {
         val act = activity ?: return@LaunchedEffect
         val win = act.window
+        if (entry.isAudioOnly && isFullscreenLandscape) {
+            isFullscreenLandscape = false
+            return@LaunchedEffect
+        }
         if (isInPictureInPicture) {
             win?.let {
                 WindowCompat.getInsetsController(it, it.decorView).show(WindowInsetsCompat.Type.systemBars())
             }
             return@LaunchedEffect
         }
-        if (isFullscreenLandscape) {
+        if (isFullscreenLandscape && !entry.isAudioOnly) {
             hadEnteredFullscreen = true
             act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             win?.let {
@@ -335,8 +340,17 @@ fun FullPlayerOverlay(
             win?.let {
                 WindowCompat.getInsetsController(it, it.decorView).show(WindowInsetsCompat.Type.systemBars())
             }
-            if (isFullscreenLandscape || act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+            if (act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
                 act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                win?.decorView?.postDelayed(
+                    {
+                        if (act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+                            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    },
+                    450L,
+                )
+            } else if (act.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
                 win?.decorView?.postDelayed(
                     {
                         if (act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
@@ -357,18 +371,69 @@ fun FullPlayerOverlay(
         }
     }
 
-    // Minimal PiP surface without chrome
-    if (isInPictureInPicture && !entry.isAudioOnly) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black),
-        ) {
-            VideoPlayerSurface(
-                player = playerInstance,
-                useController = false,
+    // Minimal PiP surface without chrome (video or compact audio fallback)
+    if (isInPictureInPicture) {
+        if (!entry.isAudioOnly) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+            ) {
+                VideoPlayerSurface(
+                    player = playerInstance,
+                    useController = false,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        } else {
+            Surface(
                 modifier = Modifier.fillMaxSize(),
-            )
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (!entry.thumbnailUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = entry.thumbnailUrl,
+                            contentDescription = entry.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(MaterialTheme.shapes.small),
+                        )
+                    } else {
+                        Icon(
+                            Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(36.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = entry.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (entry.artist.isNotBlank()) {
+                            Text(
+                                text = entry.artist,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
         }
         return
     }
@@ -383,8 +448,8 @@ fun FullPlayerOverlay(
     ) {
         if (!entry.isAudioOnly && isFullscreenLandscape) {
             var showControls by remember { mutableStateOf(true) }
-            LaunchedEffect(showControls, state.isPlaying) {
-                if (showControls && state.isPlaying) {
+            LaunchedEffect(showControls, state.isPlaying, isSeekDragging) {
+                if (showControls && state.isPlaying && !isSeekDragging) {
                     delay(3_500L)
                     showControls = false
                 }
@@ -433,7 +498,11 @@ fun FullPlayerOverlay(
                             positionMsFlow = positionMsFlow,
                             controller = controller,
                             onLockScreen = { isScreenLocked = true },
-                            onExitFullscreen = { isFullscreenLandscape = false },
+                            onExitFullscreen = {
+                                isSeekDragging = false
+                                isFullscreenLandscape = false
+                            },
+                            onDragStateChanged = { dragging -> isSeekDragging = dragging },
                         )
                     }
                 }
@@ -1053,12 +1122,17 @@ fun FullPlayerOverlay(
     }
 
     if (showLyricsEditorDialog) {
+        val editorTargetSnapshot = remember(showLyricsEditorDialog) { entry }
+        val editorInitialSnapshot = remember(showLyricsEditorDialog) {
+            state.lyricsRawText
+                ?: state.subtitleCues.joinToString("\n") { "${LyricsClient.formatLrcTimestamp(it.startMs)} ${it.text}" }
+        }
         LyricsEditorDialog(
-            initialText = state.lyricsRawText
-                ?: state.subtitleCues.joinToString("\n") { "${LyricsClient.formatLrcTimestamp(it.startMs)} ${it.text}" },
+            entryId = editorTargetSnapshot.id,
+            initialText = editorInitialSnapshot,
             positionMsFlow = positionMsFlow,
             onSave = { rawLrc ->
-                controller.saveManualLyrics(rawLrc) { ok, msg ->
+                controller.saveManualLyrics(rawLrc, targetEntry = editorTargetSnapshot) { ok, msg ->
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     if (ok) showLyricsEditorDialog = false
                 }
@@ -1115,6 +1189,7 @@ private fun PlayerSeekSection(
     positionMsFlow: StateFlow<Long>,
     durationMs: Long,
     onSeekTo: (Long) -> Unit,
+    onDragStateChanged: (Boolean) -> Unit = {},
 ) {
     val positionMs by positionMsFlow.collectAsStateWithLifecycle()
     val duration = durationMs.coerceAtLeast(1L)
@@ -1130,12 +1205,14 @@ private fun PlayerSeekSection(
         Slider(
             value = sliderValue,
             onValueChange = { value ->
+                if (!isDragging) onDragStateChanged(true)
                 isDragging = true
                 dragProgress = value
             },
             onValueChangeFinished = {
                 onSeekTo((dragProgress * duration).toLong())
                 isDragging = false
+                onDragStateChanged(false)
             },
             modifier = Modifier.fillMaxWidth(),
         )
@@ -1441,6 +1518,7 @@ private fun FullscreenControlsOverlay(
     controller: PlayerController,
     onLockScreen: () -> Unit = {},
     onExitFullscreen: () -> Unit,
+    onDragStateChanged: (Boolean) -> Unit = {},
 ) {
     Box(
         modifier = Modifier
@@ -1540,6 +1618,7 @@ private fun FullscreenControlsOverlay(
                 positionMsFlow = positionMsFlow,
                 durationMs = state.durationMs,
                 onSeekTo = { controller.seekTo(it) },
+                onDragStateChanged = onDragStateChanged,
             )
         }
     }
@@ -1889,13 +1968,14 @@ private fun UpNextQueueDialog(
 
 @Composable
 private fun LyricsEditorDialog(
+    entryId: String,
     initialText: String,
     positionMsFlow: StateFlow<Long>,
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var editorText by remember(initialText) { mutableStateOf(initialText) }
-    var activeLineIdx by remember { mutableIntStateOf(0) }
+    var editorText by remember(entryId) { mutableStateOf(initialText) }
+    var activeLineIdx by remember(entryId) { mutableIntStateOf(0) }
     val tsPrefixRegex = remember { Regex("""^(\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+""") }
 
     AlertDialog(
@@ -1905,9 +1985,7 @@ private fun LyricsEditorDialog(
             val splitLines = editorText.split('\n')
             val nextStampIdx = (activeLineIdx until splitLines.size).firstOrNull { splitLines[it].isNotBlank() }
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
@@ -1965,7 +2043,9 @@ private fun LyricsEditorDialog(
                     placeholder = { Text("[00:12.50] Первая строка...") },
                     minLines = 7,
                     maxLines = 11,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp, max = 260.dp),
                 )
             }
         },

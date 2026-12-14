@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::io::SeekFrom;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -169,6 +170,8 @@ struct LanSessionData {
 pub struct LanSyncManager {
     session: Arc<RwLock<Option<LanSessionData>>>,
     shutdown_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
+    op_lock: Arc<tokio::sync::Mutex<()>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl LanSyncManager {
@@ -176,6 +179,8 @@ impl LanSyncManager {
         Self {
             session: Arc::new(RwLock::new(None)),
             shutdown_tx: Arc::new(RwLock::new(None)),
+            op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -209,11 +214,16 @@ impl LanSyncManager {
         favorites: &[String],
         profile: ProfileBackup,
     ) -> Result<LanSyncStateSnapshot, String> {
+        let _op = self.op_lock.lock().await;
         self.stop();
+        let start_gen = self.generation.load(Ordering::SeqCst);
 
         let listener = TcpListener::bind("0.0.0.0:0")
             .await
             .map_err(|e| format!("Не удалось открыть LAN-порт: {e}"))?;
+        if self.generation.load(Ordering::SeqCst) != start_gen {
+            return Err("LAN-передача была остановлена.".into());
+        }
         let port = listener
             .local_addr()
             .map_err(|e| format!("Не удалось получить порт: {e}"))?
@@ -313,21 +323,26 @@ impl LanSyncManager {
             last_client: None,
         };
 
+        if self.generation.load(Ordering::SeqCst) != start_gen {
+            return Err("LAN-передача была остановлена.".into());
+        }
         if let Ok(mut g) = self.session.write() {
             *g = Some(data);
         }
 
         let (tx, mut rx) = watch::channel(false);
         if let Ok(mut sg) = self.shutdown_tx.write() {
-            *sg = Some(tx);
+            if let Some(prev) = sg.replace(tx) {
+                let _ = prev.send(true);
+            }
         }
 
         let mgr = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
                             break;
                         }
                     }
@@ -350,6 +365,7 @@ impl LanSyncManager {
     }
 
     pub fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut sg) = self.shutdown_tx.write() {
             if let Some(tx) = sg.take() {
                 let _ = tx.send(true);
@@ -893,6 +909,46 @@ async fn backfill_pulled_extras(
     (lrc_inc, cov_inc)
 }
 
+fn existing_file_matches_manifest_item(dest: &std::path::Path, item: &LanTrackManifestItem) -> bool {
+    let Ok(tagged) = Probe::open(dest).and_then(|p| p.read()) else {
+        // Synthetic stub or unreadable container: allow backfill unless file is real-sized and wildly mismatched
+        if item.size_bytes >= 10_000 {
+            if let Ok(meta) = std::fs::metadata(dest) {
+                let len = meta.len();
+                if len >= 10_000 && len.abs_diff(item.size_bytes) > (item.size_bytes / 2).max(1_000_000) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    let dur = tagged.properties().duration().as_secs();
+    if item.duration_seconds > 0 && dur > 0 && dur.abs_diff(item.duration_seconds) > 6 {
+        return false;
+    }
+    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+        let local_title = tag.title().map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let remote_title = item.title.trim().to_lowercase();
+        if !local_title.is_empty() && !remote_title.is_empty()
+            && local_title != remote_title
+            && !local_title.contains(&remote_title)
+            && !remote_title.contains(&local_title)
+        {
+            return false;
+        }
+        let local_artist = tag.artist().map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let remote_artist = item.artist.trim().to_lowercase();
+        if !local_artist.is_empty() && !remote_artist.is_empty()
+            && local_artist != remote_artist
+            && !local_artist.contains(&remote_artist)
+            && !remote_artist.contains(&local_artist)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(dead_code)]
 pub async fn pull_tracks_from_phone_lan(
     base_url: &str,
@@ -974,9 +1030,20 @@ pub async fn pull_tracks_from_phone_lan_selective(
         if exists_by_legacy || seen_names.contains(&dedup_key) || dest.is_file() {
             skipped_existing += 1;
             if dest.is_file() {
-                let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &dest).await;
-                lyrics_downloaded += li;
-                covers_imported += ci;
+                let can_backfill = if smart_folders {
+                    true
+                } else {
+                    let dest_chk = dest.clone();
+                    let item_chk = item.clone();
+                    tokio::task::spawn_blocking(move || existing_file_matches_manifest_item(&dest_chk, &item_chk))
+                        .await
+                        .unwrap_or(false)
+                };
+                if can_backfill {
+                    let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &dest).await;
+                    lyrics_downloaded += li;
+                    covers_imported += ci;
+                }
             }
             continue;
         }

@@ -519,7 +519,12 @@ pub fn parse_ytmusic_search_payload(raw_json: &str, limit: usize) -> Vec<SearchR
             let d = parse_duration_text(part);
             if d > 0 && dur_sec == 0 {
                 dur_sec = d;
-            } else if artist.is_empty() && !part.eq_ignore_ascii_case("song") && !part.eq_ignore_ascii_case("трек") {
+            } else if artist.is_empty()
+                && !matches!(
+                    part.trim().to_lowercase().as_str(),
+                    "song" | "трек" | "песня" | "video" | "видео" | "сингл" | "single" | "эпизод" | "episode"
+                )
+            {
                 artist = part.to_string();
             }
         }
@@ -801,10 +806,13 @@ pub async fn search_ytmusic(
     let mut cmd = tokio::process::Command::new(&bin);
     configure_hidden_tokio_command(&mut cmd);
     cmd.args(&args);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output())
-        .await
-        .map_err(|_| "Таймаут поиска yt-dlp".to_string())?
-        .map_err(|e| e.to_string())?;
+    let out = crate::runtime_bundle::run_command_with_timeout(
+        &mut cmd,
+        25,
+        "Таймаут поиска yt-dlp",
+        "",
+    )
+    .await?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if !err.is_empty() {
@@ -855,10 +863,26 @@ pub fn extract_youtube_video_id(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    let low_trimmed = trimmed.to_ascii_lowercase();
+    if ["sc_", "cat_", "sp_", "lib_", "m3u_"]
+        .iter()
+        .any(|pfx| low_trimmed.starts_with(pfx))
+    {
+        return None;
+    }
     if trimmed.len() == 11 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Some(trimmed.to_string());
     }
     if let Ok(parsed) = url::Url::parse(trimmed) {
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let is_yt_host = host == "youtu.be"
+            || host == "youtube.com"
+            || host.ends_with(".youtube.com")
+            || host == "youtube-nocookie.com"
+            || host.ends_with(".youtube-nocookie.com");
+        if !is_yt_host {
+            return None;
+        }
         for (k, v) in parsed.query_pairs() {
             if k == "v" && v.len() == 11 {
                 return Some(v.to_string());
@@ -866,7 +890,7 @@ pub fn extract_youtube_video_id(raw: &str) -> Option<String> {
         }
         if let Some(segs) = parsed.path_segments() {
             let parts: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
-            if parts.len() == 1 && parsed.host_str().unwrap_or("").contains("youtu.be") && parts[0].len() == 11 {
+            if parts.len() == 1 && host == "youtu.be" && parts[0].len() == 11 {
                 return Some(parts[0].to_string());
             }
             if parts.len() >= 2 && matches!(parts[0], "shorts" | "embed" | "live") && parts[1].len() == 11 {
@@ -1137,7 +1161,17 @@ fn extract_http_headers(obj: &Value, fallback: &HashMap<String, String>) -> Hash
         for (k, v) in hdrs {
             let kl = k.trim().to_ascii_lowercase();
             if !kl.is_empty()
-                && !matches!(kl.as_str(), "host" | "connection" | "range" | "content-length")
+                && !matches!(
+                    kl.as_str(),
+                    "host"
+                        | "connection"
+                        | "range"
+                        | "content-length"
+                        | "accept-encoding"
+                        | "transfer-encoding"
+                        | "te"
+                        | "keep-alive"
+                )
             {
                 if let Some(vs) = v.as_str() {
                     if !vs.trim().is_empty() {
@@ -1293,10 +1327,13 @@ pub async fn resolve_online_streams_with_options(
         let mut cmd = tokio::process::Command::new(&bin);
         configure_hidden_tokio_command(&mut cmd);
         cmd.args(&args);
-        let out = tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output())
-            .await
-            .map_err(|_| "Таймаут получения потока".to_string())?
-            .map_err(|e| format!("Ошибка yt-dlp: {e}"))?;
+        let out = crate::runtime_bundle::run_command_with_timeout(
+            &mut cmd,
+            25,
+            "Таймаут получения потока",
+            "Ошибка yt-dlp: ",
+        )
+        .await?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if attempt == 0 && should_retry_youtube_fallback_client(url, po_token, &err) {

@@ -30,6 +30,8 @@ import com.pontropy.ytplayer.data.MetadataJsonParser
 import com.pontropy.ytplayer.data.SubtitleCue
 import com.pontropy.ytplayer.data.SubtitleParser
 import com.pontropy.ytplayer.widget.MusicPlayerWidgetProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +42,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -167,7 +171,10 @@ class PlayerController(
 
     private var statTrackedEntry: MediaEntry? = null
     private var statAccumulatedMs: Long = 0L
+    private var statSessionTotalMs: Long = 0L
     private var statPlayCounted: Boolean = false
+    private val queueOpMutex = Mutex()
+    private var playGeneration: Long = 0L
 
     private var boundAudioSessionId: Int = 0
     private var equalizer: Equalizer? = null
@@ -194,7 +201,9 @@ class PlayerController(
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             flushPlayStats()
-            if (sleepAfterTrack && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+            if (sleepAfterTrack &&
+                (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
+            ) {
                 mediaController?.pause()
                 sleepAfterTrack = false
                 mediaController?.let { syncStateFromPlayer(it) }
@@ -210,6 +219,7 @@ class PlayerController(
             curEntry?.let { entry ->
                 statTrackedEntry = entry
                 statAccumulatedMs = 0L
+                statSessionTotalMs = 0L
                 statPlayCounted = false
                 MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)?.let { playedPotokIds.add(it) }
                 PlaybackService.activeService?.updateAudioContentType(entry.isAudioOnly)
@@ -243,12 +253,24 @@ class PlayerController(
             }
         }
 
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (sleepAfterTrack && playbackState == Player.STATE_ENDED) {
+                sleepAfterTrack = false
+                mediaController?.pause()
+                mediaController?.let { syncStateFromPlayer(it) } ?: run {
+                    _state.value = _state.value.copy(sleepAfterTrack = false, isPlaying = false)
+                }
+            }
+        }
+
         override fun onTracksChanged(tracks: Tracks) {
             mediaController?.let { syncStateFromPlayer(it) }
         }
 
         override fun onPlayerError(error: PlaybackException) {
             flushPlayStats()
+            PlaybackService.activeService?.stopOutgoingCrossfade()
+            restoreFullVolume()
             val msg = error.localizedMessage?.takeIf { it.isNotBlank() } ?: error.errorCodeName
             lastPlayerError = msg
             _state.value = _state.value.copy(
@@ -362,14 +384,12 @@ class PlayerController(
         )
     }
 
-    private suspend fun buildMediaItem(entry: MediaEntry): MediaItem = withContext(Dispatchers.IO) {
+    private suspend fun buildMediaItem(
+        entry: MediaEntry,
+        preferredSubPath: String? = null,
+    ): MediaItem = withContext(Dispatchers.IO) {
         val extras = Bundle().apply {
-            entry.audioStreamUrl?.takeIf { it.isNotBlank() }?.let {
-                putString(PlaybackService.EXTRA_AUDIO_STREAM_URL, it)
-            }
-            entry.streamUserAgent?.takeIf { it.isNotBlank() }?.let {
-                putString(PlaybackService.EXTRA_STREAM_USER_AGENT, it)
-            }
+            PlaybackService.putEntryStreamExtras(this, entry)
         }
         val artworkBytes: ByteArray? = runCatching {
             val thumb = entry.thumbnailUrl.orEmpty()
@@ -422,39 +442,35 @@ class PlayerController(
                 }
             }
 
-        val subFile = entry.subtitlePath?.takeIf { !entry.isRemoteStream }?.let { File(it) }
-        if (subFile != null && subFile.exists()) {
-            val mime = if (subFile.extension.equals("vtt", ignoreCase = true)) {
-                MimeTypes.TEXT_VTT
-            } else {
-                MimeTypes.APPLICATION_SUBRIP
-            }
-            val lang = Regex("""\.([a-z]{2,3})(?:\.[^.]+)?$""", RegexOption.IGNORE_CASE)
-                .find(subFile.nameWithoutExtension)?.groupValues?.getOrNull(1)?.lowercase()
-                ?: "ru"
-            val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
-                .setMimeType(mime)
-                .setLanguage(lang)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .build()
-            builder.setSubtitleConfigurations(listOf(subConfig))
+        val subConfigs = PlaybackService.buildSubtitleConfigurations(entry, preferredPath = preferredSubPath)
+        if (subConfigs.isNotEmpty()) {
+            builder.setSubtitleConfigurations(subConfigs)
         }
         builder.build()
     }
 
     fun playPlaylist(entries: List<MediaEntry>, startIndex: Int) {
+        scope.launch { awaitPlayPlaylist(entries, startIndex) }
+    }
+
+    suspend fun awaitPlayPlaylist(entries: List<MediaEntry>, startIndex: Int) {
         if (entries.isEmpty() || startIndex !in entries.indices) return
         playPlaylistJob?.cancel()
-        ensureConnected { controller ->
-            playPlaylistJob?.cancel()
-            playPlaylistJob = scope.launch {
+        val myGen = ++playGeneration
+        val controller = awaitConnectedController() ?: return
+        if (myGen != playGeneration) return
+        val job = scope.launch {
+            queueOpMutex.withLock {
+                if (myGen != playGeneration) return@withLock
                 val working = entries.toMutableList()
                 val rawStart = working[startIndex]
                 if (rawStart.isRemoteStream && rawStart.streamUrl.isNullOrBlank() && rawStart.filePath.isBlank() && streamResolver != null) {
-                    val resolved = streamResolver.invoke(rawStart) ?: return@launch
+                    val resolved = streamResolver.invoke(rawStart) ?: return@withLock
+                    if (myGen != playGeneration) return@withLock
                     working[startIndex] = resolved
                 }
                 val mediaItems = working.map { buildMediaItem(it) }
+                if (myGen != playGeneration) return@withLock
                 playlistEntries = working
                 val startEntry = working[startIndex]
                 val resumePos = if (!startEntry.isRemoteStream &&
@@ -481,12 +497,22 @@ class PlayerController(
                 ensureAudioEffectsAttached()
                 statTrackedEntry = startEntry
                 statAccumulatedMs = 0L
+                statSessionTotalMs = 0L
                 statPlayCounted = false
                 if (!startEntry.isRemoteStream && startEntry.isAudioOnly) {
                     settingsRepository?.setLastPlayedEntryId(startEntry.id)
                 }
             }
         }
+        playPlaylistJob = job
+        job.join()
+    }
+
+    private suspend fun awaitConnectedController(): MediaController? {
+        mediaController?.let { return it }
+        val deferred = CompletableDeferred<MediaController?>()
+        ensureConnected { mc -> deferred.complete(mc) }
+        return kotlinx.coroutines.withTimeoutOrNull(8_000L) { deferred.await() }
     }
 
     fun playRemoteStream(entry: MediaEntry) {
@@ -501,18 +527,19 @@ class PlayerController(
             return
         }
         scope.launch {
-            val mediaItem = buildMediaItem(entry)
-            val mc = mediaController ?: return@launch
-            if (mc.mediaItemCount == 0 || playlistEntries.isEmpty()) {
-                playPlaylist(listOf(entry), 0)
-                return@launch
+            queueOpMutex.withLock {
+                val mediaItem = buildMediaItem(entry)
+                val mc = mediaController
+                if (mc == null || mc.mediaItemCount == 0 || playlistEntries.isEmpty()) {
+                    return@withLock
+                }
+                val maxCount = minOf(playlistEntries.size, mc.mediaItemCount)
+                val curIdx = mc.currentMediaItemIndex.takeIf { it in 0 until maxCount } ?: 0
+                val insertIdx = (curIdx + 1).coerceIn(0, maxCount)
+                playlistEntries.add(insertIdx, entry)
+                mc.addMediaItem(insertIdx, mediaItem)
+                syncStateFromPlayer(mc)
             }
-            val maxCount = minOf(playlistEntries.size, mc.mediaItemCount)
-            val curIdx = mc.currentMediaItemIndex.takeIf { it in 0 until maxCount } ?: 0
-            val insertIdx = (curIdx + 1).coerceIn(0, maxCount)
-            playlistEntries.add(insertIdx, entry)
-            mc.addMediaItem(insertIdx, mediaItem)
-            syncStateFromPlayer(mc)
         }
     }
 
@@ -523,15 +550,16 @@ class PlayerController(
             return
         }
         scope.launch {
-            val mediaItem = buildMediaItem(entry)
-            val mc = mediaController ?: return@launch
-            if (mc.mediaItemCount == 0 || playlistEntries.isEmpty()) {
-                playPlaylist(listOf(entry), 0)
-                return@launch
+            queueOpMutex.withLock {
+                val mediaItem = buildMediaItem(entry)
+                val mc = mediaController
+                if (mc == null || mc.mediaItemCount == 0 || playlistEntries.isEmpty()) {
+                    return@withLock
+                }
+                playlistEntries.add(entry)
+                mc.addMediaItem(mediaItem)
+                syncStateFromPlayer(mc)
             }
-            playlistEntries.add(entry)
-            mc.addMediaItem(mediaItem)
-            syncStateFromPlayer(mc)
         }
     }
 
@@ -559,33 +587,32 @@ class PlayerController(
     fun updateMovedPaths(movedMap: Map<String, String>) {
         if (movedMap.isEmpty()) return
         scope.launch {
-            val curIdx = mediaController?.currentMediaItemIndex ?: -1
-            val indicesToReplace = mutableListOf<Pair<Int, MediaEntry>>()
-            for (i in playlistEntries.indices) {
-                val old = playlistEntries[i]
-                val newPath = movedMap[old.filePath] ?: continue
-                val newFile = File(newPath)
-                val newLrc = LyricsClient.lrcSidecarForAudio(newFile).takeIf { it.isFile }?.absolutePath ?: old.lyricsPath
-                val updated = old.copy(filePath = newPath, fileName = newFile.name, lyricsPath = newLrc)
-                playlistEntries[i] = updated
-                if (statTrackedEntry?.id == old.id) {
-                    statTrackedEntry = updated
+            queueOpMutex.withLock {
+                val updates = mutableListOf<MediaEntry>()
+                for (i in playlistEntries.indices) {
+                    val old = playlistEntries[i]
+                    val newPath = movedMap[old.filePath] ?: continue
+                    val newFile = File(newPath)
+                    val newLrc = LyricsClient.lrcSidecarForAudio(newFile).takeIf { it.isFile }?.absolutePath ?: old.lyricsPath
+                    val updated = old.copy(filePath = newPath, fileName = newFile.name, lyricsPath = newLrc)
+                    playlistEntries[i] = updated
+                    if (statTrackedEntry?.id == old.id) {
+                        statTrackedEntry = updated
+                    }
+                    updates.add(updated)
                 }
-                if (i != curIdx) {
-                    indicesToReplace.add(i to updated)
-                }
-            }
-            val mc = mediaController
-            if (mc != null) {
-                for ((idx, entry) in indicesToReplace) {
-                    if (idx in playlistEntries.indices && idx < mc.mediaItemCount) {
+                val mc = mediaController
+                if (mc != null && updates.isNotEmpty()) {
+                    for (entry in updates) {
                         val built = buildMediaItem(entry)
-                        if (idx in playlistEntries.indices && idx < mc.mediaItemCount) {
-                            mc.replaceMediaItem(idx, built)
+                        val curMc = mediaController ?: break
+                        val curIdx = playlistEntries.indexOfFirst { it.id == entry.id }
+                        if (curIdx in playlistEntries.indices && curIdx < curMc.mediaItemCount && curIdx != curMc.currentMediaItemIndex) {
+                            curMc.replaceMediaItem(curIdx, built)
                         }
                     }
+                    syncStateFromPlayer(mc)
                 }
-                syncStateFromPlayer(mc)
             }
         }
     }
@@ -596,24 +623,29 @@ class PlayerController(
         val target = playlistEntries[index]
         if (target.isRemoteStream && target.streamUrl.isNullOrBlank() && streamResolver != null) {
             scope.launch {
-                val resolved = streamResolver.invoke(target)
-                val builtItem = resolved?.let { buildMediaItem(it) }
-                if (index !in playlistEntries.indices || index >= controller.mediaItemCount) return@launch
-                if (resolved != null && builtItem != null) {
-                    playlistEntries[index] = resolved
-                    controller.replaceMediaItem(index, builtItem)
+                queueOpMutex.withLock {
+                    val resolved = streamResolver.invoke(target)
+                    val builtItem = resolved?.let { buildMediaItem(it) }
+                    val curIdx = playlistEntries.indexOfFirst { it.id == target.id }
+                    if (curIdx !in playlistEntries.indices || curIdx >= controller.mediaItemCount) return@withLock
+                    if (resolved != null && builtItem != null) {
+                        playlistEntries[curIdx] = resolved
+                        controller.replaceMediaItem(curIdx, builtItem)
+                    }
+                    flushPlayStats()
+                    PlaybackService.activeService?.stopOutgoingCrossfade()
+                    PlaybackService.activeService?.updateAudioContentType((resolved ?: target).isAudioOnly)
+                    crossfadeIncomingEntryId = null
+                    restoreFullVolume()
+                    controller.seekTo(curIdx, 0L)
+                    controller.play()
+                    syncStateFromPlayer(controller)
                 }
-                flushPlayStats()
-                PlaybackService.activeService?.stopOutgoingCrossfade()
-                crossfadeIncomingEntryId = null
-                restoreFullVolume()
-                controller.seekTo(index, 0L)
-                controller.play()
-                syncStateFromPlayer(controller)
             }
         } else {
             flushPlayStats()
             PlaybackService.activeService?.stopOutgoingCrossfade()
+            PlaybackService.activeService?.updateAudioContentType(target.isAudioOnly)
             crossfadeIncomingEntryId = null
             restoreFullVolume()
             controller.seekTo(index, 0L)
@@ -663,27 +695,38 @@ class PlayerController(
     }
 
     fun launchPotokFlow(moodQuery: String = activePotokMood) {
-        activePotokMood = moodQuery.trim()
-        if (waveJob?.isActive == true) return
+        val nextMood = moodQuery.trim()
+        if (waveJob?.isActive == true) {
+            if (nextMood == activePotokMood) return
+            waveJob?.cancel()
+        }
+        activePotokMood = nextMood
         waveLoadingFlag = true
         _state.value = _state.value.copy(waveLoading = true, activePotokMood = activePotokMood)
         waveJob = scope.launch {
-            val seed = _state.value.currentEntry?.takeIf { it.isAudioOnly }
-            val fetched = runCatching {
-                when {
-                    potokFetcher != null -> potokFetcher.invoke(seed, activePotokMood, playedPotokIds.toSet())
-                    waveFetcher != null && seed != null -> waveFetcher.invoke(seed)
-                    else -> emptyList()
+            try {
+                val seed = _state.value.currentEntry?.takeIf { it.isAudioOnly }
+                val fetched = try {
+                    when {
+                        potokFetcher != null -> potokFetcher.invoke(seed, activePotokMood, playedPotokIds.toSet())
+                        waveFetcher != null && seed != null -> waveFetcher.invoke(seed)
+                        else -> emptyList()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    emptyList()
                 }
-            }.getOrDefault(emptyList())
-            waveLoadingFlag = false
-            if (fetched.isNotEmpty()) {
-                fetched.forEach { entry ->
-                    MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)?.let { playedPotokIds.add(it) }
+                if (fetched.isNotEmpty()) {
+                    fetched.forEach { entry ->
+                        MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)?.let { playedPotokIds.add(it) }
+                    }
+                    awaitPlayPlaylist(fetched, 0)
+                } else {
+                    lastPlayerError = "Не удалось подобрать треки для Потока"
                 }
-                playPlaylist(fetched, 0)
-            } else {
-                lastPlayerError = "Не удалось подобрать треки для Потока"
+            } finally {
+                waveLoadingFlag = false
                 mediaController?.let { syncStateFromPlayer(it) } ?: run {
                     _state.value = _state.value.copy(
                         waveLoading = false,
@@ -702,7 +745,7 @@ class PlayerController(
         waveLoadingFlag = true
         _state.value = _state.value.copy(waveLoading = true)
         waveJob = scope.launch {
-            val fetched = runCatching {
+            val fetched = try {
                 if (potokFetcher != null) {
                     potokFetcher.invoke(seed, activePotokMood, playedPotokIds.toSet())
                 } else if (waveFetcher != null && seed != null) {
@@ -710,31 +753,47 @@ class PlayerController(
                 } else {
                     emptyList()
                 }
-            }.getOrDefault(emptyList())
-            val existingIds = playlistEntries.map { it.id }.toMutableSet()
-            val toAdd = fetched.filter { existingIds.add(it.id) }
-            toAdd.forEach { entry ->
-                MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)?.let { playedPotokIds.add(it) }
-            }
-            val addedItems = if (toAdd.isNotEmpty()) toAdd.map { buildMediaItem(it) } else emptyList()
-            val mc = mediaController
-            if (addedItems.isNotEmpty() && mc != null) {
-                playlistEntries.addAll(toAdd)
-                mc.addMediaItems(addedItems)
-                if (autoAdvance && mc.hasNextMediaItem()) {
-                    mc.seekToNextMediaItem()
-                    mc.play()
-                }
-            }
-            waveLoadingFlag = false
-            mc?.let { syncStateFromPlayer(it) } ?: run {
+            } catch (ce: CancellationException) {
+                waveLoadingFlag = false
                 _state.value = _state.value.copy(waveLoading = false)
+                throw ce
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            val builtPairs = if (fetched.isNotEmpty()) {
+                fetched.map { it to buildMediaItem(it) }
+            } else {
+                emptyList()
+            }
+            queueOpMutex.withLock {
+                val existingIds = playlistEntries.map { it.id }.toMutableSet()
+                val toAddPairs = builtPairs.filter { existingIds.add(it.first.id) }
+                toAddPairs.forEach { (entry, _) ->
+                    MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)?.let { playedPotokIds.add(it) }
+                }
+                val mc = mediaController
+                if (toAddPairs.isNotEmpty() && mc != null) {
+                    playlistEntries.addAll(toAddPairs.map { it.first })
+                    mc.addMediaItems(toAddPairs.map { it.second })
+                    if (autoAdvance && mc.hasNextMediaItem()) {
+                        mc.seekToNextMediaItem()
+                        mc.play()
+                    }
+                }
+                waveLoadingFlag = false
+                mc?.let { syncStateFromPlayer(it) } ?: run {
+                    _state.value = _state.value.copy(waveLoading = false)
+                }
             }
         }
     }
 
-    fun saveManualLyrics(rawText: String, onDone: (Boolean, String) -> Unit) {
-        val entry = _state.value.currentEntry
+    fun saveManualLyrics(
+        rawText: String,
+        targetEntry: MediaEntry? = _state.value.currentEntry,
+        onDone: (Boolean, String) -> Unit,
+    ) {
+        val entry = targetEntry ?: _state.value.currentEntry
         if (entry == null || entry.isRemoteStream || entry.filePath.isBlank()) {
             onDone(false, "Сохранение .lrc доступно только для скачанных треков")
             return
@@ -751,9 +810,11 @@ class PlayerController(
                 val updatedEntry = entry.copy(lyricsPath = saved.absolutePath)
                 val idx = playlistEntries.indexOfFirst { it.id == entry.id }
                 if (idx >= 0) playlistEntries[idx] = updatedEntry
-                loadedSubtitleEntryId = null
-                loadSubtitlesForEntry(updatedEntry)
-                mediaController?.let { syncStateFromPlayer(it) }
+                if (_state.value.currentEntry?.id == entry.id) {
+                    loadedSubtitleEntryId = null
+                    loadSubtitlesForEntry(updatedEntry)
+                    mediaController?.let { syncStateFromPlayer(it) }
+                }
                 onDone(true, "Текст сохранён: ${saved.name}")
             }.onFailure { err ->
                 onDone(false, err.message ?: "Ошибка сохранения .lrc")
@@ -802,7 +863,24 @@ class PlayerController(
         val entry = _state.value.currentEntry ?: return
         selectedSubtitlePath = path
         subtitlesEnabled = true
-        mediaController?.let { applySubtitleVisibility(it, true) }
+        mediaController?.let { mc ->
+            applySubtitleVisibility(mc, true)
+            for (group in mc.currentTracks.groups) {
+                if (group.type == C.TRACK_TYPE_TEXT) {
+                    for (tIdx in 0 until group.length) {
+                        val fmt = group.getTrackFormat(tIdx)
+                        if (fmt.id == path || fmt.label == File(path).name) {
+                            mc.trackSelectionParameters = mc.trackSelectionParameters
+                                .buildUpon()
+                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(tIdx)))
+                                .build()
+                            break
+                        }
+                    }
+                }
+            }
+        }
         subtitleLoadJob?.cancel()
         subtitleLoadJob = scope.launch {
             val cues = withContext(Dispatchers.IO) {
@@ -930,9 +1008,8 @@ class PlayerController(
         sleepAfterTrack = false
         if (minutes == null || minutes <= 0) {
             sleepRemainingMs = null
-            mediaController?.let { syncStateFromPlayer(it) } ?: run {
-                _state.value = _state.value.copy(sleepTimerRemainingMs = null, sleepAfterTrack = false)
-            }
+            _state.value = _state.value.copy(sleepTimerRemainingMs = null, sleepAfterTrack = false)
+            mediaController?.let { syncStateFromPlayer(it) }
             return
         }
         sleepRemainingMs = minutes * 60_000L
@@ -1103,6 +1180,13 @@ class PlayerController(
 
     fun stopAndClear() {
         flushPlayStats()
+        statTrackedEntry = null
+        statAccumulatedMs = 0L
+        statSessionTotalMs = 0L
+        statPlayCounted = false
+        activePotokMood = ""
+        playGeneration++
+        playPlaylistJob?.cancel()
         PlaybackService.activeService?.stopOutgoingCrossfade()
         sleepTickerJob?.cancel()
         sleepRemainingMs = null
@@ -1152,7 +1236,8 @@ class PlayerController(
     private fun attachEffectsForSession(audioSessionId: Int) {
         if (audioSessionId == 0 || audioSessionId == boundAudioSessionId) return
         releaseAudioEffects()
-        boundAudioSessionId = audioSessionId
+        var eqOk = false
+        var loudOk = false
         runCatching {
             equalizer = Equalizer(0, audioSessionId).apply {
                 enabled = isCustomEq || eqPreset != EqPresetMode.NORMAL
@@ -1162,6 +1247,10 @@ class PlayerController(
             } else {
                 applyEqualizerPreset(eqPreset)
             }
+            eqOk = true
+        }.onFailure {
+            runCatching { equalizer?.release() }
+            equalizer = null
         }
         runCatching {
             loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
@@ -1169,7 +1258,12 @@ class PlayerController(
                 setTargetGain(gain)
                 enabled = gain > 0
             }
+            loudOk = true
+        }.onFailure {
+            runCatching { loudnessEnhancer?.release() }
+            loudnessEnhancer = null
         }
+        boundAudioSessionId = if (eqOk || loudOk) audioSessionId else 0
         mediaController?.let { syncStateFromPlayer(it) }
     }
 
@@ -1256,10 +1350,11 @@ class PlayerController(
     private fun flushPlayStats() {
         val entry = statTrackedEntry ?: return
         val secs = statAccumulatedMs / 1000L
-        if (secs <= 0L && statPlayCounted) return
-        if (secs < 4L && !statPlayCounted) return
+        val totalSecs = statSessionTotalMs / 1000L
+        val shouldCount = !statPlayCounted && totalSecs >= 8L
+        if (secs <= 0L && !shouldCount) return
+        if (!statPlayCounted && !shouldCount && secs < 4L) return
         val repo = settingsRepository ?: return
-        val shouldCount = !statPlayCounted && secs >= 8L
         if (shouldCount) statPlayCounted = true
         statAccumulatedMs %= 1000L
         val mediaKey = MetadataJsonParser.extractYouTubeVideoId(entry.sourceUrl)
@@ -1287,6 +1382,7 @@ class PlayerController(
                         val pos = controller.currentPosition.coerceAtLeast(0L)
                         _positionMs.value = pos
                         statAccumulatedMs += 120L
+                        statSessionTotalMs += 120L
                         if (statAccumulatedMs >= 10_000L) {
                             flushPlayStats()
                         }
@@ -1314,17 +1410,23 @@ class PlayerController(
                                 controller.repeatMode != Player.REPEAT_MODE_ONE &&
                                 controller.hasNextMediaItem()
                             ) {
+                                val nextEntry = playlistEntries.getOrNull(controller.nextMediaItemIndex)
                                 val fadeMs = crossfadeSecondsConfig.coerceIn(1, 8) * 1000L
                                 if (!curEntry.isRemoteStream &&
+                                    nextEntry?.isAudioOnly == true &&
                                     crossfadeTriggeredForEntryId != curEntry.id &&
                                     rem in 250L..fadeMs
                                 ) {
                                     crossfadeTriggeredForEntryId = curEntry.id
-                                    crossfadeIncomingEntryId = playlistEntries
-                                        .getOrNull(controller.nextMediaItemIndex)?.id
-                                    PlaybackService.activeService?.startOutgoingCrossfade(curEntry, pos, fadeMs)
+                                    crossfadeIncomingEntryId = nextEntry.id
+                                    PlaybackService.activeService?.startOutgoingCrossfade(
+                                        entry = curEntry,
+                                        positionMs = pos,
+                                        durationMs = fadeMs,
+                                        isMuted = isMutedFlag,
+                                    )
                                     controller.seekToNextMediaItem()
-                                } else if (curEntry.isRemoteStream) {
+                                } else if (curEntry.isRemoteStream && nextEntry?.isAudioOnly == true) {
                                     val halfMs = (fadeMs / 2L).coerceAtLeast(300L)
                                     if (rem in 60L..halfMs) {
                                         val vol = (rem.toFloat() / halfMs.toFloat()).coerceIn(0.08f, 1f)
@@ -1391,6 +1493,8 @@ class PlayerController(
         if (loadedSubtitleEntryId == entry.id) return
         loadedSubtitleEntryId = entry.id
         subtitleLoadJob?.cancel()
+        availableSubtitleFiles = emptyList()
+        selectedSubtitlePath = null
         lyricsLoading = false
         lyricsError = null
         lyricsSource = null
@@ -1405,6 +1509,8 @@ class PlayerController(
                 currentSubtitleCues = emptyList()
                 _state.value = _state.value.copy(
                     subtitleCues = emptyList(),
+                    availableSubtitleFiles = emptyList(),
+                    selectedSubtitlePath = null,
                     lyricsLoading = false,
                     lyricsError = null,
                     lyricsSource = null,
@@ -1420,10 +1526,17 @@ class PlayerController(
                         ?: runCatching {
                             val raw = lrcCandidate.readText(Charsets.UTF_8)
                             val parsed = LyricsClient.parseLrc(raw)
+                            val plainFallback = if (parsed.isEmpty()) {
+                                raw.lines().filter { it.isNotBlank() }.mapIndexed { idx, txt ->
+                                    com.pontropy.ytplayer.data.LyricLine(timeMs = idx * 3_000L, text = txt.trim())
+                                }
+                            } else {
+                                parsed
+                            }
                             com.pontropy.ytplayer.data.LyricsResult(
                                 source = "local",
                                 synced = parsed.isNotEmpty(),
-                                lines = parsed,
+                                lines = plainFallback,
                                 plainText = raw,
                                 rawLrc = if (parsed.isNotEmpty()) raw else null,
                                 lrcPath = lrcCandidate.absolutePath,
@@ -1443,6 +1556,8 @@ class PlayerController(
                     lyricsSavedToFile = res?.savedToFile ?: false
                     _state.value = _state.value.copy(
                         subtitleCues = currentSubtitleCues,
+                        availableSubtitleFiles = emptyList(),
+                        selectedSubtitlePath = null,
                         lyricsLoading = false,
                         lyricsError = null,
                         lyricsSource = lyricsSource,

@@ -441,7 +441,10 @@ fn parse_music_track_list_item(
                         .replace("Plays", "просл.")
                         .replace("прослушиваний", "просл.");
                 }
-            } else if matches!(low.as_str(), "song" | "трек" | "video" | "видео") {
+            } else if matches!(
+                low.as_str(),
+                "song" | "трек" | "песня" | "video" | "видео" | "сингл" | "single" | "эпизод" | "episode"
+            ) {
                 continue;
             } else if artist.is_empty() {
                 artist = part;

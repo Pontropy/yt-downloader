@@ -89,6 +89,7 @@ sealed interface MusicArtistUiState {
         val selectedAlbum: MusicAlbumProfile? = null,
         val isAlbumLoading: Boolean = false,
         val albumError: String? = null,
+        val standaloneAlbum: Boolean = false,
     ) : MusicArtistUiState
 
     data class Error(val summary: MusicArtistSummary, val message: String) : MusicArtistUiState

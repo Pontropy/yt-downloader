@@ -64,7 +64,7 @@ pub struct LocalMediaServer {
     file_rev_map: Arc<RwLock<HashMap<PathBuf, String>>>,
     cover_map: Arc<RwLock<BoundedCache<CoverBlob>>>,
     proxy_getter: Arc<dyn Fn() -> String + Send + Sync>,
-    cached_client: Arc<RwLock<Option<(String, reqwest::Client)>>>,
+    cached_client: Arc<RwLock<Option<(Option<String>, reqwest::Client)>>>,
 }
 
 impl LocalMediaServer {
@@ -339,27 +339,34 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
             return Ok(());
         };
 
-        let proxy = (srv.proxy_getter)();
+        let proxy_raw = (srv.proxy_getter)();
+        let eff_proxy = crate::presets::resolve_effective_proxy(&proxy_raw);
         let cached = srv
             .cached_client
             .read()
             .ok()
-            .and_then(|g| g.as_ref().filter(|(p, _)| p == &proxy).map(|(_, c)| c.clone()));
+            .and_then(|g| g.as_ref().filter(|(p, _)| p == &eff_proxy).map(|(_, c)| c.clone()));
         let client = if let Some(c) = cached {
             c
         } else {
-            let Ok(c) = build_streaming_http_client(&proxy) else {
+            let Ok(c) = build_streaming_http_client(&proxy_raw) else {
                 let _ = write_simple_resp(&mut stream, "502 Bad Gateway", "text/plain", b"").await;
                 return Ok(());
             };
             if let Ok(mut g) = srv.cached_client.write() {
-                *g = Some((proxy, c.clone()));
+                *g = Some((eff_proxy, c.clone()));
             }
             c
         };
 
         let mut hdr_map = HeaderMap::new();
         for (k, v) in &t.headers {
+            if matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "host" | "connection" | "range" | "content-length" | "accept-encoding" | "transfer-encoding" | "te" | "keep-alive"
+            ) {
+                continue;
+            }
             if let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(k.as_bytes()),
                 HeaderValue::from_str(v),

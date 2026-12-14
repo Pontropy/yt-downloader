@@ -655,9 +655,17 @@ pub fn load_config(path_override: Option<&Path>) -> (AppConfig, Option<String>) 
         );
     }
 
+    let mut parse_warn: Option<String> = None;
     let mut cfg: AppConfig = match serde_json::from_value(val.clone()) {
         Ok(c) => c,
-        Err(_) => AppConfig::default(),
+        Err(e) => {
+            parse_warn = Some(format!(
+                "Повреждены поля конфигурации в {} ({}); часть настроек сброшена по умолчанию.",
+                path.display(),
+                e
+            ));
+            AppConfig::default()
+        }
     };
 
     // Legacy single-preset migration compatibility
@@ -691,7 +699,7 @@ pub fn load_config(path_override: Option<&Path>) -> (AppConfig, Option<String>) 
         }
     }
 
-    (cfg.normalized(), None)
+    (cfg.normalized(), parse_warn)
 }
 
 pub fn save_config(cfg: &AppConfig, path_override: Option<&Path>) -> Result<PathBuf, String> {
@@ -703,7 +711,12 @@ pub fn save_config(cfg: &AppConfig, path_override: Option<&Path>) -> Result<Path
         fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку конфига: {e}"))?;
     }
     let json = serde_json::to_string_pretty(&norm).map_err(|e| e.to_string())?;
-    fs::write(&path, format!("{json}\n")).map_err(|e| format!("Ошибка записи конфига: {e}"))?;
+    let tmp_path = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&tmp_path, format!("{json}\n")).map_err(|e| format!("Ошибка записи конфига: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Ошибка сохранения конфига: {e}"));
+    }
     Ok(path)
 }
 
@@ -1056,9 +1069,20 @@ pub fn apply_profile_backup(
             }
         }
         if let Some(fnm) = fname_hint.filter(|s| !s.is_empty()) {
+            let safe_stem = crate::library::sanitize_folder_segment(
+                Path::new(fnm).file_stem().and_then(|s| s.to_str()).unwrap_or(fnm),
+                "track",
+            );
+            let fn_ext = Path::new(fnm).extension().and_then(|s| s.to_str()).unwrap_or("");
+            let sanitized_fnm = if fn_ext.is_empty() {
+                safe_stem
+            } else {
+                format!("{safe_stem}.{fn_ext}")
+            };
             if let Some(found) = library_tracks
                 .iter()
                 .find(|t| t.filename.eq_ignore_ascii_case(fnm))
+                .or_else(|| library_tracks.iter().find(|t| t.filename.eq_ignore_ascii_case(&sanitized_fnm)))
             {
                 return Some(found.path.clone());
             }

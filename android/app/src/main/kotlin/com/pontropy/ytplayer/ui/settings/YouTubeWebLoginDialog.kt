@@ -3,6 +3,7 @@ package com.pontropy.ytplayer.ui.settings
 import android.annotation.SuppressLint
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +60,14 @@ fun YouTubeWebLoginDialog(
                             cm.setAcceptThirdPartyCookies(this, true)
                             webChromeClient = WebChromeClient()
                             webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                ): Boolean {
+                                    val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                                    return scheme != "http" && scheme != "https"
+                                }
+
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
                                     val c1 = cm.getCookie("https://www.youtube.com").orEmpty()
@@ -66,7 +75,7 @@ fun YouTubeWebLoginDialog(
                                     val combined = listOf(c1, c2).filter { it.isNotBlank() }.joinToString("; ")
                                     if (combined.isNotBlank()) {
                                         capturedCookiesHeader = combined
-                                        if ("SAPISID" in combined || "SID=" in combined || "LOGIN_INFO" in combined) {
+                                        if (hasAuthenticatedYouTubeCookie(combined)) {
                                             statusText = "Сессия обнаружена! Можно нажать «Сохранить сессию»."
                                         }
                                     }
@@ -95,34 +104,45 @@ fun YouTubeWebLoginDialog(
                     val cm = CookieManager.getInstance()
                     cm.flush()
                     val domains = listOf(
-                        ".youtube.com" to "https://www.youtube.com",
-                        "music.youtube.com" to "https://music.youtube.com",
-                        ".google.com" to "https://accounts.google.com",
+                        Triple(".youtube.com", "TRUE", "https://www.youtube.com"),
+                        Triple("music.youtube.com", "FALSE", "https://music.youtube.com"),
+                        Triple(".google.com", "TRUE", "https://accounts.google.com"),
                     )
                     val expiry = (System.currentTimeMillis() / 1000L) + 86400L * 180L
                     val netscapeLines = mutableListOf("# Netscape HTTP Cookie File")
-                    domains.forEach { (dom, url) ->
+                    val allRawCookies = mutableListOf<String>()
+                    domains.forEach { (dom, includeSubdomains, url) ->
                         val raw = cm.getCookie(url).orEmpty()
+                        if (raw.isNotBlank()) allRawCookies.add(raw)
                         raw.split(';').map { it.trim() }.filter { '=' in it }.forEach { pair ->
-                            val k = pair.substringBefore('=').trim()
-                            val v = pair.substringAfter('=').trim()
+                            val k = pair.substringBefore('=').replace(Regex("[\\r\\n\\t]"), "").trim()
+                            val v = pair.substringAfter('=').replace(Regex("[\\r\\n\\t]"), "").trim()
                             if (k.isNotEmpty() && v.isNotEmpty()) {
-                                netscapeLines.add("$dom\tTRUE\t/\tTRUE\t$expiry\t$k\t$v")
+                                netscapeLines.add("$dom\t$includeSubdomains\t/\tTRUE\t$expiry\t$k\t$v")
                             }
                         }
+                    }
+                    val combinedAuthCheck = (allRawCookies + capturedCookiesHeader).joinToString("; ")
+                    if (!hasAuthenticatedYouTubeCookie(combinedAuthCheck)) {
+                        statusText = "Вход не завершён — авторизуйтесь в аккаунте Google/YouTube выше."
+                        return@Button
                     }
                     if (netscapeLines.size > 1) {
                         onCookiesCaptured(netscapeLines.joinToString("\n"))
                     } else if (capturedCookiesHeader.isNotBlank()) {
                         val fallbackLines = mutableListOf("# Netscape HTTP Cookie File")
                         capturedCookiesHeader.split(';').map { it.trim() }.filter { '=' in it }.forEach { pair ->
-                            val k = pair.substringBefore('=').trim()
-                            val v = pair.substringAfter('=').trim()
+                            val k = pair.substringBefore('=').replace(Regex("[\\r\\n\\t]"), "").trim()
+                            val v = pair.substringAfter('=').replace(Regex("[\\r\\n\\t]"), "").trim()
                             if (k.isNotEmpty() && v.isNotEmpty()) {
                                 fallbackLines.add(".youtube.com\tTRUE\t/\tTRUE\t$expiry\t$k\t$v")
                             }
                         }
-                        onCookiesCaptured(fallbackLines.joinToString("\n"))
+                        if (fallbackLines.size > 1) {
+                            onCookiesCaptured(fallbackLines.joinToString("\n"))
+                        } else {
+                            statusText = "Cookies пока пусты — завершите вход в Google/YouTube выше."
+                        }
                     } else {
                         statusText = "Cookies пока пусты — завершите вход в Google/YouTube выше."
                     }
@@ -138,4 +158,18 @@ fun YouTubeWebLoginDialog(
             }
         },
     )
+}
+
+internal fun hasAuthenticatedYouTubeCookie(rawCookieHeader: String): Boolean {
+    if (rawCookieHeader.isBlank()) return false
+    val parts = rawCookieHeader.split(';')
+    for (part in parts) {
+        val name = part.substringBefore('=', "").trim()
+        val value = part.substringAfter('=', "").trim()
+        if (value.isBlank()) continue
+        if (name in setOf("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "SID", "LOGIN_INFO")) {
+            return true
+        }
+    }
+    return false
 }

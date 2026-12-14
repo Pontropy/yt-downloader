@@ -207,12 +207,14 @@ fun LanSyncDialog(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = syncDirection == 0,
+                            enabled = !transferring && !connecting,
                             onClick = { syncDirection = 0 },
                             label = { Text("📥 С ПК") },
                             modifier = Modifier.weight(1f),
                         )
                         FilterChip(
                             selected = syncDirection == 1,
+                            enabled = !transferring && !connecting,
                             onClick = { syncDirection = 1 },
                             label = { Text("📤 На ПК (QR)") },
                             modifier = Modifier.weight(1f),
@@ -251,6 +253,13 @@ fun LanSyncDialog(
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
+                            if (serverState.altUrls.isNotEmpty()) {
+                                Text(
+                                    text = "Другие адреса: ${serverState.altUrls.joinToString(", ") { it.removePrefix("http://") }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             Text(
                                 text = "PIN-код: ${serverState.token}",
                                 style = MaterialTheme.typography.titleMedium,

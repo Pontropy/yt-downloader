@@ -13,15 +13,16 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.InputStreamReader
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -30,6 +31,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
@@ -77,6 +79,8 @@ class LanSyncServer(
     private var currentManifestJson: String = "{}"
     private val transferredCount = AtomicInteger(0)
     private val startGeneration = AtomicLong(0L)
+    private val startMutex = Mutex()
+    private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     suspend fun start(
@@ -85,8 +89,9 @@ class LanSyncServer(
         includeVideos: Boolean = false,
         onTransferUpdate: (Int) -> Unit,
     ): LanServerUiState = withContext(Dispatchers.IO) {
-        stopInternal(bumpGeneration = false)
-        val myGen = startGeneration.incrementAndGet()
+        startMutex.withLock {
+            stopInternal(bumpGeneration = false)
+            val myGen = startGeneration.incrementAndGet()
         runCatching {
             val socket = ServerSocket(0)
             if (myGen != startGeneration.get()) {
@@ -218,6 +223,7 @@ class LanSyncServer(
         }.getOrElse { err ->
             LanServerUiState(active = false, error = err.message ?: "Не удалось запустить сервер")
         }
+        }
     }
 
     fun stop() {
@@ -232,99 +238,149 @@ class LanSyncServer(
         acceptJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
+        activeClientSockets.forEach { sock ->
+            runCatching { sock.close() }
+        }
+        activeClientSockets.clear()
         currentToken = ""
         currentTrackFiles = emptyList()
         currentEntries = emptyList()
     }
 
+    private fun readBoundedHttpLine(input: BufferedInputStream, maxBytes: Int = 8_192): String? {
+        val baos = ByteArrayOutputStream(128)
+        var sawAny = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (!sawAny) null else baos.toString(Charsets.UTF_8.name())
+            }
+            sawAny = true
+            if (b == '\n'.code) break
+            if (b != '\r'.code) {
+                if (baos.size() >= maxBytes) {
+                    throw IllegalArgumentException("HTTP line exceeds $maxBytes bytes")
+                }
+                baos.write(b)
+            }
+        }
+        return baos.toString(Charsets.UTF_8.name())
+    }
+
     private fun handleClient(socket: Socket, onTrackServed: () -> Unit) {
-        socket.use { sock ->
-            sock.soTimeout = 30_000
-            val reader = BufferedReader(InputStreamReader(BufferedInputStream(sock.getInputStream()), Charsets.UTF_8))
-            val requestLine = reader.readLine() ?: return
-            val parts = requestLine.split(' ')
-            if (parts.size < 2) return
-            val method = parts[0].uppercase(Locale.US)
-            val fullTarget = parts[1]
+        activeClientSockets.add(socket)
+        try {
+            socket.use { sock ->
+                sock.soTimeout = 30_000
+                val input = BufferedInputStream(sock.getInputStream())
+                val requestLine = readBoundedHttpLine(input, 8_192) ?: return
+                val parts = requestLine.split(' ')
+                if (parts.size < 2) return
+                val method = parts[0].uppercase(Locale.US)
+                val fullTarget = parts[1]
 
-            val headers = HashMap<String, String>()
-            while (true) {
-                val h = reader.readLine() ?: break
-                if (h.isEmpty()) break
-                val colon = h.indexOf(':')
-                if (colon > 0) {
-                    headers[h.substring(0, colon).trim().lowercase(Locale.US)] = h.substring(colon + 1).trim()
-                }
-            }
-
-            val qIdx = fullTarget.indexOf('?')
-            val path = if (qIdx >= 0) fullTarget.substring(0, qIdx) else fullTarget
-            val query = if (qIdx >= 0) fullTarget.substring(qIdx + 1) else ""
-            val queryMap = query.split('&').mapNotNull { pair ->
-                val eq = pair.indexOf('=')
-                if (eq > 0) {
-                    pair.substring(0, eq) to runCatching {
-                        URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
-                    }.getOrDefault("")
-                } else null
-            }.toMap()
-
-            val out = BufferedOutputStream(sock.getOutputStream())
-            if (path == "/api/ping") {
-                writeBytesResponse(out, "200 OK", "application/json; charset=utf-8", "{\"ok\":true}".toByteArray())
-                return
-            }
-
-            val reqToken = queryMap["token"].orEmpty().ifBlank { headers["x-sync-token"].orEmpty() }
-            val tokOk = currentToken.isNotBlank() &&
-                MessageDigest.isEqual(reqToken.toByteArray(Charsets.UTF_8), currentToken.toByteArray(Charsets.UTF_8))
-            if (!tokOk) {
-                writeBytesResponse(out, "401 Unauthorized", "text/plain; charset=utf-8", "Invalid PIN".toByteArray())
-                return
-            }
-
-            when {
-                path == "/api/manifest" -> {
-                    writeBytesResponse(out, "200 OK", "application/json; charset=utf-8", currentManifestJson.toByteArray(Charsets.UTF_8))
-                }
-                path.startsWith("/api/track/") -> {
-                    val idx = path.removePrefix("/api/track/").toIntOrNull()
-                    val file = idx?.let { currentTrackFiles.getOrNull(it) }
-                    if (file == null || !file.isFile) {
-                        writeBytesResponse(out, "404 Not Found", "text/plain", "Track not found".toByteArray())
+                val headers = HashMap<String, String>()
+                var headerCount = 0
+                var headerBytes = 0
+                while (true) {
+                    val h = readBoundedHttpLine(input, 8_192) ?: break
+                    if (h.isEmpty()) break
+                    headerCount++
+                    headerBytes += h.length
+                    if (headerCount > 64 || headerBytes > 32_768) {
+                        val outErr = BufferedOutputStream(sock.getOutputStream())
+                        writeBytesResponse(
+                            outErr,
+                            "431 Request Header Fields Too Large",
+                            "text/plain",
+                            "Headers too large".toByteArray(),
+                            sendBody = method != "HEAD",
+                        )
                         return
                     }
-                    serveTrackFile(out, method, file, headers["range"], onTrackServed)
-                }
-                path.startsWith("/api/lrc/") -> {
-                    val idx = path.removePrefix("/api/lrc/").toIntOrNull()
-                    val file = idx?.let { currentTrackFiles.getOrNull(it) }
-                    val entry = idx?.let { currentEntries.getOrNull(it) }
-                    val lrcFile = entry?.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
-                        ?: file?.let { LyricsClient.lrcSidecarForAudio(it) }?.takeIf { it.isFile }
-                    if (lrcFile == null) {
-                        writeBytesResponse(out, "404 Not Found", "text/plain", "No lyrics".toByteArray())
-                    } else {
-                        writeBytesResponse(out, "200 OK", "text/plain; charset=utf-8", lrcFile.readBytes())
+                    val colon = h.indexOf(':')
+                    if (colon > 0) {
+                        headers[h.substring(0, colon).trim().lowercase(Locale.US)] = h.substring(colon + 1).trim()
                     }
                 }
-                path.startsWith("/api/cover/") -> {
-                    val idx = path.removePrefix("/api/cover/").toIntOrNull()
-                    val file = idx?.let { currentTrackFiles.getOrNull(it) }
-                    val entry = idx?.let { currentEntries.getOrNull(it) }
-                    val coverBytes = if (file != null) extractCoverBytesForEntry(entry, file) else null
-                    if (coverBytes == null) {
-                        writeBytesResponse(out, "404 Not Found", "text/plain", "No cover".toByteArray())
-                    } else {
-                        val isPng = coverBytes.size >= 4 && coverBytes[0] == 0x89.toByte() && coverBytes[1] == 0x50.toByte()
-                        val covMime = if (isPng) "image/png" else "image/jpeg"
-                        writeBytesResponse(out, "200 OK", covMime, coverBytes)
-                    }
+
+                val out = BufferedOutputStream(sock.getOutputStream())
+                if (method != "GET" && method != "HEAD") {
+                    writeBytesResponse(out, "405 Method Not Allowed", "text/plain", "Method Not Allowed".toByteArray())
+                    return
                 }
-                else -> {
-                    writeBytesResponse(out, "404 Not Found", "text/plain", "Not Found".toByteArray())
+                val sendBody = method != "HEAD"
+
+                val qIdx = fullTarget.indexOf('?')
+                val path = if (qIdx >= 0) fullTarget.substring(0, qIdx) else fullTarget
+                val query = if (qIdx >= 0) fullTarget.substring(qIdx + 1) else ""
+                val queryMap = query.split('&').mapNotNull { pair ->
+                    val eq = pair.indexOf('=')
+                    if (eq > 0) {
+                        pair.substring(0, eq) to runCatching {
+                            URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+                        }.getOrDefault("")
+                    } else null
+                }.toMap()
+
+                if (path == "/api/ping") {
+                    writeBytesResponse(out, "200 OK", "application/json; charset=utf-8", "{\"ok\":true}".toByteArray(), sendBody)
+                    return
+                }
+
+                val reqToken = queryMap["token"].orEmpty().ifBlank { headers["x-sync-token"].orEmpty() }
+                val tokOk = currentToken.isNotBlank() &&
+                    MessageDigest.isEqual(reqToken.toByteArray(Charsets.UTF_8), currentToken.toByteArray(Charsets.UTF_8))
+                if (!tokOk) {
+                    writeBytesResponse(out, "401 Unauthorized", "text/plain; charset=utf-8", "Invalid PIN".toByteArray(), sendBody)
+                    return
+                }
+
+                when {
+                    path == "/api/manifest" -> {
+                        writeBytesResponse(out, "200 OK", "application/json; charset=utf-8", currentManifestJson.toByteArray(Charsets.UTF_8), sendBody)
+                    }
+                    path.startsWith("/api/track/") -> {
+                        val idx = path.removePrefix("/api/track/").toIntOrNull()
+                        val file = idx?.let { currentTrackFiles.getOrNull(it) }
+                        if (file == null || !file.isFile) {
+                            writeBytesResponse(out, "404 Not Found", "text/plain", "Track not found".toByteArray(), sendBody)
+                            return
+                        }
+                        serveTrackFile(out, method, file, headers["range"], onTrackServed)
+                    }
+                    path.startsWith("/api/lrc/") -> {
+                        val idx = path.removePrefix("/api/lrc/").toIntOrNull()
+                        val file = idx?.let { currentTrackFiles.getOrNull(it) }
+                        val entry = idx?.let { currentEntries.getOrNull(it) }
+                        val lrcFile = entry?.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                            ?: file?.let { LyricsClient.lrcSidecarForAudio(it) }?.takeIf { it.isFile }
+                        if (lrcFile == null) {
+                            writeBytesResponse(out, "404 Not Found", "text/plain", "No lyrics".toByteArray(), sendBody)
+                        } else {
+                            writeBytesResponse(out, "200 OK", "text/plain; charset=utf-8", lrcFile.readBytes(), sendBody)
+                        }
+                    }
+                    path.startsWith("/api/cover/") -> {
+                        val idx = path.removePrefix("/api/cover/").toIntOrNull()
+                        val file = idx?.let { currentTrackFiles.getOrNull(it) }
+                        val entry = idx?.let { currentEntries.getOrNull(it) }
+                        val coverBytes = if (file != null) extractCoverBytesForEntry(entry, file) else null
+                        if (coverBytes == null) {
+                            writeBytesResponse(out, "404 Not Found", "text/plain", "No cover".toByteArray(), sendBody)
+                        } else {
+                            val isPng = coverBytes.size >= 4 && coverBytes[0] == 0x89.toByte() && coverBytes[1] == 0x50.toByte()
+                            val covMime = if (isPng) "image/png" else "image/jpeg"
+                            writeBytesResponse(out, "200 OK", covMime, coverBytes, sendBody)
+                        }
+                    }
+                    else -> {
+                        writeBytesResponse(out, "404 Not Found", "text/plain", "Not Found".toByteArray(), sendBody)
+                    }
                 }
             }
+        } finally {
+            activeClientSockets.remove(socket)
         }
     }
 
@@ -377,10 +433,10 @@ class LanSyncServer(
         out.write(sb.toString().toByteArray(Charsets.US_ASCII))
 
         if (method == "GET" && chunkLen > 0L) {
+            var remaining = chunkLen
             FileInputStream(file).use { fis ->
                 if (start > 0L) fis.channel.position(start)
                 val buf = ByteArray(65_536)
-                var remaining = chunkLen
                 while (remaining > 0L) {
                     val want = minOf(buf.size.toLong(), remaining).toInt()
                     val n = fis.read(buf, 0, want)
@@ -389,7 +445,9 @@ class LanSyncServer(
                     remaining -= n
                 }
             }
-            onTrackServed()
+            if (remaining == 0L && (start + chunkLen >= len || chunkLen == len)) {
+                onTrackServed()
+            }
         }
         out.flush()
     }
@@ -399,6 +457,7 @@ class LanSyncServer(
         status: String,
         contentType: String,
         body: ByteArray,
+        sendBody: Boolean = true,
     ) {
         val header = "HTTP/1.1 $status\r\n" +
             "Content-Type: $contentType\r\n" +
@@ -406,7 +465,9 @@ class LanSyncServer(
             "Content-Length: ${body.size}\r\n" +
             "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
-        out.write(body)
+        if (sendBody && body.isNotEmpty()) {
+            out.write(body)
+        }
         out.flush()
     }
 
@@ -459,28 +520,37 @@ class LanSyncServer(
 
     companion object {
         fun detectLanIpv4Addresses(): List<String> {
-            val privates = mutableListOf<String>()
+            val wifiLan = mutableListOf<String>()
+            val otherPrivate = mutableListOf<String>()
+            val vpnOrCell = mutableListOf<String>()
             val others = mutableListOf<String>()
             runCatching {
                 val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
                 while (interfaces.hasMoreElements()) {
                     val iface = interfaces.nextElement()
                     if (!iface.isUp || iface.isLoopback) continue
+                    val ifName = (iface.name.orEmpty() + " " + iface.displayName.orEmpty()).lowercase(Locale.US)
+                    val isWifi = "wlan" in ifName || "wifi" in ifName || "eth" in ifName || "ap" in ifName
+                    val isTunnelOrCell = "tun" in ifName || "tap" in ifName || "ppp" in ifName || "rmnet" in ifName || "ccmni" in ifName || "wg" in ifName
                     val addrs = iface.inetAddresses
                     while (addrs.hasMoreElements()) {
                         val addr = addrs.nextElement()
                         if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                             val s = addr.hostAddress ?: continue
-                            if (s.startsWith("192.168.") || s.startsWith("10.") || s.startsWith("172.")) {
-                                if (s !in privates) privates.add(s)
-                            } else if (s !in others) {
-                                others.add(s)
+                            val isPriv = s.startsWith("192.168.") || s.startsWith("10.") || s.startsWith("172.")
+                            val target = when {
+                                isPriv && isWifi -> wifiLan
+                                isPriv && isTunnelOrCell -> vpnOrCell
+                                isPriv && s.startsWith("192.168.") -> wifiLan
+                                isPriv -> otherPrivate
+                                else -> others
                             }
+                            if (s !in target) target.add(s)
                         }
                     }
                 }
             }
-            return privates + others
+            return (wifiLan + otherPrivate + vpnOrCell + others).distinct()
         }
     }
 }

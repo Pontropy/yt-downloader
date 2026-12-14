@@ -93,7 +93,7 @@ class YTPlayerApplication : Application() {
                         durationSeconds = item.durationSeconds,
                         thumbnailUrl = item.thumbnailUrl,
                         isMusic = true,
-                        source = MediaPlatform.YOUTUBE_MUSIC,
+                        source = MediaPlatform.fromId(item.sourcePlatform),
                     )
                     downloadController.resolveSearchEntryToMediaEntry(sr) { ensureEngineReady() }
                 }.getOrNull()
@@ -134,7 +134,7 @@ class YTPlayerApplication : Application() {
         }
 
         appScope.launch(Dispatchers.IO) {
-            initializeEngines()
+            ensureEngineReady()
         }
 
         appScope.launch(Dispatchers.Default) {
@@ -224,16 +224,23 @@ class YTPlayerApplication : Application() {
     }
 
     private fun initializeEngines() {
-        try {
-            syncBundledYtDlpIfUpdated()
-            YoutubeDL.getInstance().init(this)
-            FFmpeg.getInstance().init(this)
-            _engineInitState.value = EngineInitState.Ready
-        } catch (t: Throwable) {
-            _engineInitState.value = EngineInitState.Error(
-                t.message ?: "Не удалось инициализировать yt-dlp / ffmpeg"
-            )
+        synchronized(engineProcessLock) {
+            if (_engineInitState.value is EngineInitState.Ready) return
+            try {
+                syncBundledYtDlpIfUpdated()
+                YoutubeDL.getInstance().init(this)
+                FFmpeg.getInstance().init(this)
+                _engineInitState.value = EngineInitState.Ready
+            } catch (t: Throwable) {
+                _engineInitState.value = EngineInitState.Error(
+                    t.message ?: "Не удалось инициализировать yt-dlp / ffmpeg"
+                )
+            }
         }
+    }
+
+    companion object {
+        val engineProcessLock = Any()
     }
 
     private fun syncBundledYtDlpIfUpdated() {

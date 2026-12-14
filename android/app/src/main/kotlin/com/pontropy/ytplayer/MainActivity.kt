@@ -155,8 +155,9 @@ class MainActivity : ComponentActivity() {
     private var activeVideoInFullPlayer = false
     private var pendingSnackbarMessage by mutableStateOf<Pair<Long, String>?>(null)
     private var windowFocusTick by mutableStateOf(0)
-    private var pendingCoverCallback: ((String) -> Unit)? = null
-    private var pendingExportM3uContent: String = ""
+    private var pendingCoverEntryId: String? = null
+    private var pickedCoverResult by mutableStateOf<Pair<String, String>?>(null)
+    private var pendingExportM3uPlaylistId: String? = null
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -172,11 +173,17 @@ class MainActivity : ComponentActivity() {
     private val pickCoverImageLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        val cb = pendingCoverCallback
-        pendingCoverCallback = null
-        if (uri != null && cb != null) {
+        val targetEntryId = pendingCoverEntryId
+        pendingCoverEntryId = null
+        if (uri != null && !targetEntryId.isNullOrBlank()) {
             lifecycleScope.launch(Dispatchers.IO) {
-                val dest = File(cacheDir, "picked_cover_${System.currentTimeMillis()}.jpg")
+                val mime = contentResolver.getType(uri).orEmpty().lowercase()
+                val ext = when {
+                    "png" in mime -> "png"
+                    "webp" in mime -> "webp"
+                    else -> "jpg"
+                }
+                val dest = File(cacheDir, "picked_cover_${System.currentTimeMillis()}.$ext")
                 val ok = runCatching {
                     contentResolver.openInputStream(uri)?.use { input ->
                         dest.outputStream().use { out -> input.copyTo(out) }
@@ -184,7 +191,9 @@ class MainActivity : ComponentActivity() {
                     dest.isFile && dest.length() > 256L
                 }.getOrDefault(false)
                 if (ok) {
-                    withContext(Dispatchers.Main) { cb(dest.absolutePath) }
+                    withContext(Dispatchers.Main) { pickedCoverResult = targetEntryId to dest.absolutePath }
+                } else {
+                    dest.delete()
                 }
             }
         }
@@ -193,11 +202,15 @@ class MainActivity : ComponentActivity() {
     private val exportM3uLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("audio/x-mpegurl")
     ) { uri ->
-        if (uri != null && pendingExportM3uContent.isNotBlank()) {
+        val plId = pendingExportM3uPlaylistId
+        pendingExportM3uPlaylistId = null
+        if (uri != null && !plId.isNullOrBlank()) {
+            val app = application as YTPlayerApplication
             lifecycleScope.launch(Dispatchers.IO) {
                 val res = runCatching {
+                    val content = app.libraryRepository.exportM3uPlaylist(plId)
                     contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(pendingExportM3uContent.toByteArray(Charsets.UTF_8))
+                        out.write(content.toByteArray(Charsets.UTF_8))
                     } ?: error("Ошибка записи")
                 }
                 pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
@@ -349,7 +362,12 @@ class MainActivity : ComponentActivity() {
         } else {
             registerReceiver(pipActionReceiver, IntentFilter(ACTION_PIP_CONTROL))
         }
-        handleIncomingIntent(intent)
+        if (savedInstanceState != null) {
+            pendingCoverEntryId = savedInstanceState.getString(STATE_PENDING_COVER_ENTRY_ID)
+            pendingExportM3uPlaylistId = savedInstanceState.getString(STATE_PENDING_EXPORT_M3U_ID)
+        } else {
+            handleIncomingIntent(intent)
+        }
         requestNotificationsIfNeeded()
 
         addOnPictureInPictureModeChangedListener { info ->
@@ -359,9 +377,13 @@ class MainActivity : ComponentActivity() {
         val app = application as YTPlayerApplication
 
         setContent {
-            val settings by app.settingsRepository.settingsFlow.collectAsStateWithLifecycle(
-                initialValue = AppSettings()
+            val loadedSettings by app.settingsRepository.settingsFlow.collectAsStateWithLifecycle(
+                initialValue = null
             )
+            val settings = loadedSettings ?: run {
+                YTPlayerTheme { Surface(Modifier.fillMaxSize()) {} }
+                return@setContent
+            }
             val engineState by app.engineInitState.collectAsStateWithLifecycle()
             val previewState by app.downloadController.preview.collectAsStateWithLifecycle()
             val playlistState by app.downloadController.playlistState.collectAsStateWithLifecycle()
@@ -420,9 +442,13 @@ class MainActivity : ComponentActivity() {
             }
 
             val activeSection = settings.activeSection
+            var lastSyncedSection by rememberSaveable { mutableStateOf(activeSection) }
             LaunchedEffect(activeSection) {
-                if (searchSource.section != activeSection) {
-                    searchSource = SearchSource.defaultFor(activeSection)
+                if (activeSection != lastSyncedSection) {
+                    lastSyncedSection = activeSection
+                    if (searchSource.section != activeSection) {
+                        searchSource = SearchSource.defaultFor(activeSection)
+                    }
                 }
             }
             LaunchedEffect(searchInteractionSource) {
@@ -445,12 +471,14 @@ class MainActivity : ComponentActivity() {
                 val errState = streamResolveState as? StreamResolveState.Error ?: return@LaunchedEffect
                 snackbarHostState.showSnackbar("Ошибка потока: ${errState.message}")
             }
-            LaunchedEffect(pendingOpenPotokPlayer, playerState.waveLoading, playerState.currentEntry?.id) {
+            LaunchedEffect(pendingOpenPotokPlayer, playerState.waveLoading, playerState.currentEntry?.id, playerState.playerError) {
                 if (pendingOpenPotokPlayer && !playerState.waveLoading) {
                     if (playerState.currentEntry != null) {
                         isFullPlayerOpen = true
+                        pendingOpenPotokPlayer = false
+                    } else if (playerState.playerError != null) {
+                        pendingOpenPotokPlayer = false
                     }
-                    pendingOpenPotokPlayer = false
                 }
             }
             LaunchedEffect(enqueueNotice) {
@@ -513,8 +541,12 @@ class MainActivity : ComponentActivity() {
                 pendingSharedUrl = null
                 val targetSection = if (UrlValidator.isMusicSectionUrl(shared)) AppSection.MUSIC else AppSection.VIDEO
                 app.settingsRepository.setActiveSection(targetSection)
-                app.downloadController.fetchPreview(shared) { app.ensureEngineReady() }
                 app.downloadController.clearPlaylistState()
+                if (!UrlValidator.isPurePlaylistUrl(shared)) {
+                    app.downloadController.fetchPreview(shared) { app.ensureEngineReady() }
+                } else {
+                    app.downloadController.clearPreview()
+                }
                 pickerUrls = listOf(shared)
             }
 
@@ -727,9 +759,15 @@ class MainActivity : ComponentActivity() {
                                                 onClick = {
                                                     lastPromptedClipboardUrl = clipUrl
                                                     clipboardPromptUrl = null
+                                                    isFullPlayerOpen = false
                                                     urlInput = clipUrl
                                                     currentTab = AppTab.DOWNLOAD
-                                                    app.downloadController.fetchPreview(clipUrl) { app.ensureEngineReady() }
+                                                    app.downloadController.clearPlaylistState()
+                                                    if (!UrlValidator.isPurePlaylistUrl(clipUrl)) {
+                                                        app.downloadController.fetchPreview(clipUrl) { app.ensureEngineReady() }
+                                                    } else {
+                                                        app.downloadController.clearPreview()
+                                                    }
                                                     pickerUrls = listOf(clipUrl)
                                                 },
                                             ) {
@@ -959,6 +997,7 @@ class MainActivity : ComponentActivity() {
                                                     urlInput = item.url
                                                     currentTab = AppTab.DOWNLOAD
                                                 },
+                                                onClearSearch = { app.downloadController.clearSearch() },
                                                 onLaunchPotok = { mood ->
                                                     pendingOpenPotokPlayer = true
                                                     app.playerController.launchPotokFlow(mood)
@@ -1030,9 +1069,27 @@ class MainActivity : ComponentActivity() {
                                                         )
                                                     }
                                                 },
-                                                onPickCoverImage = { cb ->
-                                                    pendingCoverCallback = cb
+                                                onPickCoverForEntry = { entryId ->
+                                                    pendingCoverEntryId = entryId
                                                     pickCoverImageLauncher.launch(arrayOf("image/*"))
+                                                },
+                                                pickedCoverEvent = pickedCoverResult,
+                                                onConsumePickedCover = { pickedCoverResult = null },
+                                                onRemoveOnlineBookmarkFromPlaylist = { plId, bm ->
+                                                    val sr = SearchResultEntry(
+                                                        id = bm.id,
+                                                        url = bm.url,
+                                                        title = bm.title,
+                                                        artist = bm.artist,
+                                                        album = bm.album,
+                                                        durationSeconds = bm.durationSeconds,
+                                                        thumbnailUrl = bm.thumbnailUrl,
+                                                        isMusic = true,
+                                                        source = MediaPlatform.fromId(bm.platform),
+                                                    )
+                                                    scope.launch {
+                                                        app.settingsRepository.toggleOnlineBookmarkInPlaylist(sr, plId)
+                                                    }
                                                 },
                                                 onOpenEqualizer = { isEqDialogOpen = true },
                                                 onShareEntry = { entry -> shareMediaEntry(app, entry) },
@@ -1058,7 +1115,7 @@ class MainActivity : ComponentActivity() {
                                                     scope.launch { app.libraryRepository.reorderPlaylistEntry(plId, fromIdx, toIdx) }
                                                 },
                                                 onExportPlaylistM3u = { plId ->
-                                                    pendingExportM3uContent = app.libraryRepository.exportM3uPlaylist(plId)
+                                                    pendingExportM3uPlaylistId = plId
                                                     exportM3uLauncher.launch("playlist.m3u8")
                                                 },
                                                 onImportPlaylistM3u = {
@@ -1512,7 +1569,20 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    if (isFullPlayerOpen && playerState.currentEntry != null) {
+                    if (isInPipState && playerState.currentEntry == null) {
+                        Surface(
+                            modifier = Modifier.fillMaxSize(),
+                            color = MaterialTheme.colorScheme.surface,
+                        ) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "Воспроизведение остановлено",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    } else if ((isFullPlayerOpen || isInPipState) && playerState.currentEntry != null) {
                         FullPlayerOverlay(
                             state = playerState,
                             positionMsFlow = app.playerController.positionMsFlow,
@@ -1658,6 +1728,12 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingCoverEntryId?.let { outState.putString(STATE_PENDING_COVER_ENTRY_ID, it) }
+        pendingExportM3uPlaylistId?.let { outState.putString(STATE_PENDING_EXPORT_M3U_ID, it) }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -1739,6 +1815,8 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_FULL_PLAYER = "com.pontropy.ytplayer.OPEN_FULL_PLAYER"
+        private const val STATE_PENDING_COVER_ENTRY_ID = "pending_cover_entry_id"
+        private const val STATE_PENDING_EXPORT_M3U_ID = "pending_export_m3u_id"
         private const val ACTION_PIP_CONTROL = "com.pontropy.ytplayer.PIP_CONTROL"
         private const val EXTRA_PIP_CONTROL_CODE = "pip_code"
         private const val PIP_CONTROL_RW = 1

@@ -295,16 +295,21 @@ object ProfileBackupManager {
         }
 
         var playlistsAdded = 0
-        val existingPls = libraryRepository.playlists.value
+        val existingPls = libraryRepository.playlists.value.toMutableList()
         for (pl in backup.playlists) {
+            val plName = pl.name.trim()
+            if (plName.isEmpty()) continue
             val matchedIds = pl.trackFilenames.mapNotNull { fname ->
                 val stem = File(fname).nameWithoutExtension.lowercase(Locale.ROOT)
                 (byFileName[fname.lowercase(Locale.ROOT)] ?: byStem[stem] ?: byTitle[stem])?.id
             }.distinct()
-            var targetPl = existingPls.firstOrNull { it.name.equals(pl.name, ignoreCase = true) }
-            if (targetPl == null) {
-                targetPl = libraryRepository.createPlaylist(pl.name)
-                if (targetPl != null) playlistsAdded++
+            var targetPl = existingPls.firstOrNull { it.name.equals(plName, ignoreCase = true) }
+            if (targetPl == null && matchedIds.isNotEmpty()) {
+                targetPl = libraryRepository.createPlaylist(plName)
+                if (targetPl != null) {
+                    existingPls.add(targetPl)
+                    playlistsAdded++
+                }
             }
             if (targetPl != null) {
                 for (eid in matchedIds) {
