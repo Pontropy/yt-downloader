@@ -73,6 +73,7 @@ import com.pontropy.ytplayer.data.SubscriptionCheckSummary
 import com.pontropy.ytplayer.ui.formatFileSize
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import java.io.File
 
 @kotlin.OptIn(ExperimentalLayoutApi::class)
@@ -299,7 +300,7 @@ fun SettingsTabScreen(
                     )
                     Slider(
                         value = crossfadeDraft.toFloat(),
-                        onValueChange = { crossfadeDraft = it.toInt().coerceIn(0, 8) },
+                        onValueChange = { crossfadeDraft = it.roundToInt().coerceIn(0, 8) },
                         onValueChangeFinished = { onCrossfadeChanged(crossfadeDraft) },
                         valueRange = 0f..8f,
                         steps = 7,

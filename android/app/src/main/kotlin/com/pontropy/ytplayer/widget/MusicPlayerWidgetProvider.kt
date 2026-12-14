@@ -93,8 +93,8 @@ class MusicPlayerWidgetProvider : AppWidgetProvider() {
             try {
                 val hasCurrent = app.playerController.state.value.currentEntry != null
                 if (!hasCurrent) {
-                    val resumed = resumeLastPlayedEntry(app)
-                    if (!resumed) {
+                    val resumed = resumeLastPlayedEntry(app, action)
+                    if (!resumed && android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
                         withContext(Dispatchers.Main) { launchApp(context) }
                     }
                     return@launch
@@ -112,13 +112,19 @@ class MusicPlayerWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    private suspend fun resumeLastPlayedEntry(app: YTPlayerApplication): Boolean {
+    private suspend fun resumeLastPlayedEntry(app: YTPlayerApplication, action: String): Boolean {
         val entries = app.libraryRepository.entries.value.filter { it.isAudioOnly }
         if (entries.isEmpty()) return false
         val lastId = runCatching {
             app.settingsRepository.settingsFlow.first().lastPlayedEntryId
         }.getOrNull()
-        val idx = lastId?.let { id -> entries.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+        val curIdx = lastId?.let { id -> entries.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+        val idx = when {
+            curIdx == null -> 0
+            action == ACTION_NEXT -> (curIdx + 1) % entries.size
+            action == ACTION_PREV -> (curIdx - 1 + entries.size) % entries.size
+            else -> curIdx
+        }
         withContext(Dispatchers.Main) {
             app.playerController.playPlaylist(entries, idx)
         }
@@ -180,7 +186,23 @@ class MusicPlayerWidgetProvider : AppWidgetProvider() {
             )
         }
 
+        @Volatile
+        private var cachedCoverSig: String? = null
+        @Volatile
+        private var cachedCoverBmp: Bitmap? = null
+
         private fun loadCoverBitmap(thumbnailUrl: String?, filePath: String?): Bitmap? {
+            val sig = "${thumbnailUrl.orEmpty()}|${filePath.orEmpty()}"
+            if (sig.isNotBlank() && sig == cachedCoverSig) {
+                return cachedCoverBmp
+            }
+            val loaded = decodeCoverBitmapUncached(thumbnailUrl, filePath)
+            cachedCoverSig = sig
+            cachedCoverBmp = loaded
+            return loaded
+        }
+
+        private fun decodeCoverBitmapUncached(thumbnailUrl: String?, filePath: String?): Bitmap? {
             if (!thumbnailUrl.isNullOrBlank() && thumbnailUrl.startsWith("file://", ignoreCase = true)) {
                 val path = runCatching { Uri.parse(thumbnailUrl).path }.getOrNull()
                 if (!path.isNullOrBlank() && File(path).isFile) {

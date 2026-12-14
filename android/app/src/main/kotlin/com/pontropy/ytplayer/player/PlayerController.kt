@@ -556,6 +556,40 @@ class PlayerController(
         syncStateFromPlayer(controller)
     }
 
+    fun updateMovedPaths(movedMap: Map<String, String>) {
+        if (movedMap.isEmpty()) return
+        scope.launch {
+            val curIdx = mediaController?.currentMediaItemIndex ?: -1
+            val indicesToReplace = mutableListOf<Pair<Int, MediaEntry>>()
+            for (i in playlistEntries.indices) {
+                val old = playlistEntries[i]
+                val newPath = movedMap[old.filePath] ?: continue
+                val newFile = File(newPath)
+                val newLrc = LyricsClient.lrcSidecarForAudio(newFile).takeIf { it.isFile }?.absolutePath ?: old.lyricsPath
+                val updated = old.copy(filePath = newPath, fileName = newFile.name, lyricsPath = newLrc)
+                playlistEntries[i] = updated
+                if (statTrackedEntry?.id == old.id) {
+                    statTrackedEntry = updated
+                }
+                if (i != curIdx) {
+                    indicesToReplace.add(i to updated)
+                }
+            }
+            val mc = mediaController
+            if (mc != null) {
+                for ((idx, entry) in indicesToReplace) {
+                    if (idx in playlistEntries.indices && idx < mc.mediaItemCount) {
+                        val built = buildMediaItem(entry)
+                        if (idx in playlistEntries.indices && idx < mc.mediaItemCount) {
+                            mc.replaceMediaItem(idx, built)
+                        }
+                    }
+                }
+                syncStateFromPlayer(mc)
+            }
+        }
+    }
+
     fun playQueueItemAt(index: Int) {
         val controller = mediaController ?: return
         if (index !in playlistEntries.indices) return

@@ -14,6 +14,7 @@ import android.graphics.drawable.Icon as AndroidIcon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Rational
 import android.view.Display
 import androidx.activity.ComponentActivity
@@ -34,13 +35,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Clear
@@ -59,7 +64,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.foundation.clickable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -94,6 +98,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.pontropy.ytplayer.data.AppSection
@@ -111,6 +116,7 @@ import com.pontropy.ytplayer.data.ProfileBackupManager
 import com.pontropy.ytplayer.data.QueueItemStatus
 import com.pontropy.ytplayer.data.SearchResultEntry
 import com.pontropy.ytplayer.data.SearchSource
+import com.pontropy.ytplayer.data.StreamResolveState
 import com.pontropy.ytplayer.data.UrlValidator
 import com.pontropy.ytplayer.data.YoutubeApiClient
 import com.pontropy.ytplayer.ui.download.DownloadPickerSheet
@@ -386,6 +392,7 @@ class MainActivity : ComponentActivity() {
             val focusManager = LocalFocusManager.current
             val keyboardController = LocalSoftwareKeyboardController.current
             var isFullPlayerOpen by rememberSaveable { mutableStateOf(false) }
+            var pendingOpenPotokPlayer by rememberSaveable { mutableStateOf(false) }
             var isEqDialogOpen by rememberSaveable { mutableStateOf(false) }
             var isLanSyncDialogOpen by remember { mutableStateOf(false) }
             var isYouTubeLoginOpen by remember { mutableStateOf(false) }
@@ -433,6 +440,18 @@ class MainActivity : ComponentActivity() {
                 val err = playerState.playerError ?: return@LaunchedEffect
                 snackbarHostState.showSnackbar("Ошибка воспроизведения: $err")
                 app.playerController.clearPlayerError()
+            }
+            LaunchedEffect(streamResolveState) {
+                val errState = streamResolveState as? StreamResolveState.Error ?: return@LaunchedEffect
+                snackbarHostState.showSnackbar("Ошибка потока: ${errState.message}")
+            }
+            LaunchedEffect(pendingOpenPotokPlayer, playerState.waveLoading, playerState.currentEntry?.id) {
+                if (pendingOpenPotokPlayer && !playerState.waveLoading) {
+                    if (playerState.currentEntry != null) {
+                        isFullPlayerOpen = true
+                    }
+                    pendingOpenPotokPlayer = false
+                }
             }
             LaunchedEffect(enqueueNotice) {
                 val note = enqueueNotice ?: return@LaunchedEffect
@@ -520,7 +539,7 @@ class MainActivity : ComponentActivity() {
             // Debounced metadata preview on typing
             LaunchedEffect(urlInput) {
                 val urls = UrlValidator.parseUrls(urlInput)
-                if (urls.size == 1) {
+                if (urls.size == 1 && !UrlValidator.isPurePlaylistUrl(urls.first())) {
                     delay(500L)
                     app.downloadController.fetchPreview(urls.first()) { app.ensureEngineReady() }
                 } else {
@@ -568,7 +587,7 @@ class MainActivity : ComponentActivity() {
                         }
 
                         Scaffold(
-                            snackbarHost = { SnackbarHost(snackbarHostState) },
+                            snackbarHost = {},
                             topBar = {
                                 val appLabel = stringResource(R.string.app_name)
                                 TopAppBar(
@@ -772,7 +791,7 @@ class MainActivity : ComponentActivity() {
                                                         }
                                                     } else {
                                                         app.downloadController.clearPlaylistState()
-                                                        if (urls.size == 1) {
+                                                        if (urls.size == 1 && !UrlValidator.isPurePlaylistUrl(urls.first())) {
                                                             app.downloadController.fetchPreview(urls.first()) { app.ensureEngineReady() }
                                                         }
                                                         pickerUrls = urls
@@ -941,8 +960,8 @@ class MainActivity : ComponentActivity() {
                                                     currentTab = AppTab.DOWNLOAD
                                                 },
                                                 onLaunchPotok = { mood ->
+                                                    pendingOpenPotokPlayer = true
                                                     app.playerController.launchPotokFlow(mood)
-                                                    isFullPlayerOpen = true
                                                 },
                                                 isPotokLoading = playerState.waveLoading,
                                                 onlineBookmarks = settings.onlineBookmarks,
@@ -1105,15 +1124,11 @@ class MainActivity : ComponentActivity() {
                                                 onCheckAppUpdate = { app.checkForAppUpdates() },
                                                 onDownloadAppUpdate = { rel ->
                                                     app.downloadAppUpdate(rel) { apkFile ->
-                                                        runCatching {
-                                                            startActivity(app.appUpdateManager.createInstallIntent(apkFile))
-                                                        }
+                                                        installApkSafely(app, apkFile, isBackgroundCallback = true)
                                                     }
                                                 },
                                                 onInstallAppUpdate = { apkFile ->
-                                                    runCatching {
-                                                        startActivity(app.appUpdateManager.createInstallIntent(apkFile))
-                                                    }
+                                                    installApkSafely(app, apkFile, isBackgroundCallback = false)
                                                 },
                                                 onVideoAudioSelected = { code ->
                                                     scope.launch { app.settingsRepository.setVideoAudioCode(code) }
@@ -1200,6 +1215,7 @@ class MainActivity : ComponentActivity() {
                                                     runCatching {
                                                         app.libraryRepository.reorganizeMusicLibrary { movedMap ->
                                                             app.historyRepository.updateMovedPaths(movedMap)
+                                                            app.playerController.updateMovedPaths(movedMap)
                                                         }
                                                     }
                                                 },
@@ -1328,7 +1344,12 @@ class MainActivity : ComponentActivity() {
                             onDismissRequest = { addOnlineToPlaylistTarget = null },
                             title = { Text("Добавить в плейлист") },
                             text = {
-                                Column {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 320.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                ) {
                                     if (userPlaylists.isEmpty()) {
                                         Text("Сначала создайте плейлист во вкладке Медиатека.")
                                     } else {
@@ -1418,9 +1439,7 @@ class MainActivity : ComponentActivity() {
                                             onClick = {
                                                 autoUpdateInDialog = true
                                                 app.downloadAppUpdate(rel) { apkFile ->
-                                                    runCatching {
-                                                        startActivity(app.appUpdateManager.createInstallIntent(apkFile))
-                                                    }
+                                                    installApkSafely(app, apkFile, isBackgroundCallback = true)
                                                 }
                                             },
                                             enabled = !rel.apkUrl.isNullOrBlank(),
@@ -1477,9 +1496,7 @@ class MainActivity : ComponentActivity() {
                                     confirmButton = {
                                         Button(onClick = {
                                             autoUpdateDialogDismissed = true
-                                            runCatching {
-                                                startActivity(app.appUpdateManager.createInstallIntent(us.apkFile))
-                                            }
+                                            installApkSafely(app, us.apkFile, isBackgroundCallback = false)
                                         }) {
                                             Text("Установить")
                                         }
@@ -1516,16 +1533,55 @@ class MainActivity : ComponentActivity() {
                             },
                         )
                     }
+
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 16.dp),
+                    )
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        windowFocusTick++
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applyPreferredHighRefreshRate()
-            windowFocusTick++
+        }
+    }
+
+    private fun installApkSafely(
+        app: YTPlayerApplication,
+        apkFile: File,
+        isBackgroundCallback: Boolean,
+    ) {
+        if (isBackgroundCallback && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingSnackbarMessage = System.currentTimeMillis() to "Разрешите установку из этого источника в настройках"
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName"),
+                    ),
+                )
+            }
+            return
+        }
+        runCatching {
+            startActivity(app.appUpdateManager.createInstallIntent(apkFile))
+        }.onFailure { err ->
+            pendingSnackbarMessage = System.currentTimeMillis() to "Не удалось открыть установщик: ${err.message ?: err.javaClass.simpleName}"
         }
     }
 

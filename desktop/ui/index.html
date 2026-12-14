@@ -732,32 +732,34 @@
         <h2 class="modal-title">✎ Редактировать ID3 / обложку трека</h2>
         <button id="edit-track-close-x" class="modal-close" type="button">✕</button>
       </div>
-      <label class="field-label">Название трека</label>
-      <input id="edit-track-title" type="text" class="text-input" />
-      <label class="field-label">Исполнитель</label>
-      <input id="edit-track-artist" type="text" class="text-input" />
-      <label class="field-label">Альбом</label>
-      <input id="edit-track-album" type="text" class="text-input" />
-      <div class="two-col">
-        <div>
-          <label class="field-label">Жанр</label>
-          <input id="edit-track-genre" type="text" class="text-input" placeholder="Electronic / Phonk" />
-        </div>
+      <div class="modal-body-scroll">
+        <label class="field-label">Название трека</label>
+        <input id="edit-track-title" type="text" class="text-input" />
+        <label class="field-label">Исполнитель</label>
+        <input id="edit-track-artist" type="text" class="text-input" />
+        <label class="field-label">Альбом</label>
+        <input id="edit-track-album" type="text" class="text-input" />
         <div class="two-col">
           <div>
-            <label class="field-label">Год</label>
-            <input id="edit-track-year" type="number" min="1900" max="2099" class="text-input" placeholder="2026" />
+            <label class="field-label">Жанр</label>
+            <input id="edit-track-genre" type="text" class="text-input" placeholder="Electronic / Phonk" />
           </div>
-          <div>
-            <label class="field-label">№ трека</label>
-            <input id="edit-track-num" type="number" min="1" max="999" class="text-input" placeholder="1" />
+          <div class="two-col">
+            <div>
+              <label class="field-label">Год</label>
+              <input id="edit-track-year" type="number" min="1900" max="2099" class="text-input" placeholder="2026" />
+            </div>
+            <div>
+              <label class="field-label">№ трека</label>
+              <input id="edit-track-num" type="number" min="1" max="999" class="text-input" placeholder="1" />
+            </div>
           </div>
         </div>
-      </div>
-      <label class="field-label">Обложка (локальный файл или URL изображения)</label>
-      <div class="dir-row">
-        <input id="edit-track-cover" type="text" class="text-input" placeholder="Не менять обложку или вставьте URL / выберите файл..." />
-        <button id="btn-edit-pick-cover" class="btn btn-secondary btn-mini" type="button">🖼 Файл…</button>
+        <label class="field-label">Обложка (локальный файл или URL изображения)</label>
+        <div class="dir-row">
+          <input id="edit-track-cover" type="text" class="text-input" placeholder="Не менять обложку или вставьте URL / выберите файл..." />
+          <button id="btn-edit-pick-cover" class="btn btn-secondary btn-mini" type="button">🖼 Файл…</button>
+        </div>
       </div>
       <div class="modal-actions">
         <div class="spacer"></div>
@@ -948,48 +950,50 @@
         <h2 class="modal-title">📱 Wi-Fi Синхронизация ПК ⇄ Телефон</h2>
         <button id="lan-sync-close-x" class="modal-close" type="button">✕</button>
       </div>
-      <div class="seg-mini-switch" style="margin-bottom:10px;align-self:flex-start">
+      <div class="seg-mini-switch" style="margin-bottom:4px;align-self:flex-start">
         <button id="tab-lan-send" class="seg-mini-btn active" data-lan-tab="send" type="button">📤 Отдать на телефон (QR)</button>
         <button id="tab-lan-pull" class="seg-mini-btn" data-lan-tab="pull" type="button">📥 Забрать с телефона</button>
       </div>
-      <div id="lan-send-pane">
-        <div class="dir-row" style="margin-bottom:8px;flex-wrap:wrap">
-          <select id="lan-send-playlist" class="select-input select-mini" style="flex:1;min-width:170px">
-            <option value="">Вся музыкальная медиатека</option>
-          </select>
-          <label class="toggle-pill" style="padding:4px 10px"><input id="lan-send-videos" type="checkbox" /><span>Включать видеотеку</span></label>
-          <button id="btn-lan-apply-filter" class="btn btn-secondary btn-mini" type="button">Применить</button>
-        </div>
-        <div id="lan-sync-body" class="lan-sync-body">
-          <div class="empty-state">Подготовка локального сервера...</div>
-        </div>
-        <div class="modal-actions">
-          <button id="btn-lan-sync-refresh" class="btn btn-secondary btn-mini" type="button">⟳ Обновить статус</button>
-          <div class="spacer"></div>
-          <button id="btn-lan-sync-stop" class="btn btn-danger btn-mini" type="button">⏹ Остановить раздачу</button>
-          <button id="btn-lan-sync-close" class="btn btn-ghost" type="button">Скрыть</button>
-        </div>
-      </div>
-      <div id="lan-pull-pane" class="hidden" style="display:flex;flex-direction:column;gap:10px">
-        <div class="muted-note">Запустите «Отдать на ПК (QR)» на телефоне (Настройки → Перенос по Wi-Fi) и введите адрес/PIN (переносятся треки, обложки, .lrc и плейлисты):</div>
-        <div id="lan-saved-peers" class="quick-tags-strip hidden"></div>
-        <div class="two-col">
-          <div>
-            <label class="field-label">Адрес (IP:порт или ytdl-sync://...)</label>
-            <input id="lan-pull-target" type="text" class="text-input" placeholder="192.168.1.25:8765 или ytdl-sync://..." />
+      <div class="modal-body-scroll">
+        <div id="lan-send-pane">
+          <div class="dir-row" style="margin-bottom:8px;flex-wrap:wrap">
+            <select id="lan-send-playlist" class="select-input select-mini" style="flex:1;min-width:170px">
+              <option value="">Вся музыкальная медиатека</option>
+            </select>
+            <label class="toggle-pill" style="padding:4px 10px"><input id="lan-send-videos" type="checkbox" /><span>Включать видеотеку</span></label>
+            <button id="btn-lan-apply-filter" class="btn btn-secondary btn-mini" type="button">Применить</button>
           </div>
-          <div>
-            <label class="field-label">6-значный PIN-код</label>
-            <input id="lan-pull-pin" type="text" class="text-input" placeholder="123456" maxlength="6" />
+          <div id="lan-sync-body" class="lan-sync-body">
+            <div class="empty-state">Подготовка локального сервера...</div>
+          </div>
+          <div class="modal-actions">
+            <button id="btn-lan-sync-refresh" class="btn btn-secondary btn-mini" type="button">⟳ Обновить статус</button>
+            <div class="spacer"></div>
+            <button id="btn-lan-sync-stop" class="btn btn-danger btn-mini" type="button">⏹ Остановить раздачу</button>
+            <button id="btn-lan-sync-close" class="btn btn-ghost" type="button">Скрыть</button>
           </div>
         </div>
-        <label class="switch-row"><span>Импортировать также плейлисты, избранное, подписки и историю</span><input id="lan-pull-profile" type="checkbox" checked /></label>
-        <div id="lan-pull-status" class="probe-spotify-box hidden"></div>
-        <div id="lan-pull-checklist" class="playlist-list hidden" style="max-height:170px"></div>
-        <div class="modal-actions">
-          <button id="btn-lan-pull-probe" class="btn btn-secondary btn-mini" type="button">🔍 Проверить телефон</button>
-          <div class="spacer"></div>
-          <button id="btn-lan-pull-start" class="btn btn-primary" type="button">⬇ Загрузить треки с обложками</button>
+        <div id="lan-pull-pane" class="hidden" style="display:flex;flex-direction:column;gap:10px">
+          <div class="muted-note">Запустите «Отдать на ПК (QR)» на телефоне (Настройки → Перенос по Wi-Fi) и введите адрес/PIN (переносятся треки, обложки, .lrc и плейлисты):</div>
+          <div id="lan-saved-peers" class="quick-tags-strip hidden"></div>
+          <div class="two-col">
+            <div>
+              <label class="field-label">Адрес (IP:порт или ytdl-sync://...)</label>
+              <input id="lan-pull-target" type="text" class="text-input" placeholder="192.168.1.25:8765 или ytdl-sync://..." />
+            </div>
+            <div>
+              <label class="field-label">6-значный PIN-код</label>
+              <input id="lan-pull-pin" type="text" class="text-input" placeholder="123456" maxlength="6" />
+            </div>
+          </div>
+          <label class="switch-row"><span>Импортировать также плейлисты, избранное, подписки и историю</span><input id="lan-pull-profile" type="checkbox" checked /></label>
+          <div id="lan-pull-status" class="probe-spotify-box hidden"></div>
+          <div id="lan-pull-checklist" class="playlist-list hidden" style="max-height:170px"></div>
+          <div class="modal-actions">
+            <button id="btn-lan-pull-probe" class="btn btn-secondary btn-mini" type="button">🔍 Проверить телефон</button>
+            <div class="spacer"></div>
+            <button id="btn-lan-pull-start" class="btn btn-primary" type="button">⬇ Загрузить треки с обложками</button>
+          </div>
         </div>
       </div>
     </div>

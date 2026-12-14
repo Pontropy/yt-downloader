@@ -78,6 +78,11 @@ fun YouTubeWebLoginDialog(
                     onRelease = { webView ->
                         runCatching {
                             webView.stopLoading()
+                            webView.webChromeClient = null
+                            webView.webViewClient = WebViewClient()
+                            webView.loadUrl("about:blank")
+                            (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+                            webView.removeAllViews()
                             webView.destroy()
                         }
                     },

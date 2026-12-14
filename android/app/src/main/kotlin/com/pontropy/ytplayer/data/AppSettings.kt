@@ -734,6 +734,34 @@ class AppSettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun mergePlayStats(imported: List<PlayStatEntry>) {
+        if (imported.isEmpty()) return
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.PLAY_STATS]?.let { raw ->
+                runCatching { json.decodeFromString<List<PlayStatEntry>>(raw) }.getOrNull()
+            }.orEmpty().toMutableList()
+            imported.forEach { st ->
+                if (st.mediaKey.isBlank()) return@forEach
+                val idx = current.indexOfFirst { it.mediaKey == st.mediaKey }
+                if (idx >= 0) {
+                    val old = current[idx]
+                    current[idx] = old.copy(
+                        title = old.title.ifBlank { st.title },
+                        artist = old.artist.ifBlank { st.artist },
+                        thumbnailUrl = old.thumbnailUrl ?: st.thumbnailUrl,
+                        playCount = maxOf(old.playCount, st.playCount),
+                        totalSeconds = maxOf(old.totalSeconds, st.totalSeconds),
+                        lastPlayedAtMillis = maxOf(old.lastPlayedAtMillis, st.lastPlayedAtMillis),
+                    )
+                } else {
+                    current.add(st)
+                }
+            }
+            val trimmed = current.sortedByDescending { it.lastPlayedAtMillis }.take(300)
+            prefs[Keys.PLAY_STATS] = json.encodeToString(trimmed)
+        }
+    }
+
     suspend fun clearPlayStats() {
         context.settingsDataStore.edit { it[Keys.PLAY_STATS] = json.encodeToString(emptyList<PlayStatEntry>()) }
     }

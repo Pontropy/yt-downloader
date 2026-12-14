@@ -134,7 +134,14 @@ class MediaLibraryRepository(private val context: Context) {
     fun persistCoverFile(sourceFile: File, key: String): File? {
         if (!sourceFile.isFile || sourceFile.length() < 256L) return null
         coversDir.mkdirs()
-        val safeKey = key.replace(Regex("""[^A-Za-z0-9_-]"""), "_").take(56).ifBlank { "cover_${System.currentTimeMillis()}" }
+        val digestHex = runCatching {
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(key.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+                .take(10)
+        }.getOrDefault("0000000000")
+        val safeBase = key.replace(Regex("""[^A-Za-z0-9_-]"""), "_").take(44).ifBlank { "cover" }
+        val safeKey = "${safeBase}_${digestHex}"
         val ext = sourceFile.extension.lowercase().takeIf { it in setOf("jpg", "jpeg", "png", "webp") } ?: "jpg"
         coversDir.listFiles()?.filter { it.isFile && (it.name.startsWith("${safeKey}_") || it.nameWithoutExtension == safeKey) }
             ?.forEach { if (it.absolutePath != sourceFile.absolutePath) it.delete() }

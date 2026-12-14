@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::downloader::append_net_and_runtime_args;
+use crate::downloader::{append_net_and_runtime_args, friendly_error_hint};
 use crate::presets::{build_http_client, parse_netscape_cookies_header};
 use crate::runtime_bundle::{configure_hidden_tokio_command, find_ytdlp_bin};
 
@@ -680,6 +680,9 @@ async fn post_innertube(endpoint: &str, payload: Value, proxy_setting: &str) -> 
         .send()
         .await
         .map_err(|e| format!("YouTube API error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("YouTube API HTTP {}", resp.status()));
+    }
     resp.text().await.map_err(|e| e.to_string())
 }
 
@@ -711,6 +714,9 @@ pub async fn post_ytmusic_innertube_with_cookies(
         .send()
         .await
         .map_err(|e| format!("YouTube Music API error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("YouTube Music API HTTP {}", resp.status()));
+    }
     resp.text().await.map_err(|e| e.to_string())
 }
 
@@ -771,10 +777,12 @@ pub async fn search_ytmusic(
         .send()
         .await
     {
-        if let Ok(raw) = resp.text().await {
-            let list = parse_ytmusic_search_payload(&raw, 24);
-            if !list.is_empty() {
-                return Ok(list);
+        if resp.status().is_success() {
+            if let Ok(raw) = resp.text().await {
+                let list = parse_ytmusic_search_payload(&raw, 24);
+                if !list.is_empty() {
+                    return Ok(list);
+                }
             }
         }
     }
@@ -797,6 +805,13 @@ pub async fn search_ytmusic(
         .await
         .map_err(|_| "Таймаут поиска yt-dlp".to_string())?
         .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !err.is_empty() {
+            return Err(friendly_error_hint(&err));
+        }
+        return Err("Ошибка поиска YT Music (yt-dlp).".into());
+    }
     let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     let mut results = Vec::new();
     if let Some(entries) = val.get("entries").and_then(|e| e.as_array()) {
@@ -1216,6 +1231,21 @@ pub fn parse_direct_stream_bundle(raw_json: &str, is_audio_only: bool) -> Option
     None
 }
 
+fn should_retry_youtube_fallback_client(url: &str, po_token: Option<&str>, err: &str) -> bool {
+    if po_token.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        return false;
+    }
+    let low_url = url.to_ascii_lowercase();
+    if !low_url.contains("youtube.com") && !low_url.contains("youtu.be") {
+        return false;
+    }
+    let low_err = err.to_ascii_lowercase();
+    low_err.contains("not a bot")
+        || low_err.contains("sign in to confirm")
+        || low_err.contains("needs to be reloaded")
+        || low_err.contains("http error 403")
+}
+
 pub async fn resolve_online_streams_with_options(
     url: &str,
     is_audio_only: bool,
@@ -1235,38 +1265,50 @@ pub async fn resolve_online_streams_with_options(
     } else {
         "bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[vcodec!*=av01]+bestaudio/best".to_string()
     };
-    let mut args = vec![
-        "--dump-single-json".into(),
-        "--no-playlist".into(),
-        "--no-warnings".into(),
-        "-f".into(),
-        fmt_selector,
-    ];
-    append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
-    if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
-        let formatted = if pot.contains(':') || pot.contains('+') {
-            pot.to_string()
-        } else {
-            format!("web.gvs+{pot}")
-        };
-        args.extend(["--extractor-args".into(), format!("youtube:po_token={formatted}")]);
-    }
-    args.push(url.to_string());
 
-    let mut cmd = tokio::process::Command::new(&bin);
-    configure_hidden_tokio_command(&mut cmd);
-    cmd.args(&args);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output())
-        .await
-        .map_err(|_| "Таймаут получения потока".to_string())?
-        .map_err(|e| format!("Ошибка yt-dlp: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "Не удалось получить поток".into() } else { err });
+    for attempt in 0..2 {
+        let mut args = vec![
+            "--dump-single-json".into(),
+            "--no-playlist".into(),
+            "--no-warnings".into(),
+            "-f".into(),
+            fmt_selector.clone(),
+        ];
+        append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
+        if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+            let formatted = if pot.contains(':') || pot.contains('+') {
+                pot.to_string()
+            } else {
+                format!("web.gvs+{pot}")
+            };
+            args.extend(["--extractor-args".into(), format!("youtube:po_token={formatted}")]);
+        } else if attempt == 1 {
+            args.extend([
+                "--extractor-args".into(),
+                "youtube:player_client=tv_simply,web_embedded,web".into(),
+            ]);
+        }
+        args.push(url.to_string());
+
+        let mut cmd = tokio::process::Command::new(&bin);
+        configure_hidden_tokio_command(&mut cmd);
+        cmd.args(&args);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output())
+            .await
+            .map_err(|_| "Таймаут получения потока".to_string())?
+            .map_err(|e| format!("Ошибка yt-dlp: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if attempt == 0 && should_retry_youtube_fallback_client(url, po_token, &err) {
+                continue;
+            }
+            return Err(if err.is_empty() { "Не удалось получить поток".into() } else { err });
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        return parse_direct_stream_bundle(&raw, is_audio_only)
+            .ok_or_else(|| "Не найден совместимый поток для воспроизведения.".to_string());
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    parse_direct_stream_bundle(&raw, is_audio_only)
-        .ok_or_else(|| "Не найден совместимый поток для воспроизведения.".to_string())
+    Err("Не удалось получить поток".into())
 }
 
 pub async fn resolve_online_streams(
@@ -1335,15 +1377,18 @@ pub fn extract_platform_release_version(
     release_name: &str,
     notes: &str,
 ) -> String {
-    let re = Regex::new(&format!(
-        r"(?i)\b{}\s+v?(\d+\.\d+\.\d+(?:-[0-9a-zA-Z.-]+)?)",
-        regex::escape(platform_label)
+    let esc_lbl = regex::escape(platform_label);
+    let ver_pat = r"v?(\d+\.\d+\.\d+(?:-[0-9a-zA-Z.-]+)?)";
+    let title_re = Regex::new(&format!(r"(?i)\b{esc_lbl}\s+{ver_pat}")).unwrap();
+    if let Some(cap) = title_re.captures(release_name) {
+        return format!("v{}", &cap[1]);
+    }
+    let notes_structured_re = Regex::new(&format!(
+        r"(?im)(?:^|[(\[:|•#>*\-])\s*\**\b{esc_lbl}\b(?:\s*\([^)\r\n]*\))?[:\s*\-]*{ver_pat}"
     ))
     .unwrap();
-    for text in [release_name, notes] {
-        if let Some(cap) = re.captures(text) {
-            return format!("v{}", &cap[1]);
-        }
+    if let Some(cap) = notes_structured_re.captures(notes) {
+        return format!("v{}", &cap[1]);
     }
     tag_name.to_string()
 }
@@ -1371,8 +1416,20 @@ pub async fn check_latest_github_release(
                     let assets = root.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                     let picked = assets
                         .iter()
-                        .find(|a| a.get("name").and_then(|n| n.as_str()).map(|s| s.to_ascii_lowercase().ends_with(".exe")).unwrap_or(false))
-                        .or_else(|| assets.first());
+                        .find(|a| {
+                            a.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(|s| s.eq_ignore_ascii_case("YT.Downloader.exe"))
+                                .unwrap_or(false)
+                        })
+                        .or_else(|| {
+                            assets.iter().find(|a| {
+                                a.get("name")
+                                    .and_then(|n| n.as_str())
+                                    .map(|s| s.to_ascii_lowercase().ends_with(".exe"))
+                                    .unwrap_or(false)
+                            })
+                        });
                     let eff_tag = extract_platform_release_version("Desktop", tag, &name, &notes);
                     return Ok(ReleaseUpdateInfo {
                         tag_name: eff_tag.clone(),
@@ -1426,10 +1483,20 @@ pub async fn check_latest_github_release(
         if ar.status().is_success() {
             if let Ok(assets_html) = ar.text().await {
                 let exe_re = Regex::new(r#"(?i)href="([^"]+/releases/download/[^"]+\.exe)""#).unwrap();
-                if let Some(cap) = exe_re.captures(&assets_html) {
-                    let href = cap[1].trim();
+                let mut picked_href: Option<String> = None;
+                for cap in exe_re.captures_iter(&assets_html) {
+                    let href = cap[1].trim().to_string();
+                    let is_primary = href.to_ascii_lowercase().ends_with("/yt.downloader.exe");
+                    if picked_href.is_none() || is_primary {
+                        picked_href = Some(href);
+                        if is_primary {
+                            break;
+                        }
+                    }
+                }
+                if let Some(href) = picked_href {
                     let full = if href.starts_with("http") {
-                        href.to_string()
+                        href
                     } else {
                         format!("https://github.com{href}")
                     };
@@ -1634,5 +1701,35 @@ mod tests {
             .expect("Live fetch_ytmusic_radio failed");
         println!("[LIVE WAVE] count={} first={:?}", tracks.len(), tracks.first().map(|t| (&t.title, &t.artist, &t.id)));
         assert!(!tracks.is_empty(), "Expected live YT Music Wave radio tracks, got 0");
+    }
+
+    #[test]
+    fn extract_platform_release_version_ignores_prose_mentions_in_body() {
+        let ext = extract_platform_release_version(
+            "Desktop",
+            "v1.3.2",
+            "Release v1.3.2",
+            "Fixes regression introduced in Desktop v1.3.1 when scanning FLAC.\n- Desktop: v1.3.2\n- Android: v0.7.2",
+        );
+        assert_eq!(ext, "v1.3.2");
+    }
+
+    #[test]
+    fn should_retry_youtube_fallback_client_respects_url_token_and_error() {
+        assert!(should_retry_youtube_fallback_client(
+            "https://music.youtube.com/watch?v=lYBUbBu4W08",
+            None,
+            "ERROR: [youtube] lYBUbBu4W08: Sign in to confirm you're not a bot",
+        ));
+        assert!(!should_retry_youtube_fallback_client(
+            "https://music.youtube.com/watch?v=lYBUbBu4W08",
+            Some("web.gvs+abc"),
+            "Sign in to confirm you're not a bot",
+        ));
+        assert!(!should_retry_youtube_fallback_client(
+            "https://soundcloud.com/a/b",
+            None,
+            "HTTP Error 403",
+        ));
     }
 }

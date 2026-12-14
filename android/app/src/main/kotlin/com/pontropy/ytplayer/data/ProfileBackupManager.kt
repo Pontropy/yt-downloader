@@ -275,17 +275,8 @@ object ProfileBackupManager {
         backup.savedLanPeers.forEach { peer ->
             settingsRepository.upsertSavedLanPeer(peer.ip, peer.port, peer.name)
         }
-        backup.playStats.forEach { st ->
-            if (st.mediaKey.isNotBlank()) {
-                settingsRepository.recordPlayStat(
-                    mediaKey = st.mediaKey,
-                    title = st.title,
-                    artist = st.artist,
-                    thumbnailUrl = st.thumbnailUrl,
-                    incrementPlayCount = st.playCount > 0,
-                    addSeconds = st.totalSeconds,
-                )
-            }
+        if (backup.playStats.isNotEmpty()) {
+            settingsRepository.mergePlayStats(backup.playStats)
         }
 
         val entries = libraryRepository.entries.value

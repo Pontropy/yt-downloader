@@ -434,4 +434,127 @@ class V07FeaturesTest {
         assertEquals(listOf(20, 21, 22, 23, 24), com.pontropy.ytplayer.player.paginateLibraryItems(items, 4, 5))
         assertTrue(com.pontropy.ytplayer.player.paginateLibraryItems(items, 10, 5).isEmpty())
     }
+
+    @Test
+    fun spotifyApiClientParsesArtistUrlAndUri() {
+        val fromUrl = SpotifyApiClient.parseSpotifyTarget("https://open.spotify.com/intl-ru/artist/1Xyo4u8uXC1ZmMpatF05PJ?si=abc")
+        assertNotNull(fromUrl)
+        assertEquals("artist", fromUrl?.kind)
+        assertEquals("1Xyo4u8uXC1ZmMpatF05PJ", fromUrl?.id)
+
+        val fromUri = SpotifyApiClient.parseSpotifyTarget("spotify:artist:3TVXtAsR1Inumwj472S9r4")
+        assertNotNull(fromUri)
+        assertEquals("artist", fromUri?.kind)
+        assertEquals("3TVXtAsR1Inumwj472S9r4", fromUri?.id)
+    }
+
+    @Test
+    fun versionComparatorHandlesJsonNullFieldsAndPrefersReleaseApk() {
+        val raw = """
+            {
+              "tag_name": "v1.3.2",
+              "name": null,
+              "body": null,
+              "html_url": null,
+              "assets": [
+                {
+                  "name": "app-debug.apk",
+                  "browser_download_url": "https://example.com/app-debug.apk",
+                  "size": 100
+                },
+                {
+                  "name": "YT-Downloader.apk",
+                  "browser_download_url": "https://example.com/YT-Downloader.apk",
+                  "size": 200
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = VersionComparator.parseGitHubReleaseJson(raw, currentVersion = "0.7.1")
+        assertNotNull(parsed)
+        assertEquals("v1.3.2", parsed?.tagName)
+        assertEquals("v1.3.2", parsed?.releaseName)
+        assertEquals("", parsed?.notes)
+        assertEquals("YT-Downloader.apk", parsed?.apkName)
+        assertEquals("https://example.com/YT-Downloader.apk", parsed?.apkUrl)
+        assertEquals(200L, parsed?.apkSizeBytes)
+        assertTrue(parsed?.isNewerThanCurrent == true)
+    }
+
+    @Test
+    fun metadataJsonParserSurvivesJsonNullThumbnailAndMetadataFields() {
+        val raw = """
+            {
+              "contents": [
+                {
+                  "lockupViewModel": {
+                    "contentId": "dQw4w9WgXcQ",
+                    "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                    "contentImage": null,
+                    "metadata": {
+                      "lockupMetadataViewModel": {
+                        "title": { "content": "Test Video Title" },
+                        "metadata": {
+                          "contentMetadataViewModel": {
+                            "metadataRows": [
+                              {
+                                "isSpacerRow": false,
+                                "lockupContentMetadataRowExtension": null,
+                                "metadataParts": [
+                                  {
+                                    "text": { "content": "Test Channel" },
+                                    "avatarStack": null,
+                                    "leadingIcon": null
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "videoRenderer": {
+                    "videoId": "9bZkp7q19f0",
+                    "title": { "runs": [ { "text": "Legacy Video" } ] },
+                    "thumbnail": null
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val page = MetadataJsonParser.parseYoutubeSearchPayloadJson(raw)
+        assertEquals(2, page.videos.size)
+        assertEquals("dQw4w9WgXcQ", page.videos[0].id)
+        assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", page.videos[0].thumbnailUrl)
+        assertEquals("9bZkp7q19f0", page.videos[1].id)
+        assertEquals("https://i.ytimg.com/vi/9bZkp7q19f0/hqdefault.jpg", page.videos[1].thumbnailUrl)
+    }
+
+    @Test
+    fun fallbackClientRetryAppliesOnlyForYouTubeBotErrorsWithoutPoToken() {
+        assertTrue(
+            MetadataJsonParser.shouldRetryYouTubeFallbackClient(
+                url = "https://music.youtube.com/watch?v=lYBUbBu4W08",
+                poToken = "",
+                errorMessage = "ERROR: [youtube] lYBUbBu4W08: Sign in to confirm you're not a bot.",
+            ),
+        )
+        assertFalse(
+            MetadataJsonParser.shouldRetryYouTubeFallbackClient(
+                url = "https://music.youtube.com/watch?v=lYBUbBu4W08",
+                poToken = "web.gvs+token",
+                errorMessage = "Sign in to confirm you're not a bot",
+            ),
+        )
+        assertFalse(
+            MetadataJsonParser.shouldRetryYouTubeFallbackClient(
+                url = "https://soundcloud.com/artist/track",
+                poToken = "",
+                errorMessage = "HTTP Error 403",
+            ),
+        )
+    }
 }

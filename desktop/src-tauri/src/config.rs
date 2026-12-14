@@ -1048,6 +1048,7 @@ pub fn apply_profile_backup(
         }
     }
 
+    let is_desktop_backup = backup.source_platform.eq_ignore_ascii_case("desktop");
     let resolve_track = |path_hint: Option<&str>, fname_hint: Option<&str>| -> Option<String> {
         if let Some(p) = path_hint.filter(|s| !s.is_empty()) {
             if Path::new(p).is_file() {
@@ -1062,7 +1063,11 @@ pub fn apply_profile_backup(
                 return Some(found.path.clone());
             }
         }
-        path_hint.filter(|s| !s.is_empty()).map(str::to_string)
+        if is_desktop_backup {
+            path_hint.filter(|s| !s.is_empty()).map(str::to_string)
+        } else {
+            None
+        }
     };
 
     for (idx, p) in backup.favorite_paths.iter().enumerate() {

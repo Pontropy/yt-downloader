@@ -38,22 +38,19 @@ object YoutubeApiClient {
     var cookiesFileProvider: (() -> File?)? = null
 
     @Volatile
-    private var cachedCookieSig: String = ""
-    @Volatile
-    private var cachedCookieHeader: String = "SOCS=CAI"
+    private var cachedCookiePair: Pair<String, String> = "" to "SOCS=CAI"
 
     private fun resolveCookieHeader(): String {
         val f = cookiesFileProvider?.invoke()
         if (f == null || !f.isFile) {
-            cachedCookieSig = ""
-            cachedCookieHeader = "SOCS=CAI"
+            cachedCookiePair = "" to "SOCS=CAI"
             return "SOCS=CAI"
         }
         val sig = "${f.absolutePath}|${f.lastModified()}|${f.length()}"
-        if (sig == cachedCookieSig) return cachedCookieHeader
+        val snapshot = cachedCookiePair
+        if (sig == snapshot.first) return snapshot.second
         val parsed = CookiesParser.parseNetscapeCookiesHeader(f).ifBlank { "SOCS=CAI" }
-        cachedCookieSig = sig
-        cachedCookieHeader = parsed
+        cachedCookiePair = sig to parsed
         return parsed
     }
 

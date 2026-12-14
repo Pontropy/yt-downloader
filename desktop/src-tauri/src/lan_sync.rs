@@ -631,7 +631,9 @@ async fn handle_lan_connection(
             return Ok(());
         }
         if method == "GET" && chunk_len > 0 {
-            let _ = file.seek(SeekFrom::Start(start)).await;
+            if file.seek(SeekFrom::Start(start)).await.is_err() {
+                return Ok(());
+            }
             let mut remaining = chunk_len;
             let mut buf = vec![0u8; 65_536];
             while remaining > 0 {
@@ -741,12 +743,13 @@ pub fn parse_lan_sync_target(target: &str, pin_override: Option<&str>) -> Result
 }
 
 fn build_lan_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    let mut b = reqwest::Client::builder()
         .no_proxy()
-        .connect_timeout(std::time::Duration::from_secs(6))
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("HTTP клиент LAN: {e}"))
+        .connect_timeout(std::time::Duration::from_secs(8));
+    if timeout_secs > 0 {
+        b = b.timeout(std::time::Duration::from_secs(timeout_secs));
+    }
+    b.build().map_err(|e| format!("HTTP клиент LAN: {e}"))
 }
 
 pub async fn fetch_phone_lan_manifest(
@@ -921,7 +924,8 @@ pub async fn pull_tracks_from_phone_lan_selective(
     selected_indices: Option<&HashSet<usize>>,
 ) -> Result<PhonePullResult, String> {
     std::fs::create_dir_all(music_dir).map_err(|e| format!("Ошибка создания папки музыки: {e}"))?;
-    let client = build_lan_http_client(120)?;
+    let client = build_lan_http_client(20)?;
+    let stream_client = build_lan_http_client(0)?;
     let mut downloaded_tracks = 0usize;
     let mut skipped_existing = 0usize;
     let mut lyrics_downloaded = 0usize;
@@ -983,7 +987,7 @@ pub async fn pull_tracks_from_phone_lan_selective(
             format!("/api/track/{}", item.index)
         };
         let dl_url = format!("{base_url}{dl_rel}?token={}", urlencoding::encode(token));
-        let resp = client
+        let resp = stream_client
             .get(&dl_url)
             .send()
             .await
@@ -996,16 +1000,35 @@ pub async fn pull_tracks_from_phone_lan_selective(
             .await
             .map_err(|e| format!("Не удалось создать файл {}: {e}", part.display()))?;
         let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| format!("Ошибка чтения потока трека {}: {e}", item.title))?;
-            tokio::io::AsyncWriteExt::write_all(&mut out_file, &chunk)
+        let copy_res: Result<(), String> = async {
+            while let Some(chunk_step) = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                stream.next(),
+            )
+            .await
+            .map_err(|_| format!("Таймаут загрузки трека {}", item.title))?
+            {
+                let chunk = chunk_step
+                    .map_err(|e| format!("Ошибка чтения потока трека {}: {e}", item.title))?;
+                tokio::io::AsyncWriteExt::write_all(&mut out_file, &chunk)
+                    .await
+                    .map_err(|e| format!("Ошибка записи трека {}: {e}", item.title))?;
+            }
+            tokio::io::AsyncWriteExt::flush(&mut out_file)
                 .await
-                .map_err(|e| format!("Ошибка записи трека {}: {e}", item.title))?;
+                .map_err(|e| format!("Ошибка сброса файла трека {}: {e}", item.title))
         }
-        let _ = tokio::io::AsyncWriteExt::flush(&mut out_file).await;
+        .await;
         drop(out_file);
+        if let Err(err_msg) = copy_res {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(err_msg);
+        }
         if tokio::fs::rename(&part, &dest).await.is_err() {
-            let _ = tokio::fs::copy(&part, &dest).await;
+            if let Err(e) = tokio::fs::copy(&part, &dest).await {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(format!("Не удалось сохранить файл {}: {e}", dest.display()));
+            }
             let _ = tokio::fs::remove_file(&part).await;
         }
 

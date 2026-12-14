@@ -64,6 +64,7 @@ pub struct LocalMediaServer {
     file_rev_map: Arc<RwLock<HashMap<PathBuf, String>>>,
     cover_map: Arc<RwLock<BoundedCache<CoverBlob>>>,
     proxy_getter: Arc<dyn Fn() -> String + Send + Sync>,
+    cached_client: Arc<RwLock<Option<(String, reqwest::Client)>>>,
 }
 
 impl LocalMediaServer {
@@ -86,6 +87,7 @@ impl LocalMediaServer {
             file_rev_map: Arc::new(RwLock::new(HashMap::new())),
             cover_map: Arc::new(RwLock::new(BoundedCache::new(2000))),
             proxy_getter: Arc::new(proxy_getter),
+            cached_client: Arc::new(RwLock::new(None)),
         };
 
         let loop_srv = srv.clone();
@@ -338,9 +340,22 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
         };
 
         let proxy = (srv.proxy_getter)();
-        let Ok(client) = build_streaming_http_client(&proxy) else {
-            let _ = write_simple_resp(&mut stream, "502 Bad Gateway", "text/plain", b"").await;
-            return Ok(());
+        let cached = srv
+            .cached_client
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|(p, _)| p == &proxy).map(|(_, c)| c.clone()));
+        let client = if let Some(c) = cached {
+            c
+        } else {
+            let Ok(c) = build_streaming_http_client(&proxy) else {
+                let _ = write_simple_resp(&mut stream, "502 Bad Gateway", "text/plain", b"").await;
+                return Ok(());
+            };
+            if let Ok(mut g) = srv.cached_client.write() {
+                *g = Some((proxy, c.clone()));
+            }
+            c
         };
 
         let mut hdr_map = HeaderMap::new();
@@ -363,7 +378,11 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
         } else {
             client.get(&t.url)
         };
-        let Ok(resp) = req_builder.headers(hdr_map).send().await else {
+        let Ok(Ok(resp)) = tokio::time::timeout(
+            std::time::Duration::from_secs(18),
+            req_builder.headers(hdr_map).send(),
+        )
+        .await else {
             let _ = write_simple_resp(&mut stream, "502 Bad Gateway", "text/plain", b"").await;
             return Ok(());
         };
@@ -389,7 +408,12 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
             return Ok(());
         }
         let mut byte_stream = resp.bytes_stream();
-        while let Some(chunk_res) = byte_stream.next().await {
+        while let Ok(Some(chunk_res)) = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            byte_stream.next(),
+        )
+        .await
+        {
             let Ok(chunk) = chunk_res else {
                 break;
             };

@@ -284,10 +284,27 @@ pub fn configure_hidden_tokio_command(cmd: &mut tokio::process::Command) {
     {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    cmd.kill_on_drop(true);
     cmd.stdin(std::process::Stdio::null());
     cmd.env_remove("AG_LS_PROXY");
     cmd.env("PYTHONUTF8", "1");
     cmd.env("PYTHONIOENCODING", "utf-8");
+}
+
+/// Terminates a spawned subprocess along with any child processes (e.g. ffmpeg/qjs spawned by yt-dlp).
+pub async fn kill_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(target_os = "windows")]
+    if let Some(pid) = child.id() {
+        let mut tk = tokio::process::Command::new("taskkill");
+        tk.creation_flags(0x0800_0000);
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        tk.stdin(std::process::Stdio::null());
+        tk.stdout(std::process::Stdio::null());
+        tk.stderr(std::process::Stdio::null());
+        let _ = tk.status().await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 pub async fn update_ytdlp_binary() -> Result<String, String> {

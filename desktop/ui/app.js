@@ -632,6 +632,14 @@
       } catch (_2) {}
       return;
     }
+    if (mySeq !== playReqSeq || nextIdx >= musicQueue.length) {
+      try {
+        incoming.pause();
+        incoming.removeAttribute("src");
+        incoming.load();
+      } catch (_2) {}
+      return;
+    }
 
     musicHistory.push(musicIdx);
     if (musicHistory.length > 100) musicHistory.shift();
@@ -2189,15 +2197,24 @@
         if (currentVideoKey && pvEl && pvEl.duration >= 60) {
           const curS = Math.floor(pvEl.currentTime || 0);
           const saveS = curS > 5 && curS < pvEl.duration - 10 ? curS : 0;
+          if (state?.config) {
+            state.config.video_positions = state.config.video_positions || {};
+            if (saveS > 0) state.config.video_positions[currentVideoKey] = saveS;
+            else delete state.config.video_positions[currentVideoKey];
+          }
           invoke("save_video_position", { key: currentVideoKey, seconds: saveS }).catch(() => {});
         }
         if (document.pictureInPictureElement) document.exitPictureInPicture?.().catch(() => {});
         loadedVideoSrc = "";
         currentVideoKey = "";
+        waitingDashAudio = false;
+        videoSubsCues = [];
         el("player-video").pause();
         el("player-audio").pause();
         el("player-video").removeAttribute("src");
         el("player-audio").removeAttribute("src");
+        el("player-video").load();
+        el("player-audio").load();
       }
       return;
     }
@@ -3798,6 +3815,11 @@
         lastVideoPosSavedAt = Date.now();
         const curS = Math.floor(pv.currentTime || 0);
         const saveS = curS > 5 && curS < pv.duration - 10 ? curS : 0;
+        if (state?.config) {
+          state.config.video_positions = state.config.video_positions || {};
+          if (saveS > 0) state.config.video_positions[currentVideoKey] = saveS;
+          else delete state.config.video_positions[currentVideoKey];
+        }
         invoke("save_video_position", { key: currentVideoKey, seconds: saveS }).catch(() => {});
       }
     });

@@ -512,9 +512,8 @@ fn build_client_with_timeouts(proxy_setting: &str, total_timeout_secs: Option<u6
             builder = builder.no_proxy();
         }
         Some(p) => {
-            if let Ok(px) = Proxy::all(&p) {
-                builder = builder.proxy(px);
-            }
+            let px = Proxy::all(&p).map_err(|e| format!("Некорректный прокси '{p}': {e}"))?;
+            builder = builder.proxy(px);
         }
         None => {}
     }
@@ -684,5 +683,17 @@ mod tests {
         assert!(!hdr.contains("FOO=bar"));
         assert!(!hdr.contains("SPOOF=bad"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn http_client_supports_socks5_and_rejects_malformed_proxy() {
+        assert!(
+            build_http_client("socks5://127.0.0.1:1080", 5).is_ok(),
+            "SOCKS5 proxy must be accepted by reqwest with socks feature"
+        );
+        assert!(
+            build_http_client("http://127.0.0.1:notaport", 5).is_err(),
+            "Malformed proxy URL must return error instead of falling back to direct"
+        );
     }
 }

@@ -31,6 +31,7 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 data class LanServerUiState(
@@ -75,6 +76,7 @@ class LanSyncServer(
     @Volatile
     private var currentManifestJson: String = "{}"
     private val transferredCount = AtomicInteger(0)
+    private val startGeneration = AtomicLong(0L)
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     suspend fun start(
@@ -83,9 +85,14 @@ class LanSyncServer(
         includeVideos: Boolean = false,
         onTransferUpdate: (Int) -> Unit,
     ): LanServerUiState = withContext(Dispatchers.IO) {
-        stop()
+        stopInternal(bumpGeneration = false)
+        val myGen = startGeneration.incrementAndGet()
         runCatching {
             val socket = ServerSocket(0)
+            if (myGen != startGeneration.get()) {
+                runCatching { socket.close() }
+                return@withContext LanServerUiState(active = false)
+            }
             serverSocket = socket
             val port = socket.localPort
             val ips = detectLanIpv4Addresses()
@@ -109,6 +116,10 @@ class LanSyncServer(
             val servedEntries = mutableListOf<MediaEntry>()
             val manifestItems = mutableListOf<LanTrackManifestItem>()
             allCandidateMedia.forEach { entry ->
+                if (myGen != startGeneration.get() || socket.isClosed) {
+                    runCatching { socket.close() }
+                    return@withContext LanServerUiState(active = false)
+                }
                 val f = File(entry.filePath)
                 if (!f.isFile) return@forEach
                 val trackIdx = trackFiles.size
@@ -139,6 +150,10 @@ class LanSyncServer(
                         isVideo = !entry.isAudioOnly,
                     )
                 )
+            }
+            if (myGen != startGeneration.get() || socket.isClosed) {
+                runCatching { socket.close() }
+                return@withContext LanServerUiState(active = false)
             }
             currentTrackFiles = trackFiles
             currentEntries = servedEntries
@@ -206,6 +221,13 @@ class LanSyncServer(
     }
 
     fun stop() {
+        stopInternal(bumpGeneration = true)
+    }
+
+    private fun stopInternal(bumpGeneration: Boolean) {
+        if (bumpGeneration) {
+            startGeneration.incrementAndGet()
+        }
         acceptJob?.cancel()
         acceptJob = null
         runCatching { serverSocket?.close() }
@@ -388,8 +410,21 @@ class LanSyncServer(
         out.flush()
     }
 
-    private fun hasCoverForEntry(entry: MediaEntry?, file: File): Boolean =
-        extractCoverBytesForEntry(entry, file) != null
+    private fun hasCoverForEntry(entry: MediaEntry?, file: File): Boolean {
+        val thumb = entry?.thumbnailUrl.orEmpty()
+        if (thumb.startsWith("file://", ignoreCase = true)) {
+            val f = runCatching { android.net.Uri.parse(thumb).path?.let(::File) }.getOrNull()
+            if (f != null && f.isFile && f.length() >= 256L) return true
+        }
+        val parent = file.parentFile
+        if (parent != null && parent.isDirectory) {
+            for (cand in listOf("${file.nameWithoutExtension}.jpg", "${file.nameWithoutExtension}.png")) {
+                val sf = File(parent, cand)
+                if (sf.isFile && sf.length() >= 256L) return true
+            }
+        }
+        return extractCoverBytes(file) != null
+    }
 
     private fun extractCoverBytesForEntry(entry: MediaEntry?, file: File): ByteArray? {
         extractCoverBytes(file)?.let { return it }

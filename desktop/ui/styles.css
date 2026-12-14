@@ -484,7 +484,7 @@ body::before {
 /* Persistent Music Mini-Player */
 .mini-player {
   display: grid;
-  grid-template-columns: 260px 1fr 270px;
+  grid-template-columns: minmax(180px, 240px) minmax(220px, 1fr) auto;
   align-items: center;
   gap: 14px;
   padding: 9px 14px;
@@ -514,7 +514,7 @@ body::before {
   position: absolute; top: 1px; right: 2px; font-size: 9px; font-weight: 800; line-height: 1;
 }
 .mp-seek-row { display: flex; align-items: center; gap: 8px; width: 100%; }
-.mp-right { display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
+.mp-right { display: flex; align-items: center; justify-content: flex-end; gap: 7px; flex-wrap: wrap; min-width: 0; }
 .mp-vol { width: 78px; accent-color: var(--primary); cursor: pointer; }
 
 /* Equalizer Grid */

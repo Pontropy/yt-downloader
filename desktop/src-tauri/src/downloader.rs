@@ -23,6 +23,7 @@ use crate::presets::{
 };
 use crate::runtime_bundle::{
     configure_hidden_tokio_command, find_ffmpeg_bin, find_js_runtime, find_ytdlp_bin,
+    kill_process_tree,
 };
 
 pub const PROGRESS_PREFIX: &str = "@@YT_DL@@|";
@@ -928,16 +929,21 @@ async fn download_subtitles_best_effort<F>(
         })
     });
 
-    let wait_res = tokio::select! {
-        _ = cancel_notify.notified(), if !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) => {
-            let _ = child.kill().await;
-            None
+    let wait_res = if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        kill_process_tree(&mut child).await;
+        None
+    } else {
+        tokio::select! {
+            _ = cancel_notify.notified() => {
+                kill_process_tree(&mut child).await;
+                None
+            }
+            res = tokio::time::timeout(Duration::from_secs(45), child.wait()) => Some(res),
         }
-        res = tokio::time::timeout(Duration::from_secs(45), child.wait()) => Some(res),
     };
 
     if matches!(wait_res, Some(Err(_))) {
-        let _ = child.kill().await;
+        kill_process_tree(&mut child).await;
     }
 
     let saw_429 = match stderr_handle {
@@ -1125,8 +1131,15 @@ pub async fn run_download_task<F>(
     let std_re = Regex::new(r"^\[download\]\s+(\d+(?:\.\d+)?)%").unwrap();
 
     loop {
+        if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            kill_process_tree(&mut child).await;
+            break;
+        }
         tokio::select! {
-            _ = cancel_notify.notified(), if !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) => {}
+            _ = cancel_notify.notified() => {
+                kill_process_tree(&mut child).await;
+                break;
+            }
             line_opt = rx.recv() => {
                 match line_opt {
                     Some(raw) => {
@@ -1139,7 +1152,7 @@ pub async fn run_download_task<F>(
                             continue;
                         }
                         if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            let _ = child.kill().await;
+                            kill_process_tree(&mut child).await;
                             break;
                         }
                         if let Some(rest) = line.strip_prefix(PROGRESS_PREFIX) {
@@ -1218,7 +1231,7 @@ pub async fn run_download_task<F>(
             }
         }
         if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = child.kill().await;
+            kill_process_tree(&mut child).await;
             break;
         }
     }
@@ -1277,6 +1290,7 @@ pub async fn run_download_task<F>(
         chosen_stage_main.into_iter().collect()
     };
 
+    let mut subs_fetched = false;
     for src_main in files_to_move {
         if src_main.is_file() {
             let mut dest = find_unique_target(&target_dir, &src_main);
@@ -1284,10 +1298,12 @@ pub async fn run_download_task<F>(
                 let src_stem = src_main.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 if let Some(dest_stem) = dest.file_stem().and_then(|s| s.to_str()) {
                     let _ = move_srt_files_from_stage(&stage_dir, src_stem, &target_dir, dest_stem);
-                    if item.download_subtitles
+                    if !subs_fetched
+                        && item.download_subtitles
                         && !is_audio_quality(&item.quality)
                         && !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed)
                     {
+                        subs_fetched = true;
                         emit(DownloadProgressEvent::Progress {
                             percent: Some(99.0),
                             speed: String::new(),

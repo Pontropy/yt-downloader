@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -613,13 +614,11 @@ object MetadataJsonParser {
                 .replace("прослушиваний", "просл.", ignoreCase = true)
                 .trim()
             val thumb = RelativeDateFormatter.normalizeYouTubeImageUrl(
-                runCatching {
-                    item["thumbnail"]?.jsonObject
-                        ?.get("musicThumbnailRenderer")?.jsonObject
-                        ?.get("thumbnail")?.jsonObject
-                        ?.get("thumbnails")?.jsonArray
-                        ?.lastOrNull()?.jsonObject?.str("url")
-                }.getOrNull()
+                item["thumbnail"]?.objOrNull
+                    ?.get("musicThumbnailRenderer")?.objOrNull
+                    ?.get("thumbnail")?.objOrNull
+                    ?.get("thumbnails")?.arrOrNull
+                    ?.lastOrNull()?.objOrNull?.str("url")
             ) ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
 
             out.add(
@@ -697,11 +696,9 @@ object MetadataJsonParser {
             }
             val durSec = RelativeDateFormatter.parseDurationText(extractRunsOrSimpleText(item["lengthText"]))
             val thumb = RelativeDateFormatter.normalizeYouTubeImageUrl(
-                runCatching {
-                    item["thumbnail"]?.jsonObject
-                        ?.get("thumbnails")?.jsonArray
-                        ?.lastOrNull()?.jsonObject?.str("url")
-                }.getOrNull()
+                item["thumbnail"]?.objOrNull
+                    ?.get("thumbnails")?.arrOrNull
+                    ?.lastOrNull()?.objOrNull?.str("url")
             ) ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
 
             out.add(
@@ -830,8 +827,8 @@ object MetadataJsonParser {
 
         val subRaw = extractRunsOrSimpleText(cr["subscriberCountText"]).trim()
         val vidRaw = extractRunsOrSimpleText(cr["videoCountText"]).trim()
-        val canonicalHandle = cr["navigationEndpoint"]?.jsonObject
-            ?.get("browseEndpoint")?.jsonObject
+        val canonicalHandle = cr["navigationEndpoint"]?.objOrNull
+            ?.get("browseEndpoint")?.objOrNull
             ?.str("canonicalBaseUrl")?.trim()
             ?.takeIf { it.startsWith("/@") }
             ?.removePrefix("/")
@@ -846,10 +843,8 @@ object MetadataJsonParser {
         val subsText = RelativeDateFormatter.formatSubscribersLabel(subsRaw)
         val description = extractRunsOrSimpleText(cr["descriptionSnippet"]).trim()
         val avatar = RelativeDateFormatter.normalizeYouTubeImageUrl(
-            runCatching {
-                cr["thumbnail"]?.jsonObject?.get("thumbnails")?.jsonArray
-                    ?.lastOrNull()?.jsonObject?.str("url")
-            }.getOrNull()
+            cr["thumbnail"]?.objOrNull?.get("thumbnails")?.arrOrNull
+                ?.lastOrNull()?.objOrNull?.str("url")
         )
         val isVerified = cr["ownerBadges"]?.toString()?.contains("VERIFIED", ignoreCase = true) == true
 
@@ -871,38 +866,36 @@ object MetadataJsonParser {
         val id = lv.str("contentId")?.trim().orEmpty()
         if (id.isBlank()) return null
 
-        val lockupMeta = lv["metadata"]?.jsonObject?.get("lockupMetadataViewModel")?.jsonObject
+        val lockupMeta = lv["metadata"]?.objOrNull?.get("lockupMetadataViewModel")?.objOrNull
             ?: return null
-        val titleObj = lockupMeta["title"]?.jsonObject
+        val titleObj = lockupMeta["title"]?.objOrNull
         val title = (titleObj?.str("content") ?: titleObj?.let { extractRunsOrSimpleText(it) })?.trim().orEmpty()
         if (title.isBlank() || !seenIds.add(id)) return null
 
         val isVerified = titleObj?.get("attachmentRuns")?.toString()
             ?.contains("CHECK_CIRCLE", ignoreCase = true) == true
         val avatar = RelativeDateFormatter.normalizeYouTubeImageUrl(
-            runCatching {
-                lv["contentImage"]?.jsonObject
-                    ?.get("decoratedAvatarViewModel")?.jsonObject
-                    ?.get("avatar")?.jsonObject
-                    ?.get("avatarViewModel")?.jsonObject
-                    ?.get("image")?.jsonObject
-                    ?.get("sources")?.jsonArray
-                    ?.lastOrNull()?.jsonObject?.str("url")
-            }.getOrNull()
+            lv["contentImage"]?.objOrNull
+                ?.get("decoratedAvatarViewModel")?.objOrNull
+                ?.get("avatar")?.objOrNull
+                ?.get("avatarViewModel")?.objOrNull
+                ?.get("image")?.objOrNull
+                ?.get("sources")?.arrOrNull
+                ?.lastOrNull()?.objOrNull?.str("url")
         )
 
         var handle = ""
         var subs = ""
         var desc = ""
-        val rows = lockupMeta["metadata"]?.jsonObject
-            ?.get("contentMetadataViewModel")?.jsonObject
-            ?.get("metadataRows") as? JsonArray
+        val rows = lockupMeta["metadata"]?.objOrNull
+            ?.get("contentMetadataViewModel")?.objOrNull
+            ?.get("metadataRows")?.arrOrNull
         rows?.forEach { rowElem ->
             val rowObj = rowElem as? JsonObject ?: return@forEach
-            val extType = rowObj["lockupContentMetadataRowExtension"]?.jsonObject?.str("contentType")
-            val parts = rowObj["metadataParts"] as? JsonArray ?: return@forEach
+            val extType = rowObj["lockupContentMetadataRowExtension"]?.objOrNull?.str("contentType")
+            val parts = rowObj["metadataParts"]?.arrOrNull ?: return@forEach
             parts.forEach { pElem ->
-                val text = (pElem as? JsonObject)?.get("text")?.jsonObject?.str("content")?.trim().orEmpty()
+                val text = (pElem as? JsonObject)?.get("text")?.objOrNull?.str("content")?.trim().orEmpty()
                 if (text.isBlank()) return@forEach
                 val low = text.lowercase(Locale.ROOT)
                 when {
@@ -947,35 +940,35 @@ object MetadataJsonParser {
         var isVerified = fallback.isVerified
 
         if (phVm != null) {
-            val titleObj = phVm["title"]?.jsonObject?.get("dynamicTextViewModel")?.jsonObject?.get("text")?.jsonObject
+            val titleObj = phVm["title"]?.objOrNull?.get("dynamicTextViewModel")?.objOrNull?.get("text")?.objOrNull
             titleObj?.str("content")?.trim()?.takeIf { it.isNotBlank() }?.let { title = it }
             if (titleObj?.get("attachmentRuns")?.toString()?.contains("CHECK_CIRCLE", ignoreCase = true) == true) {
                 isVerified = true
             }
-            val bannerSources = phVm["banner"]?.jsonObject
-                ?.get("imageBannerViewModel")?.jsonObject
-                ?.get("image")?.jsonObject
-                ?.get("sources")?.jsonArray
-            val pickedBanner = bannerSources?.getOrNull(2)?.jsonObject?.str("url")
-                ?: bannerSources?.lastOrNull()?.jsonObject?.str("url")
+            val bannerSources = phVm["banner"]?.objOrNull
+                ?.get("imageBannerViewModel")?.objOrNull
+                ?.get("image")?.objOrNull
+                ?.get("sources")?.arrOrNull
+            val pickedBanner = bannerSources?.getOrNull(2)?.objOrNull?.str("url")
+                ?: bannerSources?.lastOrNull()?.objOrNull?.str("url")
             RelativeDateFormatter.normalizeYouTubeImageUrl(pickedBanner)?.let { bannerUrl = it }
 
-            val avatarSources = phVm["image"]?.jsonObject
-                ?.get("decoratedAvatarViewModel")?.jsonObject
-                ?.get("avatar")?.jsonObject
-                ?.get("avatarViewModel")?.jsonObject
-                ?.get("image")?.jsonObject
-                ?.get("sources")?.jsonArray
-            val pickedAvatar = avatarSources?.lastOrNull()?.jsonObject?.str("url")
+            val avatarSources = phVm["image"]?.objOrNull
+                ?.get("decoratedAvatarViewModel")?.objOrNull
+                ?.get("avatar")?.objOrNull
+                ?.get("avatarViewModel")?.objOrNull
+                ?.get("image")?.objOrNull
+                ?.get("sources")?.arrOrNull
+            val pickedAvatar = avatarSources?.lastOrNull()?.objOrNull?.str("url")
             RelativeDateFormatter.normalizeYouTubeImageUrl(pickedAvatar)?.let { avatarUrl = it }
 
-            val rows = phVm["metadata"]?.jsonObject
-                ?.get("contentMetadataViewModel")?.jsonObject
-                ?.get("metadataRows") as? JsonArray
+            val rows = phVm["metadata"]?.objOrNull
+                ?.get("contentMetadataViewModel")?.objOrNull
+                ?.get("metadataRows")?.arrOrNull
             rows?.forEach { rElem ->
-                val parts = (rElem as? JsonObject)?.get("metadataParts") as? JsonArray ?: return@forEach
+                val parts = (rElem as? JsonObject)?.get("metadataParts")?.arrOrNull ?: return@forEach
                 parts.forEach { pElem ->
-                    val text = (pElem as? JsonObject)?.get("text")?.jsonObject?.str("content")?.trim().orEmpty()
+                    val text = (pElem as? JsonObject)?.get("text")?.objOrNull?.str("content")?.trim().orEmpty()
                     if (text.isBlank()) return@forEach
                     val low = text.lowercase(Locale.ROOT)
                     when {
@@ -988,9 +981,9 @@ object MetadataJsonParser {
                 }
             }
 
-            phVm["description"]?.jsonObject
-                ?.get("descriptionPreviewViewModel")?.jsonObject
-                ?.get("description")?.jsonObject
+            phVm["description"]?.objOrNull
+                ?.get("descriptionPreviewViewModel")?.objOrNull
+                ?.get("description")?.objOrNull
                 ?.str("content")?.trim()
                 ?.takeIf { it.isNotBlank() }
                 ?.let { description = it }
@@ -1003,10 +996,10 @@ object MetadataJsonParser {
             val vc = extractRunsOrSimpleText(c4["videosCountText"]).trim()
             if (vc.isNotBlank()) videosCount = RelativeDateFormatter.formatVideosCountLabel(vc)
             RelativeDateFormatter.normalizeYouTubeImageUrl(
-                c4["banner"]?.jsonObject?.get("thumbnails")?.jsonArray?.lastOrNull()?.jsonObject?.str("url")
+                c4["banner"]?.objOrNull?.get("thumbnails")?.arrOrNull?.lastOrNull()?.objOrNull?.str("url")
             )?.let { bannerUrl = it }
             RelativeDateFormatter.normalizeYouTubeImageUrl(
-                c4["avatar"]?.jsonObject?.get("thumbnails")?.jsonArray?.lastOrNull()?.jsonObject?.str("url")
+                c4["avatar"]?.objOrNull?.get("thumbnails")?.arrOrNull?.lastOrNull()?.objOrNull?.str("url")
             )?.let { avatarUrl = it }
         }
 
@@ -1051,9 +1044,9 @@ object MetadataJsonParser {
             label.equals("Popular", ignoreCase = true) || label.equals("Популярные", ignoreCase = true)
         } ?: chipViewModels.getOrNull(1)
         matchedModern?.let { chip ->
-            val token = chip["tapCommand"]?.jsonObject
-                ?.get("innertubeCommand")?.jsonObject
-                ?.get("continuationCommand")?.jsonObject
+            val token = chip["tapCommand"]?.objOrNull
+                ?.get("innertubeCommand")?.objOrNull
+                ?.get("continuationCommand")?.objOrNull
                 ?.str("token")
             if (!token.isNullOrBlank()) return token
         }
@@ -1062,8 +1055,8 @@ object MetadataJsonParser {
             val label = extractRunsOrSimpleText(chip["text"]).trim()
             label.equals("Popular", ignoreCase = true) || label.equals("Популярные", ignoreCase = true)
         } ?: legacyChips.getOrNull(1)
-        return matchedLegacy?.get("navigationEndpoint")?.jsonObject
-            ?.get("continuationCommand")?.jsonObject
+        return matchedLegacy?.get("navigationEndpoint")?.objOrNull
+            ?.get("continuationCommand")?.objOrNull
             ?.str("token")
             ?.takeIf { it.isNotBlank() }
     }
@@ -1085,8 +1078,8 @@ object MetadataJsonParser {
             val t = tab.str("title")?.trim().orEmpty()
             t.equals("Videos", ignoreCase = true) || t.equals("Видео", ignoreCase = true)
         } ?: return null
-        return vidTab["endpoint"]?.jsonObject
-            ?.get("browseEndpoint")?.jsonObject
+        return vidTab["endpoint"]?.objOrNull
+            ?.get("browseEndpoint")?.objOrNull
             ?.str("params")
             ?.takeIf { it.isNotBlank() }
     }
@@ -1146,10 +1139,8 @@ object MetadataJsonParser {
         val viewText = RelativeDateFormatter.formatViewCountLabel(rawViews)
 
         val thumb = RelativeDateFormatter.normalizeYouTubeImageUrl(
-            runCatching {
-                vr["thumbnail"]?.jsonObject?.get("thumbnails")?.jsonArray
-                    ?.lastOrNull()?.jsonObject?.str("url")
-            }.getOrNull()
+            vr["thumbnail"]?.objOrNull?.get("thumbnails")?.arrOrNull
+                ?.lastOrNull()?.objOrNull?.str("url")
         ) ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
 
         return SearchResultEntry(
@@ -1194,17 +1185,15 @@ object MetadataJsonParser {
             return null
         }
 
-        val lockupMeta = lv["metadata"]?.jsonObject?.get("lockupMetadataViewModel")?.jsonObject
+        val lockupMeta = lv["metadata"]?.objOrNull?.get("lockupMetadataViewModel")?.objOrNull
             ?: return null
-        val title = lockupMeta["title"]?.jsonObject?.str("content")?.trim().orEmpty()
+        val title = lockupMeta["title"]?.objOrNull?.str("content")?.trim().orEmpty()
         if (title.isBlank() || !seenIds.add(id)) return null
 
-        val thumbVm = lv["contentImage"]?.jsonObject?.get("thumbnailViewModel")?.jsonObject
+        val thumbVm = lv["contentImage"]?.objOrNull?.get("thumbnailViewModel")?.objOrNull
         val thumb = RelativeDateFormatter.normalizeYouTubeImageUrl(
-            runCatching {
-                thumbVm?.get("image")?.jsonObject?.get("sources")?.jsonArray
-                    ?.lastOrNull()?.jsonObject?.str("url")
-            }.getOrNull()
+            thumbVm?.get("image")?.objOrNull?.get("sources")?.arrOrNull
+                ?.lastOrNull()?.objOrNull?.str("url")
         ) ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
 
         var durationSeconds = 0
@@ -1233,23 +1222,23 @@ object MetadataJsonParser {
         var artist = ""
         var viewText = ""
         var rawPub = ""
-        val rows = lockupMeta["metadata"]?.jsonObject
-            ?.get("contentMetadataViewModel")?.jsonObject
-            ?.get("metadataRows") as? JsonArray
+        val rows = lockupMeta["metadata"]?.objOrNull
+            ?.get("contentMetadataViewModel")?.objOrNull
+            ?.get("metadataRows")?.arrOrNull
 
         rows?.forEach { rowElem ->
             val rowObj = rowElem as? JsonObject ?: return@forEach
             if (rowObj["isSpacerRow"]?.jsonPrimitive?.booleanOrNull == true) return@forEach
-            val extType = rowObj["lockupContentMetadataRowExtension"]?.jsonObject?.str("contentType")
+            val extType = rowObj["lockupContentMetadataRowExtension"]?.objOrNull?.str("contentType")
             if (extType == "METADATA_ROW_CONTENT_TYPE_DESCRIPTION") return@forEach
 
-            val parts = rowObj["metadataParts"] as? JsonArray ?: return@forEach
+            val parts = rowObj["metadataParts"]?.arrOrNull ?: return@forEach
             parts.forEachIndexed { partIndex, partElem ->
                 val partObj = partElem as? JsonObject ?: return@forEach
-                val textObj = partObj["text"]?.jsonObject
-                val avatarTextObj = partObj["avatarStack"]?.jsonObject
-                    ?.get("avatarStackViewModel")?.jsonObject
-                    ?.get("text")?.jsonObject
+                val textObj = partObj["text"]?.objOrNull
+                val avatarTextObj = partObj["avatarStack"]?.objOrNull
+                    ?.get("avatarStackViewModel")?.objOrNull
+                    ?.get("text")?.objOrNull
                 val textContent = (textObj?.str("content") ?: avatarTextObj?.str("content"))
                     ?.trim().orEmpty()
                 val a11y = partObj.str("accessibilityLabel")?.trim().orEmpty()
@@ -1258,7 +1247,7 @@ object MetadataJsonParser {
                 val lowerHint = hint.lowercase(Locale.ROOT)
                 val hasChannelLink = partObj["avatarStack"] != null ||
                     textObj?.get("commandRuns")?.toString()?.contains("WEB_PAGE_TYPE_CHANNEL") == true
-                val iconName = partObj["leadingIcon"]?.jsonObject?.str("name").orEmpty()
+                val iconName = partObj["leadingIcon"]?.objOrNull?.str("name").orEmpty()
 
                 when {
                     hasChannelLink -> {
@@ -1537,6 +1526,12 @@ object MetadataJsonParser {
     private fun String.isPlayableHttpUrl(): Boolean =
         startsWith("http", ignoreCase = true)
 
+    private val JsonElement?.objOrNull: JsonObject?
+        get() = this as? JsonObject
+
+    private val JsonElement?.arrOrNull: JsonArray?
+        get() = this as? JsonArray
+
     private fun JsonObject.str(key: String): String? =
         runCatching { this[key]?.jsonPrimitive?.contentOrNull }.getOrNull()
 
@@ -1545,6 +1540,21 @@ object MetadataJsonParser {
 
     private fun JsonObject.numFloat(key: String): Float? =
         runCatching { this[key]?.jsonPrimitive?.floatOrNull }.getOrNull()
+
+    fun shouldRetryYouTubeFallbackClient(
+        url: String,
+        poToken: String,
+        errorMessage: String?,
+    ): Boolean {
+        if (poToken.isNotBlank()) return false
+        val lowUrl = url.lowercase(Locale.ROOT)
+        if ("youtube.com" !in lowUrl && "youtu.be" !in lowUrl) return false
+        val lowErr = errorMessage.orEmpty().lowercase(Locale.ROOT)
+        return "not a bot" in lowErr ||
+            "sign in to confirm" in lowErr ||
+            "needs to be reloaded" in lowErr ||
+            "http error 403" in lowErr
+    }
 }
 
 data class ResolvedStreamBundle(
@@ -2070,7 +2080,7 @@ class DownloadController(
                 "best[ext=mp4][protocol!*=m3u8]/best"
         }
         val itemSettings = settingsRepository.settingsFlow.first()
-        val req = YoutubeDLRequest(targetEntry.url).apply {
+        fun buildStreamReq(fallbackClientArgs: String? = null): YoutubeDLRequest = YoutubeDLRequest(targetEntry.url).apply {
             addOption("-f", formatExpr)
             addOption("--no-playlist")
             addOption("--dump-single-json")
@@ -2081,10 +2091,24 @@ class DownloadController(
             addOption("--socket-timeout", "10")
             if (itemSettings.poToken.isNotBlank()) {
                 addOption("--extractor-args", "youtube:po_token=${itemSettings.poToken.trim()}")
+            } else if (!fallbackClientArgs.isNullOrBlank()) {
+                addOption("--extractor-args", fallbackClientArgs)
             }
             applyCookiesIfPresent(this)
         }
-        val resp = YoutubeDL.getInstance().execute(req, "stream_${UUID.randomUUID()}")
+        val resp = try {
+            executeCancellable(buildStreamReq(), "stream_${UUID.randomUUID()}")
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            if (MetadataJsonParser.shouldRetryYouTubeFallbackClient(targetEntry.url, itemSettings.poToken, err.message)) {
+                executeCancellable(
+                    buildStreamReq("youtube:player_client=tv_simply,web_embedded,web"),
+                    "stream_${UUID.randomUUID()}",
+                )
+            } else {
+                throw err
+            }
+        }
         val streamBundle = MetadataJsonParser.parseDirectStreamBundle(
             rawJson = resp.out,
             isAudioOnly = audioMode,
@@ -2293,7 +2317,7 @@ class DownloadController(
                                 addOption("--no-warnings")
                                 applyCookiesIfPresent(this)
                             }
-                            val resp = YoutubeDL.getInstance().execute(req, "search_${UUID.randomUUID()}")
+                            val resp = executeCancellable(req, "search_${UUID.randomUUID()}")
                             val parsed = MetadataJsonParser.parseSearchResults(
                                 rawJson = resp.out,
                                 isMusicSource = false,
@@ -2321,7 +2345,7 @@ class DownloadController(
                                     addOption("--no-warnings")
                                     applyCookiesIfPresent(this)
                                 }
-                                val resp = YoutubeDL.getInstance().execute(req, "search_${UUID.randomUUID()}")
+                                val resp = executeCancellable(req, "search_${UUID.randomUUID()}")
                                 val parsed = MetadataJsonParser.parseSearchResults(
                                     rawJson = resp.out,
                                     isMusicSource = true,
@@ -2502,7 +2526,7 @@ class DownloadController(
                             addOption("--skip-download")
                             addOption("--no-warnings")
                         }
-                        val resp = YoutubeDL.getInstance().execute(req, "preview_pl_${UUID.randomUUID()}")
+                        val resp = executeCancellable(req, "preview_pl_${UUID.randomUUID()}")
                         val parsedPl = MetadataJsonParser.parsePlaylist(resp.out)
                         if (parsedPl != null) {
                             val (plTitle, entries) = parsedPl
@@ -2531,7 +2555,7 @@ class DownloadController(
                         addOption("--no-warnings")
                         applyCookiesIfPresent(this)
                     }
-                    val resp = YoutubeDL.getInstance().execute(req, "preview_${UUID.randomUUID()}")
+                    val resp = executeCancellable(req, "preview_${UUID.randomUUID()}")
                     val parsed = MetadataJsonParser.parseSingleVideo(resp.out, cleaned)
                     if (parsed != null) return@runCatching parsed
 
@@ -2630,7 +2654,7 @@ class DownloadController(
                         addOption("--no-warnings")
                         applyCookiesIfPresent(this)
                     }
-                    val resp = YoutubeDL.getInstance().execute(req, "pl_${UUID.randomUUID()}")
+                    val resp = executeCancellable(req, "pl_${UUID.randomUUID()}")
                     MetadataJsonParser.parsePlaylist(resp.out)
                         ?: throw IllegalStateException("Плейлист пуст или не распознан")
                 }
@@ -2908,15 +2932,17 @@ class DownloadController(
                 }
                 if (!hasPending) break
 
-                val workerJobs = (0 until maxWorkers).map {
-                    appScope.launch(Dispatchers.IO) {
-                        while (true) {
-                            val claimed = claimNextPendingItem() ?: break
-                            processSingleItem(claimed)
+                coroutineScope {
+                    val workerJobs = (0 until maxWorkers).map {
+                        launch(Dispatchers.IO) {
+                            while (true) {
+                                val claimed = claimNextPendingItem() ?: break
+                                processSingleItem(claimed)
+                            }
                         }
                     }
+                    workerJobs.joinAll()
                 }
-                workerJobs.joinAll()
             }
         } finally {
             synchronized(queueLock) {
@@ -3035,7 +3061,7 @@ class DownloadController(
             }
 
             val dlSettings = settingsRepository.settingsFlow.first()
-            val request = YoutubeDLRequest(effectiveDownloadUrl).apply {
+            fun buildMainRequest(fallbackClientArgs: String? = null) = YoutubeDLRequest(effectiveDownloadUrl).apply {
                 PresetFlagBuilder.buildArgs(
                     quality = next.quality,
                     audioCode = next.audioCode,
@@ -3047,6 +3073,9 @@ class DownloadController(
                     poToken = dlSettings.poToken,
                 ).forEach { (flag, value) ->
                     if (value != null) addOption(flag, value) else addOption(flag)
+                }
+                if (!fallbackClientArgs.isNullOrBlank() && dlSettings.poToken.isBlank()) {
+                    addOption("--extractor-args", fallbackClientArgs)
                 }
                 if (!next.quality.isAudioOnly) {
                     addOption("--remux-video", "mp4")
@@ -3089,8 +3118,9 @@ class DownloadController(
                                     addOption("-P", subStagingDir.absolutePath)
                                     addOption("-o", "%(title)s [%(id)s].%(ext)s")
                                 }
-                                YoutubeDL.getInstance().execute(subReq, subPid)
-                            }.onFailure {
+                                executeCancellable(subReq, subPid)
+                            }.onFailure { err ->
+                                if (err is CancellationException) throw err
                                 if (next.id !in cancelledIds && subPid !in cancelledIds) {
                                     appendLog("[${next.quality.shortLabel}] Субтитры недоступны — продолжаю без .srt")
                                 }
@@ -3102,10 +3132,7 @@ class DownloadController(
 
                     var streamIndex = 0
                     var highestItemPercent = 0f
-                    YoutubeDL.getInstance().execute(
-                        request,
-                        next.id,
-                    ) { progress: Float, etaInSeconds: Long, line: String ->
+                    val progressCallback: (Float, Long, String) -> Unit = { progress: Float, etaInSeconds: Long, line: String ->
                         if (line.contains("[download] Destination:", ignoreCase = true)) {
                             streamIndex += 1
                         }
@@ -3150,6 +3177,22 @@ class DownloadController(
                         )
                         if (line.isNotBlank() && !line.startsWith("[download]  ")) {
                             appendLog("[${next.quality.shortLabel}] ${line.trim()}")
+                        }
+                    }
+                    try {
+                        executeCancellable(buildMainRequest(), next.id, progressCallback)
+                    } catch (err: Throwable) {
+                        if (err is CancellationException || next.id in cancelledIds) throw err
+                        if (MetadataJsonParser.shouldRetryYouTubeFallbackClient(effectiveDownloadUrl, dlSettings.poToken, err.message)) {
+                            appendLog("Повтор загрузки через альтернативный YouTube-клиент...")
+                            streamIndex = 0
+                            executeCancellable(
+                                buildMainRequest("youtube:player_client=tv_simply,web_embedded,web"),
+                                next.id,
+                                progressCallback,
+                            )
+                        } else {
+                            throw err
                         }
                     }
 
@@ -3470,6 +3513,28 @@ class DownloadController(
                     it
                 }
             }
+        }
+    }
+
+    private suspend fun executeCancellable(
+        request: YoutubeDLRequest,
+        processId: String,
+        callback: ((Float, Long, String) -> Unit)? = null,
+    ) = withContext(Dispatchers.IO) {
+        coroutineContext.ensureActive()
+        val reg = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+            }
+        }
+        try {
+            if (callback != null) {
+                YoutubeDL.getInstance().execute(request, processId, callback)
+            } else {
+                YoutubeDL.getInstance().execute(request, processId)
+            }
+        } finally {
+            reg?.dispose()
         }
     }
 

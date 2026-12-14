@@ -3,11 +3,13 @@ package com.pontropy.ytplayer.player
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -248,6 +250,14 @@ class PlaybackService : MediaLibraryService() {
         val uri = entry.streamUrl?.takeIf { it.isNotBlank() }?.let(Uri::parse)
             ?: entry.filePath.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)) }
             ?: Uri.EMPTY
+        val extras = Bundle().apply {
+            entry.audioStreamUrl?.takeIf { it.isNotBlank() }?.let {
+                putString(EXTRA_AUDIO_STREAM_URL, it)
+            }
+            entry.streamUserAgent?.takeIf { it.isNotBlank() }?.let {
+                putString(EXTRA_STREAM_USER_AGENT, it)
+            }
+        }
         val artworkBytes = runCatching {
             val thumb = entry.thumbnailUrl.orEmpty()
             if (thumb.startsWith("file://", ignoreCase = true)) {
@@ -256,7 +266,7 @@ class PlaybackService : MediaLibraryService() {
                 null
             }
         }.getOrNull()
-        return MediaItem.Builder()
+        val builder = MediaItem.Builder()
             .setMediaId(entry.id)
             .setUri(uri)
             .setMediaMetadata(
@@ -272,10 +282,40 @@ class PlaybackService : MediaLibraryService() {
                         if (artworkBytes != null) {
                             setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                         }
+                        if (!extras.isEmpty) {
+                            setExtras(extras)
+                        }
                     }
                     .build(),
             )
-            .build()
+            .apply {
+                if (!extras.isEmpty) {
+                    setRequestMetadata(
+                        MediaItem.RequestMetadata.Builder()
+                            .setMediaUri(uri)
+                            .setExtras(extras)
+                            .build()
+                    )
+                }
+            }
+        val subFile = entry.subtitlePath?.takeIf { !entry.isRemoteStream }?.let(::File)
+        if (subFile != null && subFile.exists()) {
+            val mime = if (subFile.extension.equals("vtt", ignoreCase = true)) {
+                MimeTypes.TEXT_VTT
+            } else {
+                MimeTypes.APPLICATION_SUBRIP
+            }
+            val lang = Regex("""\.([a-z]{2,3})(?:\.[^.]+)?$""", RegexOption.IGNORE_CASE)
+                .find(subFile.nameWithoutExtension)?.groupValues?.getOrNull(1)?.lowercase()
+                ?: "ru"
+            val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
+                .setMimeType(mime)
+                .setLanguage(lang)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .build()
+            builder.setSubtitleConfigurations(listOf(subConfig))
+        }
+        return builder.build()
     }
 
     private val libraryCallback = object : MediaLibrarySession.Callback {
@@ -360,8 +400,13 @@ class PlaybackService : MediaLibraryService() {
             serviceScope.launch(Dispatchers.IO) {
                 try {
                     val resolved = requested.map { item ->
-                        val hit = entriesById[item.mediaId]
-                        if (hit != null) entryToPlayableItem(hit) else item
+                        val existingUri = item.localConfiguration?.uri
+                        if (existingUri != null && existingUri != Uri.EMPTY) {
+                            item
+                        } else {
+                            val hit = entriesById[item.mediaId]
+                            if (hit != null) entryToPlayableItem(hit) else item
+                        }
                     }.toMutableList()
                     future.set(resolved)
                 } catch (t: Throwable) {

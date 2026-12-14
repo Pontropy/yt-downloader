@@ -6,6 +6,7 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -103,24 +104,26 @@ object VersionComparator {
     ): ReleaseUpdateInfo? {
         val json = Json { ignoreUnknownKeys = true }
         val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
-        val tagName = root["tag_name"]?.jsonPrimitive?.content?.trim().orEmpty()
+        val tagName = root["tag_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         if (tagName.isBlank()) return null
 
-        val releaseName = root["name"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { tagName }
-        val notes = root["body"]?.jsonPrimitive?.content?.trim().orEmpty()
-        val htmlUrl = root["html_url"]?.jsonPrimitive?.content?.trim().orEmpty()
+        val releaseName = root["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { tagName }
+        val notes = root["body"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val effectiveTag = extractAndroidVersion(tagName, releaseName, notes)
 
         val assets = runCatching { root["assets"]?.jsonArray }.getOrNull()
-        val apkAsset = assets
+        val assetObjs = assets
             ?.mapNotNull { runCatching { it.jsonObject }.getOrNull() }
-            ?.firstOrNull { obj ->
-                val name = obj["name"]?.jsonPrimitive?.content.orEmpty()
-                name.endsWith(".apk", ignoreCase = true)
-            }
+            .orEmpty()
+        val apkAsset = assetObjs.firstOrNull { obj ->
+            obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty().equals("YT-Downloader.apk", ignoreCase = true)
+        } ?: assetObjs.firstOrNull { obj ->
+            obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty().endsWith(".apk", ignoreCase = true)
+        }
 
-        val apkUrl = apkAsset?.get("browser_download_url")?.jsonPrimitive?.content
-        val apkName = apkAsset?.get("name")?.jsonPrimitive?.content
+        val apkUrl = apkAsset?.get("browser_download_url")?.jsonPrimitive?.contentOrNull
+        val apkName = apkAsset?.get("name")?.jsonPrimitive?.contentOrNull
         val apkSize = apkAsset?.get("size")?.jsonPrimitive?.longOrNull ?: 0L
 
         return ReleaseUpdateInfo(
@@ -296,12 +299,17 @@ class AppUpdateManager(private val context: Context) {
                     readTimeout = 30_000
                     setRequestProperty("User-Agent", "YT-Downloader-Android")
                 }
-                val code = opened.responseCode
+                val code = try {
+                    opened.responseCode
+                } catch (t: Throwable) {
+                    runCatching { opened.disconnect() }
+                    throw t
+                }
                 if (code in 300..399) {
                     val next = opened.getHeaderField("Location")
                     opened.disconnect()
                     if (next.isNullOrBlank()) error("Пустой редирект загрузки APK")
-                    currentUrl = next
+                    currentUrl = URL(urlObj, next).toString()
                 } else {
                     conn = opened
                     break

@@ -189,46 +189,21 @@ pub async fn resolve_soundcloud_stream(
     cookies_file: Option<&str>,
 ) -> Result<ResolvedStreamBundle, String> {
     let client = build_http_client(proxy_setting, 12)?;
-    let cid = get_soundcloud_client_id(proxy_setting, false).await;
+    let mut cid = get_soundcloud_client_id(proxy_setting, false).await;
 
-    // 1. Direct progressive transcoding URL (instant LieMusic-style resolution)
-    if let Some(hint) = stream_hint {
-        if let Some(tc_url) = hint.strip_prefix("sc_transcoding:") {
-            let fetch_url = format!("{tc_url}?client_id={}", urlencoding::encode(&cid));
-            if let Ok(resp) = client.get(&fetch_url).send().await {
-                if let Ok(data) = resp.json::<Value>().await {
-                    if let Some(media_url) = data.get("url").and_then(|u| u.as_str()) {
-                        if media_url.starts_with("http") && !media_url.contains(".m3u8") {
-                            return Ok(ResolvedStreamBundle {
-                                stream_url: media_url.to_string(),
-                                audio_stream_url: None,
-                                user_agent: None,
-                                height: None,
-                                fps: None,
-                                headers: HashMap::new(),
-                                audio_headers: HashMap::new(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
+    for attempt in 0..2 {
+        let mut unauthorized = false;
 
-    // 2. Lookup by numeric track ID on SoundCloud API v2
-    let numeric_id = track_id.strip_prefix("sc_").unwrap_or("");
-    if !numeric_id.is_empty() && numeric_id.chars().all(|c| c.is_ascii_digit()) {
-        let info_url = format!(
-            "https://api-v2.soundcloud.com/tracks/{numeric_id}?client_id={}",
-            urlencoding::encode(&cid)
-        );
-        if let Ok(resp) = client.get(&info_url).send().await {
-            if let Ok(data) = resp.json::<Value>().await {
-                if let Some(tc_url) = pick_open_transcoding_url(&data) {
-                    let fetch_url = format!("{tc_url}?client_id={}", urlencoding::encode(&cid));
-                    if let Ok(mr) = client.get(&fetch_url).send().await {
-                        if let Ok(md) = mr.json::<Value>().await {
-                            if let Some(media_url) = md.get("url").and_then(|u| u.as_str()) {
+        // 1. Direct progressive transcoding URL (instant LieMusic-style resolution)
+        if let Some(hint) = stream_hint {
+            if let Some(tc_url) = hint.strip_prefix("sc_transcoding:") {
+                let fetch_url = format!("{tc_url}?client_id={}", urlencoding::encode(&cid));
+                if let Ok(resp) = client.get(&fetch_url).send().await {
+                    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+                        unauthorized = true;
+                    } else if let Ok(data) = resp.json::<Value>().await {
+                        if let Some(media_url) = data.get("url").and_then(|u| u.as_str()) {
+                            if media_url.starts_with("http") && !media_url.contains(".m3u8") {
                                 return Ok(ResolvedStreamBundle {
                                     stream_url: media_url.to_string(),
                                     audio_stream_url: None,
@@ -244,6 +219,49 @@ pub async fn resolve_soundcloud_stream(
                 }
             }
         }
+
+        // 2. Lookup by numeric track ID on SoundCloud API v2
+        let numeric_id = track_id.strip_prefix("sc_").unwrap_or("");
+        if !unauthorized && !numeric_id.is_empty() && numeric_id.chars().all(|c| c.is_ascii_digit()) {
+            let info_url = format!(
+                "https://api-v2.soundcloud.com/tracks/{numeric_id}?client_id={}",
+                urlencoding::encode(&cid)
+            );
+            if let Ok(resp) = client.get(&info_url).send().await {
+                if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+                    unauthorized = true;
+                } else if let Ok(data) = resp.json::<Value>().await {
+                    if let Some(tc_url) = pick_open_transcoding_url(&data) {
+                        let fetch_url = format!("{tc_url}?client_id={}", urlencoding::encode(&cid));
+                        if let Ok(mr) = client.get(&fetch_url).send().await {
+                            if mr.status().as_u16() == 401 || mr.status().as_u16() == 403 {
+                                unauthorized = true;
+                            } else if let Ok(md) = mr.json::<Value>().await {
+                                if let Some(media_url) = md.get("url").and_then(|u| u.as_str()) {
+                                    if media_url.starts_with("http") && !media_url.contains(".m3u8") {
+                                        return Ok(ResolvedStreamBundle {
+                                            stream_url: media_url.to_string(),
+                                            audio_stream_url: None,
+                                            user_agent: None,
+                                            height: None,
+                                            fps: None,
+                                            headers: HashMap::new(),
+                                            audio_headers: HashMap::new(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if unauthorized && attempt == 0 {
+            cid = get_soundcloud_client_id(proxy_setting, true).await;
+            continue;
+        }
+        break;
     }
 
     // 3. Fallback via yt-dlp on SoundCloud permalink

@@ -2,11 +2,12 @@ use lofty::picture::PictureType;
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::config::MusicPlaylist;
+use crate::config::{MusicPlaylist, PlayStatEntry};
 use crate::history::DownloadHistoryEntry;
 use crate::lyrics::lrc_sidecar_path;
 use crate::proxy_server::LocalMediaServer;
@@ -436,25 +437,60 @@ pub fn move_track_with_lrc(src: &Path, target_dir: &Path) -> Result<PathBuf, Str
     let dest = find_unique_move_target(target_dir, fname);
     if fs::rename(src, &dest).is_err() {
         fs::copy(src, &dest).map_err(|e| format!("Не удалось переместить трек: {e}"))?;
-        let _ = fs::remove_file(src);
+        if let Err(e) = fs::remove_file(src) {
+            let _ = fs::remove_file(&dest);
+            return Err(format!("Исходный файл занят и не может быть перемещён: {e}"));
+        }
     }
     let src_lrc = lrc_sidecar_path(src);
     if src_lrc.is_file() {
         let dest_lrc = lrc_sidecar_path(&dest);
         if !dest_lrc.exists() && fs::rename(&src_lrc, &dest_lrc).is_err() {
-            let _ = fs::copy(&src_lrc, &dest_lrc);
-            let _ = fs::remove_file(&src_lrc);
+            if fs::copy(&src_lrc, &dest_lrc).is_ok() && fs::remove_file(&src_lrc).is_err() {
+                let _ = fs::remove_file(&dest_lrc);
+            }
         }
     }
     Ok(dest)
 }
 
-pub fn reorganize_music_library(
-    music_root: &Path,
+pub fn apply_moved_path_map(
+    moved_map: &HashMap<String, String>,
     playlists: &mut [MusicPlaylist],
     favorites: &mut [String],
     history: &mut [DownloadHistoryEntry],
-) -> Result<(usize, usize), String> {
+    play_stats: &mut [PlayStatEntry],
+) {
+    if moved_map.is_empty() {
+        return;
+    }
+    for fav in favorites.iter_mut() {
+        if let Some(new_str) = moved_map.get(fav.as_str()) {
+            *fav = new_str.clone();
+        }
+    }
+    for pl in playlists.iter_mut() {
+        for p in pl.track_paths.iter_mut() {
+            if let Some(new_str) = moved_map.get(p.as_str()) {
+                *p = new_str.clone();
+            }
+        }
+    }
+    for h in history.iter_mut() {
+        if let Some(new_str) = moved_map.get(h.file_path.as_str()) {
+            h.file_path = new_str.clone();
+        }
+    }
+    for stat in play_stats.iter_mut() {
+        if let Some(new_str) = moved_map.get(stat.key.as_str()) {
+            stat.key = new_str.clone();
+        }
+    }
+}
+
+pub fn reorganize_music_library_mapped(
+    music_root: &Path,
+) -> Result<(usize, usize, HashMap<String, String>), String> {
     let mut files = Vec::new();
     collect_files_recursive(
         music_root,
@@ -463,6 +499,7 @@ pub fn reorganize_music_library(
     );
     let mut moved = 0usize;
     let total = files.len();
+    let mut moved_map = HashMap::new();
 
     for path in files {
         let mut artist = String::new();
@@ -488,28 +525,23 @@ pub fn reorganize_music_library(
         if let Ok(new_path) = move_track_with_lrc(&path, &target_dir) {
             if new_path != path {
                 moved += 1;
-                let new_str = new_path.to_string_lossy().to_string();
-                for fav in favorites.iter_mut() {
-                    if *fav == old_str {
-                        *fav = new_str.clone();
-                    }
-                }
-                for pl in playlists.iter_mut() {
-                    for p in pl.track_paths.iter_mut() {
-                        if *p == old_str {
-                            *p = new_str.clone();
-                        }
-                    }
-                }
-                for h in history.iter_mut() {
-                    if h.file_path == old_str {
-                        h.file_path = new_str.clone();
-                    }
-                }
+                moved_map.insert(old_str, new_path.to_string_lossy().to_string());
             }
         }
     }
 
+    Ok((moved, total, moved_map))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn reorganize_music_library(
+    music_root: &Path,
+    playlists: &mut [MusicPlaylist],
+    favorites: &mut [String],
+    history: &mut [DownloadHistoryEntry],
+) -> Result<(usize, usize), String> {
+    let (moved, total, moved_map) = reorganize_music_library_mapped(music_root)?;
+    apply_moved_path_map(&moved_map, playlists, favorites, history, &mut []);
     Ok((moved, total))
 }
 
@@ -708,5 +740,24 @@ mod tests {
         assert!(parsed.track_paths[0].ends_with("rel_song.mp3"));
         assert_eq!(parsed.online_tracks.len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_moved_path_map_remaps_play_stats_too() {
+        let mut map = HashMap::new();
+        map.insert("C:\\Music\\song.mp3".to_string(), "C:\\Music\\Artist\\song.mp3".to_string());
+        let mut pls = vec![];
+        let mut favs = vec![];
+        let mut hist = vec![];
+        let mut stats = vec![PlayStatEntry {
+            key: "C:\\Music\\song.mp3".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            play_count: 3,
+            total_seconds: 120,
+            last_played_epoch: 1000,
+        }];
+        apply_moved_path_map(&map, &mut pls, &mut favs, &mut hist, &mut stats);
+        assert_eq!(stats[0].key, "C:\\Music\\Artist\\song.mp3");
     }
 }

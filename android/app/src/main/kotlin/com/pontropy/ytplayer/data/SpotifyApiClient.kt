@@ -35,11 +35,11 @@ object SpotifyApiClient {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private val spotifyUrlRegex = Regex(
-        """open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist)/([A-Za-z0-9]+)""",
+        """open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist|artist)/([A-Za-z0-9]+)""",
         RegexOption.IGNORE_CASE,
     )
     private val spotifyUriRegex = Regex(
-        """spotify:(track|album|playlist):([A-Za-z0-9]+)""",
+        """spotify:(track|album|playlist|artist):([A-Za-z0-9]+)""",
         RegexOption.IGNORE_CASE,
     )
     private val nextDataRegex = Regex(

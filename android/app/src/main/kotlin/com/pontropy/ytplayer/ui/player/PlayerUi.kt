@@ -1072,7 +1072,12 @@ fun FullPlayerOverlay(
             onDismissRequest = { showAudioTracksDialog = false },
             title = { Text("Встроенные аудиодорожки") },
             text = {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(androidx.compose.foundation.rememberScrollState()),
+                ) {
                     state.audioTracks.forEach { track ->
                         Row(
                             modifier = Modifier
@@ -1190,6 +1195,10 @@ private fun VideoPlayerSurface(
             if (view.player !== player) {
                 view.player = player
             }
+        },
+        onRelease = { view ->
+            view.setOnClickListener(null)
+            view.player = null
         },
         modifier = modifier,
     )
@@ -1715,7 +1724,7 @@ fun AudioEqualizerDialog(
                             }
                             Slider(
                                 value = band.levelMb.toFloat().coerceIn(minRange, maxRange),
-                                onValueChange = { controller.setEqBandLevel(band.index, it.toInt(), persist = false) },
+                                onValueChange = { controller.setEqBandLevel(band.index, it.roundToInt(), persist = false) },
                                 onValueChangeFinished = { controller.commitEqState() },
                                 valueRange = minRange..maxRange,
                             )
@@ -1731,7 +1740,7 @@ fun AudioEqualizerDialog(
                     )
                     Slider(
                         value = state.loudnessGainMb.toFloat(),
-                        onValueChange = { controller.setLoudnessGainMb(it.toInt(), persist = false) },
+                        onValueChange = { controller.setLoudnessGainMb(it.roundToInt(), persist = false) },
                         onValueChangeFinished = { controller.commitEqState() },
                         valueRange = 0f..1500f,
                     )
