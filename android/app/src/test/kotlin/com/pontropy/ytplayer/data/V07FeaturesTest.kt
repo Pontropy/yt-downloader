@@ -626,11 +626,160 @@ class V07FeaturesTest {
         assertNull(parseHttpRangeHeader("bytes=100-", 100L))
         assertNull(parseHttpRangeHeader("bytes=50-10", 100L))
         assertNull(parseHttpRangeHeader("bytes=0-10", 0L))
+        assertNull(parseHttpRangeHeader("bytes=0-10, 20-30", 100L))
+        assertNull(parseHttpRangeHeader("bytes=10-abc", 100L))
+        assertNull(parseHttpRangeHeader("bytes=abc-10", 100L))
 
         val items = listOf("a", "b", "c", "d", "e")
         assertEquals(listOf("a", "b"), com.pontropy.ytplayer.player.paginateLibraryItems(items, 0, 2))
         assertEquals(listOf("c", "d"), com.pontropy.ytplayer.player.paginateLibraryItems(items, 1, 2))
         assertEquals(listOf("e"), com.pontropy.ytplayer.player.paginateLibraryItems(items, 2, 2))
         assertEquals(emptyList<String>(), com.pontropy.ytplayer.player.paginateLibraryItems(items, 5, 2))
+    }
+
+    @Test
+    fun musicParsersIgnoreRussianTypeBadgesSongAndVideo() {
+        val artistBrowseJson = """
+            {
+              "header": {"musicImmersiveHeaderRenderer": {"title": {"runs": [{"text": "Miyagi"}]}}},
+              "contents": {
+                "musicShelfRenderer": {
+                  "title": {"runs": [{"text": "Топ песен"}]},
+                  "contents": [{
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": {"videoId": "kx_3XFLkJn0"},
+                      "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Дом"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Песня • Miyagi • 43 млн прослушиваний • 3:25"}]}}}
+                      ]
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+        val parsedBrowse = MusicDiscoveryClient.parseArtistBrowseJson(
+            artistBrowseJson,
+            MusicArtistSummary(id = "UC123", name = "Miyagi"),
+        )
+        assertEquals(1, parsedBrowse.profile.popularTracks.size)
+        assertEquals("Miyagi", parsedBrowse.profile.popularTracks.first().artist)
+        assertEquals(205, parsedBrowse.profile.popularTracks.first().durationSeconds)
+
+        val searchJson = """
+            {
+              "contents": [
+                {
+                  "musicResponsiveListItemRenderer": {
+                    "playlistItemData": {"videoId": "dQw4w9WgXcQ"},
+                    "flexColumns": [
+                      {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Never Gonna Give You Up"}]}}},
+                      {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Песня • Rick Astley • 3:33"}]}}}
+                    ]
+                  }
+                },
+                {
+                  "musicResponsiveListItemRenderer": {
+                    "playlistItemData": {"videoId": "jNQXAC9IVRw"},
+                    "flexColumns": [
+                      {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Me at the zoo"}]}}},
+                      {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Видео • jawed • 0:19"}]}}}
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val searchOut = MetadataJsonParser.parseYtMusicInnerTubeJson(searchJson, 10)
+        assertEquals(2, searchOut.size)
+        assertEquals("Rick Astley", searchOut[0].artist)
+        assertEquals("jawed", searchOut[1].artist)
+    }
+
+    @Test
+    fun collectFavoriteIdsToEnableDeduplicatesBackupFilenames() {
+        val entries = listOf(
+            MediaEntry(
+                id = "e1",
+                title = "Midnight",
+                sourceUrl = "https://youtube.com/watch?v=e1",
+                filePath = "/tmp/Midnight.mp3",
+                fileName = "Midnight.mp3",
+                qualityLabel = "320",
+                audioLabel = "Онлайн",
+                isAudioOnly = true,
+                fileSizeBytes = 100L,
+                createdAtMillis = 1L,
+                isFavorite = false,
+            ),
+            MediaEntry(
+                id = "e2",
+                title = "AlreadyFav",
+                sourceUrl = "https://youtube.com/watch?v=e2",
+                filePath = "/tmp/AlreadyFav.mp3",
+                fileName = "AlreadyFav.mp3",
+                qualityLabel = "320",
+                audioLabel = "Онлайн",
+                isAudioOnly = true,
+                fileSizeBytes = 100L,
+                createdAtMillis = 1L,
+                isFavorite = true,
+            ),
+        )
+        val toEnable = ProfileBackupManager.collectFavoriteIdsToEnable(
+            entries = entries,
+            favoriteFilenames = listOf("Midnight.mp3", "Midnight.flac", "Midnight", "AlreadyFav.mp3"),
+        )
+        assertEquals(listOf("e1"), toEnable)
+    }
+
+    @Test
+    fun resolvePlayStatMediaKeyNormalizesRemoteStreamsConsistently() {
+        val scEntry = MediaEntry(
+            id = "stream_sc_1",
+            title = "Neon Phonk",
+            artist = "DJ Fox",
+            sourcePlatform = "soundcloud",
+            sourceUrl = "https://soundcloud.com/dj-fox/neon-phonk?si=ephemeral",
+            filePath = "",
+            fileName = "SOUNDCLOUD.mp3",
+            qualityLabel = "SoundCloud",
+            audioLabel = "Онлайн",
+            isAudioOnly = true,
+            fileSizeBytes = 0L,
+            createdAtMillis = 1L,
+            streamUrl = "https://cf-media.sndcdn.com/signed/abc.mp3",
+            isRemoteStream = true,
+        )
+        assertEquals("sc:dj-fox/neon-phonk", com.pontropy.ytplayer.player.PlayerController.resolvePlayStatMediaKey(scEntry))
+
+        val ytEntry = scEntry.copy(
+            id = "stream_yt1",
+            sourcePlatform = "ytmusic",
+            sourceUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=xyz",
+        )
+        assertEquals("dQw4w9WgXcQ", com.pontropy.ytplayer.player.PlayerController.resolvePlayStatMediaKey(ytEntry))
+
+        val localEntry = scEntry.copy(
+            id = "local_1",
+            sourceUrl = "",
+            filePath = "/storage/emulated/0/Music/track.mp3",
+            fileName = "track.mp3",
+            streamUrl = null,
+            isRemoteStream = false,
+        )
+        assertEquals("track.mp3", com.pontropy.ytplayer.player.PlayerController.resolvePlayStatMediaKey(localEntry))
+    }
+
+    @Test
+    fun extractApkUrlFromAssetsHtmlPrefersPrimaryApkAsset() {
+        val html = """
+            <a href="/Pontropy/yt-downloader/releases/download/v1.3.2/YT-Downloader-universal-extra.apk">extra</a>
+            <a href="/Pontropy/yt-downloader/releases/download/v1.3.2/YT-Downloader.apk">main</a>
+        """.trimIndent()
+        assertEquals(
+            "https://github.com/Pontropy/yt-downloader/releases/download/v1.3.2/YT-Downloader.apk",
+            VersionComparator.extractApkUrlFromAssetsHtml(html, "v1.3.2"),
+        )
     }
 }

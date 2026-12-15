@@ -6,8 +6,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
-use crate::presets::build_streaming_http_client;
+use crate::presets::{build_streaming_http_client, resolve_effective_proxy};
+use crate::runtime_bundle::{configure_hidden_tokio_command, find_ffmpeg_bin};
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Debug, Default)]
 struct BoundedCache<V> {
@@ -65,6 +75,9 @@ pub struct LocalMediaServer {
     cover_map: Arc<RwLock<BoundedCache<CoverBlob>>>,
     proxy_getter: Arc<dyn Fn() -> String + Send + Sync>,
     cached_client: Arc<RwLock<Option<(Option<String>, reqwest::Client)>>>,
+    hls_cache: Arc<AsyncMutex<HashMap<String, Arc<OnceCell<Result<PathBuf, String>>>>>>,
+    hls_order: Arc<AsyncMutex<VecDeque<String>>>,
+    hls_dir: Arc<TempDirGuard>,
 }
 
 impl LocalMediaServer {
@@ -79,6 +92,7 @@ impl LocalMediaServer {
             .local_addr()
             .map_err(|e| format!("Failed reading local port: {e}"))?
             .port();
+        let hls_root = std::env::temp_dir().join(format!("ytdl_hls_{}", uuid::Uuid::new_v4().simple()));
 
         let srv = Self {
             port,
@@ -88,6 +102,9 @@ impl LocalMediaServer {
             cover_map: Arc::new(RwLock::new(BoundedCache::new(2000))),
             proxy_getter: Arc::new(proxy_getter),
             cached_client: Arc::new(RwLock::new(None)),
+            hls_cache: Arc::new(AsyncMutex::new(HashMap::new())),
+            hls_order: Arc::new(AsyncMutex::new(VecDeque::new())),
+            hls_dir: Arc::new(TempDirGuard(hls_root)),
         };
 
         let loop_srv = srv.clone();
@@ -133,6 +150,45 @@ impl LocalMediaServer {
         format!("{}/file/{token}", self.base_url())
     }
 
+    pub fn remove_path(&self, path: &std::path::Path) {
+        let token = self
+            .file_rev_map
+            .write()
+            .ok()
+            .and_then(|mut rev| rev.remove(path));
+        if let Some(tok) = token {
+            if let Ok(mut fmap) = self.file_map.write() {
+                fmap.remove(&tok);
+            }
+        }
+    }
+
+    pub fn retain_paths(&self, keep: &std::collections::HashSet<PathBuf>) {
+        let mut stale_tokens = Vec::new();
+        if let Ok(mut rev) = self.file_rev_map.write() {
+            rev.retain(|path, tok| {
+                let is_live_sub = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
+                    .unwrap_or(false)
+                    && path.is_file();
+                let keep_entry = keep.contains(path) || is_live_sub;
+                if !keep_entry {
+                    stale_tokens.push(tok.clone());
+                }
+                keep_entry
+            });
+        }
+        if !stale_tokens.is_empty() {
+            if let Ok(mut fmap) = self.file_map.write() {
+                for tok in stale_tokens {
+                    fmap.remove(&tok);
+                }
+            }
+        }
+    }
+
     pub fn register_cover(&self, key_hint: &str, mime: String, bytes: Vec<u8>) -> String {
         let safe_id = format!(
             "{:x}",
@@ -147,7 +203,7 @@ impl LocalMediaServer {
     }
 }
 
-fn mime_for_path(path: &PathBuf) -> &'static str {
+fn mime_for_path(path: &std::path::Path) -> &'static str {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -181,6 +237,7 @@ async fn write_simple_resp(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
+         Cache-Control: no-store, no-cache\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
          Access-Control-Allow-Headers: *\r\n\
@@ -269,67 +326,7 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
             let _ = write_simple_resp(&mut stream, "404 Not Found", "text/plain", b"").await;
             return Ok(());
         };
-        let Ok(mut f) = tokio::fs::File::open(&p).await else {
-            let _ = write_simple_resp(&mut stream, "404 Not Found", "text/plain", b"").await;
-            return Ok(());
-        };
-        let total = f.metadata().await.map(|m| m.len()).unwrap_or(0);
-        if total == 0 {
-            let _ = write_simple_resp(&mut stream, "200 OK", mime_for_path(&p), b"").await;
-            return Ok(());
-        }
-        let mime = mime_for_path(&p);
-
-        let (status_line, start, end) = parse_http_range(range_hdr.as_deref(), total);
-
-        let chunk_total = end - start + 1;
-        let hdr = if status_line == "206 Partial Content" {
-            format!(
-                "HTTP/1.1 206 Partial Content\r\n\
-                 Content-Type: {mime}\r\n\
-                 Content-Length: {chunk_total}\r\n\
-                 Content-Range: bytes {start}-{end}/{total}\r\n\
-                 Accept-Ranges: bytes\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
-                 Connection: close\r\n\r\n"
-            )
-        } else {
-            format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: {mime}\r\n\
-                 Content-Length: {total}\r\n\
-                 Accept-Ranges: bytes\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
-                 Connection: close\r\n\r\n"
-            )
-        };
-        if stream.write_all(hdr.as_bytes()).await.is_err() {
-            return Ok(());
-        }
-        if method == "HEAD" {
-            return Ok(());
-        }
-        if f.seek(SeekFrom::Start(start)).await.is_err() {
-            return Ok(());
-        }
-        let mut remaining = chunk_total;
-        let mut copy_buf = vec![0u8; 65536];
-        while remaining > 0 {
-            let to_read = (remaining as usize).min(copy_buf.len());
-            let Ok(rn) = f.read(&mut copy_buf[..to_read]).await else {
-                break;
-            };
-            if rn == 0 {
-                break;
-            }
-            if stream.write_all(&copy_buf[..rn]).await.is_err() {
-                break;
-            }
-            remaining -= rn as u64;
-        }
-        return Ok(());
+        return serve_local_file(&mut stream, &p, method, range_hdr.as_deref()).await;
     }
 
     if let Some(tok) = path.strip_prefix("/stream/") {
@@ -340,45 +337,24 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
         };
 
         let proxy_raw = (srv.proxy_getter)();
-        let eff_proxy = crate::presets::resolve_effective_proxy(&proxy_raw);
-        let cached = srv
-            .cached_client
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().filter(|(p, _)| p == &eff_proxy).map(|(_, c)| c.clone()));
-        let client = if let Some(c) = cached {
-            c
-        } else {
-            let Ok(c) = build_streaming_http_client(&proxy_raw) else {
-                let _ = write_simple_resp(&mut stream, "502 Bad Gateway", "text/plain", b"").await;
-                return Ok(());
-            };
-            if let Ok(mut g) = srv.cached_client.write() {
-                *g = Some((eff_proxy, c.clone()));
-            }
-            c
+        let Ok(client) = get_or_build_client(&srv, &proxy_raw) else {
+            let _ = write_simple_resp(&mut stream, "502 Bad Gateway", "text/plain", b"").await;
+            return Ok(());
         };
+        if t.url.to_ascii_lowercase().contains(".m3u8") {
+            match get_or_materialize_hls(&srv, tok, &t, &client).await {
+                Ok(local_path) => {
+                    return serve_local_file(&mut stream, &local_path, method, range_hdr.as_deref()).await;
+                }
+                Err(err) => {
+                    eprintln!("[HLS PROXY ERR] {err}");
+                    let _ = write_simple_resp(&mut stream, "502 Bad Gateway", "text/plain; charset=utf-8", err.as_bytes()).await;
+                    return Ok(());
+                }
+            }
+        }
 
-        let mut hdr_map = HeaderMap::new();
-        for (k, v) in &t.headers {
-            if matches!(
-                k.trim().to_ascii_lowercase().as_str(),
-                "host" | "connection" | "range" | "content-length" | "accept-encoding" | "transfer-encoding" | "te" | "keep-alive"
-            ) {
-                continue;
-            }
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                hdr_map.insert(hn, hv);
-            }
-        }
-        if let Some(ref r) = range_hdr {
-            if let Ok(hv) = HeaderValue::from_str(r) {
-                hdr_map.insert(reqwest::header::RANGE, hv);
-            }
-        }
+        let hdr_map = build_remote_header_map(&t.headers, range_hdr.as_deref());
 
         let req_builder = if method == "HEAD" {
             client.head(&t.url)
@@ -433,6 +409,355 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
 
     let _ = write_simple_resp(&mut stream, "404 Not Found", "text/plain", b"").await;
     Ok(())
+}
+
+async fn serve_local_file(
+    stream: &mut TcpStream,
+    p: &std::path::Path,
+    method: &str,
+    range_hdr: Option<&str>,
+) -> Result<(), ()> {
+    let Ok(mut f) = tokio::fs::File::open(p).await else {
+        let _ = write_simple_resp(stream, "404 Not Found", "text/plain", b"").await;
+        return Ok(());
+    };
+    let total = f.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let mime = mime_for_path(p);
+    if total == 0 {
+        let _ = write_simple_resp(stream, "200 OK", mime, b"").await;
+        return Ok(());
+    }
+    let (status_line, start, end) = parse_http_range(range_hdr, total);
+    let chunk_total = end - start + 1;
+    let hdr = if status_line == "206 Partial Content" {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Type: {mime}\r\n\
+             Content-Length: {chunk_total}\r\n\
+             Content-Range: bytes {start}-{end}/{total}\r\n\
+             Accept-Ranges: bytes\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
+             Connection: close\r\n\r\n"
+        )
+    } else {
+        format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: {mime}\r\n\
+             Content-Length: {total}\r\n\
+             Accept-Ranges: bytes\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
+             Connection: close\r\n\r\n"
+        )
+    };
+    if stream.write_all(hdr.as_bytes()).await.is_err() {
+        return Ok(());
+    }
+    if method == "HEAD" {
+        return Ok(());
+    }
+    if f.seek(SeekFrom::Start(start)).await.is_err() {
+        return Ok(());
+    }
+    let mut remaining = chunk_total;
+    let mut copy_buf = vec![0u8; 65536];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(copy_buf.len());
+        let Ok(rn) = f.read(&mut copy_buf[..to_read]).await else {
+            break;
+        };
+        if rn == 0 {
+            break;
+        }
+        if stream.write_all(&copy_buf[..rn]).await.is_err() {
+            break;
+        }
+        remaining -= rn as u64;
+    }
+    Ok(())
+}
+
+fn get_or_build_client(srv: &LocalMediaServer, proxy_raw: &str) -> Result<reqwest::Client, String> {
+    let eff_proxy = resolve_effective_proxy(proxy_raw);
+    if let Some(c) = srv
+        .cached_client
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(p, _)| p == &eff_proxy).map(|(_, c)| c.clone()))
+    {
+        return Ok(c);
+    }
+    let c = build_streaming_http_client(proxy_raw)?;
+    if let Ok(mut g) = srv.cached_client.write() {
+        *g = Some((eff_proxy, c.clone()));
+    }
+    Ok(c)
+}
+
+fn build_remote_header_map(headers: &HashMap<String, String>, range_hdr: Option<&str>) -> HeaderMap {
+    let mut hdr_map = HeaderMap::new();
+    for (k, v) in headers {
+        if matches!(
+            k.trim().to_ascii_lowercase().as_str(),
+            "host" | "connection" | "range" | "content-length" | "accept-encoding" | "transfer-encoding" | "te" | "keep-alive"
+        ) {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            hdr_map.insert(hn, hv);
+        }
+    }
+    if let Some(r) = range_hdr {
+        if let Ok(hv) = HeaderValue::from_str(r) {
+            hdr_map.insert(reqwest::header::RANGE, hv);
+        }
+    }
+    hdr_map
+}
+
+fn parse_hls_playlist_urls(m3u_text: &str, base_url: &str) -> (bool, Vec<String>) {
+    let parsed_base = url::Url::parse(base_url).ok();
+    let resolve = |raw: &str| -> Option<String> {
+        let tr = raw.trim();
+        if tr.is_empty() {
+            return None;
+        }
+        if let Some(ref base) = parsed_base {
+            base.join(tr).ok().map(|u| u.to_string())
+        } else {
+            Some(tr.to_string())
+        }
+    };
+    let mut has_init_map = false;
+    let mut urls = Vec::new();
+    for line in m3u_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#EXT-X-MAP:") {
+            if let Some(pos) = rest.find("URI=\"") {
+                let after = &rest[pos + 5..];
+                if let Some(end_q) = after.find('"') {
+                    if let Some(u) = resolve(&after[..end_q]) {
+                        urls.push(u);
+                        has_init_map = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(u) = resolve(trimmed) {
+            urls.push(u);
+        }
+    }
+    (has_init_map, urls)
+}
+
+async fn get_or_materialize_hls(
+    srv: &LocalMediaServer,
+    tok: &str,
+    target: &RemoteTarget,
+    client: &reqwest::Client,
+) -> Result<PathBuf, String> {
+    let cell = {
+        let mut cache = srv.hls_cache.lock().await;
+        if let Some(c) = cache.get(tok) {
+            c.clone()
+        } else {
+            let mut order = srv.hls_order.lock().await;
+            order.push_back(tok.to_string());
+            while order.len() > 12 {
+                if let Some(old_tok) = order.pop_front() {
+                    if let Some(old_cell) = cache.remove(&old_tok) {
+                        if let Some(Ok(old_path)) = old_cell.get() {
+                            let _ = std::fs::remove_file(old_path);
+                        }
+                    }
+                }
+            }
+            let new_cell = Arc::new(OnceCell::new());
+            cache.insert(tok.to_string(), new_cell.clone());
+            new_cell
+        }
+    };
+
+    let res = cell
+        .get_or_init(|| async {
+            let root = &srv.hls_dir.0;
+            let _ = tokio::fs::create_dir_all(root).await;
+            let hdr_map = build_remote_header_map(&target.headers, None);
+
+            let mut playlist_url = target.url.clone();
+            let mut m3u_text = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                client.get(&playlist_url).headers(hdr_map.clone()).send(),
+            )
+            .await
+            .map_err(|_| "Таймаут загрузки m3u8.".to_string())?
+            .map_err(|e| format!("Ошибка загрузки m3u8: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("HTTP m3u8 error: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("Ошибка чтения m3u8: {e}"))?;
+
+            if m3u_text.contains("#EXT-X-STREAM-INF") {
+                if let Some(child_url) = parse_hls_playlist_urls(&m3u_text, &playlist_url).1.into_iter().next() {
+                    playlist_url = child_url;
+                    m3u_text = tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        client.get(&playlist_url).headers(hdr_map.clone()).send(),
+                    )
+                    .await
+                    .map_err(|_| "Таймаут загрузки variant m3u8.".to_string())?
+                    .map_err(|e| format!("Ошибка загрузки variant m3u8: {e}"))?
+                    .error_for_status()
+                    .map_err(|e| format!("HTTP variant m3u8 error: {e}"))?
+                    .text()
+                    .await
+                    .map_err(|e| format!("Ошибка чтения variant m3u8: {e}"))?;
+                }
+            }
+
+            let (has_init_map, seg_urls) = parse_hls_playlist_urls(&m3u_text, &playlist_url);
+            if seg_urls.is_empty() || seg_urls.len() > 400 {
+                return Err("Пустой или некорректный HLS-плейлист.".into());
+            }
+
+            let total_segs = seg_urls.len();
+            let fetched: Vec<Result<(usize, bytes::Bytes), String>> = futures_util::stream::iter(seg_urls.into_iter().enumerate())
+                .map(|(idx, seg_url)| {
+                    let c = client.clone();
+                    let h = hdr_map.clone();
+                    async move {
+                        let resp = tokio::time::timeout(
+                            std::time::Duration::from_secs(12),
+                            c.get(&seg_url).headers(h).send(),
+                        )
+                        .await
+                        .map_err(|_| format!("Таймаут сегмента #{idx}"))?
+                        .map_err(|e| format!("Ошибка сегмента #{idx}: {e}"))?
+                        .error_for_status()
+                        .map_err(|e| format!("HTTP сегмента #{idx}: {e}"))?;
+                        let b = tokio::time::timeout(
+                            std::time::Duration::from_secs(12),
+                            resp.bytes(),
+                        )
+                        .await
+                        .map_err(|_| format!("Таймаут чтения сегмента #{idx}"))?
+                        .map_err(|e| format!("Чтение сегмента #{idx}: {e}"))?;
+                        Ok((idx, b))
+                    }
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
+
+            let mut ordered: Vec<Option<bytes::Bytes>> = vec![None; total_segs];
+            for item in fetched {
+                let (idx, data) = item?;
+                ordered[idx] = Some(data);
+            }
+
+            let url_low = playlist_url.to_ascii_lowercase();
+            let prefer_mp3 = !has_init_map && (url_low.contains("/mp3") || url_low.contains("mp3_"));
+            let raw_ext = if has_init_map { "mp4" } else if prefer_mp3 { "mp3" } else { "ts" };
+            let raw_path = root.join(format!("{tok}_raw.{raw_ext}"));
+            {
+                let mut f = tokio::fs::File::create(&raw_path)
+                    .await
+                    .map_err(|e| format!("Ошибка создания HLS-файла: {e}"))?;
+                for chunk in ordered.into_iter().flatten() {
+                    f.write_all(&chunk)
+                        .await
+                        .map_err(|e| format!("Ошибка записи HLS-сегмента: {e}"))?;
+                }
+                let _ = f.flush().await;
+            }
+
+            if let Some(ffmpeg_bin) = find_ffmpeg_bin() {
+                let final_ext = if prefer_mp3 { "mp3" } else { "m4a" };
+                let out_path = root.join(format!("{tok}.{final_ext}"));
+                let run_local_ff = |out_file: &PathBuf, copy_only: bool| {
+                    let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
+                    configure_hidden_tokio_command(&mut cmd);
+                    cmd.kill_on_drop(true);
+                    let mut args = vec![
+                        "-y".into(),
+                        "-loglevel".into(),
+                        "error".into(),
+                        "-i".into(),
+                        raw_path.to_string_lossy().to_string(),
+                        "-vn".into(),
+                    ];
+                    if copy_only {
+                        args.extend(["-c:a".into(), "copy".into()]);
+                        if prefer_mp3 {
+                            args.extend(["-f".into(), "mp3".into()]);
+                        } else {
+                            args.extend(["-movflags".into(), "+faststart".into()]);
+                        }
+                    } else {
+                        args.extend([
+                            "-c:a".into(),
+                            "aac".into(),
+                            "-b:a".into(),
+                            "160k".into(),
+                            "-movflags".into(),
+                            "+faststart".into(),
+                        ]);
+                    }
+                    args.push(out_file.to_string_lossy().to_string());
+                    cmd.args(&args)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    cmd
+                };
+
+                if let Ok(Ok(st)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    run_local_ff(&out_path, true).status(),
+                )
+                .await
+                {
+                    if st.success() && std::fs::metadata(&out_path).map(|m| m.len() > 256).unwrap_or(false) {
+                        let _ = tokio::fs::remove_file(&raw_path).await;
+                        return Ok(out_path);
+                    }
+                }
+                let _ = tokio::fs::remove_file(&out_path).await;
+
+                let out_aac = root.join(format!("{tok}_aac.m4a"));
+                if let Ok(Ok(st)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    run_local_ff(&out_aac, false).status(),
+                )
+                .await
+                {
+                    if st.success() && std::fs::metadata(&out_aac).map(|m| m.len() > 256).unwrap_or(false) {
+                        let _ = tokio::fs::remove_file(&raw_path).await;
+                        return Ok(out_aac);
+                    }
+                }
+                let _ = tokio::fs::remove_file(&out_aac).await;
+            }
+
+            if std::fs::metadata(&raw_path).map(|m| m.len() > 0).unwrap_or(false) {
+                Ok(raw_path)
+            } else {
+                let _ = tokio::fs::remove_file(&raw_path).await;
+                Err("Пустой результат HLS-сегментов.".into())
+            }
+        })
+        .await;
+
+    res.clone()
 }
 
 pub fn parse_http_range(range_hdr: Option<&str>, total: u64) -> (&'static str, u64, u64) {
@@ -622,7 +947,56 @@ mod tests {
         .await;
         let cover_txt = String::from_utf8_lossy(&cover_resp);
         assert!(cover_txt.contains("200 OK"), "cover={cover_txt}");
+        assert!(cover_txt.contains("Cache-Control: no-store, no-cache"), "cover={cover_txt}");
         assert!(cover_txt.contains("Content-Type: image/png"), "cover={cover_txt}");
         assert!(cover_resp.ends_with(&[0x89, 0x50, 0x4E, 0x47]));
+    }
+
+    #[tokio::test]
+    async fn retain_paths_and_remove_path_prune_stale_media_entries() {
+        let dir = std::env::temp_dir().join(format!("ytdl_prune_srv_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("keep.mp3");
+        let f2 = dir.join("drop.mp3");
+        let f3 = dir.join("manual.mp3");
+        std::fs::write(&f1, b"KEEP").unwrap();
+        std::fs::write(&f2, b"DROP").unwrap();
+        std::fs::write(&f3, b"MAN").unwrap();
+
+        let srv = LocalMediaServer::start(|| String::new()).await.unwrap();
+        let u1 = srv.register_file(f1.clone());
+        let u2 = srv.register_file(f2.clone());
+        let u3 = srv.register_file(f3.clone());
+
+        srv.remove_path(&f3);
+        let keep = std::collections::HashSet::from([f1]);
+        srv.retain_paths(&keep);
+
+        let client = reqwest::Client::new();
+        assert_eq!(client.get(&u1).send().await.unwrap().status().as_u16(), 200);
+        let r2 = client.get(&u2).send().await.unwrap();
+        assert_eq!(r2.status().as_u16(), 404);
+        assert_eq!(
+            r2.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store, no-cache")
+        );
+        assert_eq!(client.get(&u3).send().await.unwrap().status().as_u16(), 404);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_hls_playlist_urls_extracts_init_map_and_relative_segments() {
+        let m3u = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4?tok=1\"\n#EXTINF:10.0,\nseg0.m4s?tok=1\nseg1.m4s?tok=1\n";
+        let (has_map, urls) = parse_hls_playlist_urls(m3u, "https://cdn.example.com/hls/aac_160k/playlist.m3u8");
+        assert!(has_map);
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example.com/hls/aac_160k/init.mp4?tok=1",
+                "https://cdn.example.com/hls/aac_160k/seg0.m4s?tok=1",
+                "https://cdn.example.com/hls/aac_160k/seg1.m4s?tok=1",
+            ]
+        );
     }
 }

@@ -545,8 +545,11 @@ body::before {
 }
 .modal.modal-wide { width: min(740px, 95vw); }
 .modal.player-modal { width: min(920px, 95vw); }
-.modal-header { display: flex; align-items: center; justify-content: space-between; }
+.modal-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .modal-title { font-size: 16px; font-weight: 700; color: var(--primary); }
+.player-head-meta { min-width: 0; flex: 1; }
+.player-head-meta .modal-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.player-head-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .modal-close { background: transparent; border: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 4px 8px; border-radius: 8px; }
 .modal-body-scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
 .group-box { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
@@ -770,9 +773,9 @@ body::before {
 .upnext-meta { flex: 1; min-width: 0; }
 .upnext-title { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .upnext-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.lyrics-editor-pane { display: flex; flex-direction: column; gap: 8px; }
+.lyrics-editor-pane { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; overflow-y: auto; }
 .lrc-editor-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.lrc-textarea { font-family: monospace; font-size: 13px; line-height: 1.5; resize: vertical; min-height: 250px; }
+.lrc-textarea { font-family: monospace; font-size: 13px; line-height: 1.5; resize: vertical; min-height: 180px; max-height: 45vh; }
 body.compact-mini-mode { overflow: hidden; }
 body.compact-mini-mode .app-shell { padding: 6px; gap: 0; height: 100vh; }
 body.compact-mini-mode .app-header,

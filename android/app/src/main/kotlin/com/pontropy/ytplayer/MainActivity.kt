@@ -89,8 +89,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -103,6 +106,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.pontropy.ytplayer.data.AppSection
 import com.pontropy.ytplayer.data.AppSettings
+import com.pontropy.ytplayer.data.AppThemeMode
 import com.pontropy.ytplayer.data.AppUpdateUiState
 import com.pontropy.ytplayer.data.AudioLanguages
 import com.pontropy.ytplayer.data.ChannelProfileUiState
@@ -128,11 +132,13 @@ import com.pontropy.ytplayer.ui.player.AudioEqualizerDialog
 import com.pontropy.ytplayer.ui.player.FullPlayerOverlay
 import com.pontropy.ytplayer.ui.player.MiniPlayerBar
 import com.pontropy.ytplayer.ui.search.SearchTabScreen
+import com.pontropy.ytplayer.ui.search.StreamResolveBanner
 import com.pontropy.ytplayer.ui.settings.LanSyncDialog
 import com.pontropy.ytplayer.ui.settings.SettingsTabScreen
 import com.pontropy.ytplayer.ui.settings.YouTubeWebLoginDialog
 import com.pontropy.ytplayer.ui.theme.YTPlayerTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -213,10 +219,12 @@ class MainActivity : ComponentActivity() {
                         out.write(content.toByteArray(Charsets.UTF_8))
                     } ?: error("Ошибка записи")
                 }
-                pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
-                    onSuccess = { "Плейлист .m3u8 сохранён" },
-                    onFailure = { "Ошибка экспорта: ${it.message}" },
-                )
+                withContext(Dispatchers.Main) {
+                    pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
+                        onSuccess = { "Плейлист .m3u8 сохранён" },
+                        onFailure = { "Ошибка экспорта: ${it.message}" },
+                    )
+                }
             }
         }
     }
@@ -232,13 +240,15 @@ class MainActivity : ComponentActivity() {
                         ?: error("Не удалось открыть .m3u")
                     app.libraryRepository.importM3uPlaylist("", raw)
                 }
-                pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
-                    onSuccess = { (pl, matched) ->
-                        if (pl != null) "Импортирован «${pl.name}» (совпало треков: $matched)"
-                        else "Плейлист пуст"
-                    },
-                    onFailure = { "Ошибка импорта .m3u: ${it.message}" },
-                )
+                withContext(Dispatchers.Main) {
+                    pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
+                        onSuccess = { (pl, matched) ->
+                            if (pl != null) "Импортирован «${pl.name}» (совпало треков: $matched)"
+                            else "Плейлист пуст"
+                        },
+                        onFailure = { "Ошибка импорта .m3u: ${it.message}" },
+                    )
+                }
             }
         }
     }
@@ -262,10 +272,12 @@ class MainActivity : ComponentActivity() {
                         out.write(jsonStr.toByteArray(Charsets.UTF_8))
                     } ?: error("Не удалось открыть файл для записи")
                 }
-                pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
-                    onSuccess = { "Профиль (подписки, плейлисты, история) экспортирован" },
-                    onFailure = { "Ошибка экспорта: ${it.message}" },
-                )
+                withContext(Dispatchers.Main) {
+                    pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
+                        onSuccess = { "Профиль (подписки, плейлисты, история) экспортирован" },
+                        onFailure = { "Ошибка экспорта: ${it.message}" },
+                    )
+                }
             }
         }
     }
@@ -288,12 +300,14 @@ class MainActivity : ComponentActivity() {
                         historyRepository = app.historyRepository,
                     )
                 }
-                pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
-                    onSuccess = { r ->
-                        "Импортировано: подписок +${r.subscriptionsAdded}, плейлистов +${r.playlistsAdded}, истории +${r.historyAdded}"
-                    },
-                    onFailure = { "Ошибка импорта JSON: ${it.message}" },
-                )
+                withContext(Dispatchers.Main) {
+                    pendingSnackbarMessage = System.currentTimeMillis() to res.fold(
+                        onSuccess = { r ->
+                            "Импортировано: подписок +${r.subscriptionsAdded}, плейлистов +${r.playlistsAdded}, истории +${r.historyAdded}"
+                        },
+                        onFailure = { "Ошибка импорта JSON: ${it.message}" },
+                    )
+                }
             }
         }
     }
@@ -355,6 +369,7 @@ class MainActivity : ComponentActivity() {
     @kotlin.OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isInPipState = isInPictureInPictureMode
         enableEdgeToEdge()
         applyPreferredHighRefreshRate()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -380,9 +395,19 @@ class MainActivity : ComponentActivity() {
             val loadedSettings by app.settingsRepository.settingsFlow.collectAsStateWithLifecycle(
                 initialValue = null
             )
+            val initialTheme = remember {
+                val raw = getSharedPreferences("yt_player_ui", MODE_PRIVATE).getString("theme_mode", null)
+                AppThemeMode.entries.firstOrNull { it.name == raw } ?: AppThemeMode.NOTHING_OS
+            }
             val settings = loadedSettings ?: run {
-                YTPlayerTheme { Surface(Modifier.fillMaxSize()) {} }
+                YTPlayerTheme(themeMode = initialTheme) { Surface(Modifier.fillMaxSize()) {} }
                 return@setContent
+            }
+            LaunchedEffect(settings.themeMode) {
+                getSharedPreferences("yt_player_ui", MODE_PRIVATE)
+                    .edit()
+                    .putString("theme_mode", settings.themeMode.name)
+                    .apply()
             }
             val engineState by app.engineInitState.collectAsStateWithLifecycle()
             val previewState by app.downloadController.preview.collectAsStateWithLifecycle()
@@ -416,12 +441,17 @@ class MainActivity : ComponentActivity() {
             var isFullPlayerOpen by rememberSaveable { mutableStateOf(false) }
             var pendingOpenPotokPlayer by rememberSaveable { mutableStateOf(false) }
             var isEqDialogOpen by rememberSaveable { mutableStateOf(false) }
-            var isLanSyncDialogOpen by remember { mutableStateOf(false) }
-            var isYouTubeLoginOpen by remember { mutableStateOf(false) }
+            var isLanSyncDialogOpen by rememberSaveable { mutableStateOf(false) }
+            var isYouTubeLoginOpen by rememberSaveable { mutableStateOf(false) }
             var addOnlineToPlaylistTarget by remember { mutableStateOf<SearchResultEntry?>(null) }
             var autoUpdateDialogDismissed by rememberSaveable { mutableStateOf(false) }
-            var autoUpdateInDialog by remember { mutableStateOf(false) }
-            var pickerUrls by remember { mutableStateOf<List<String>?>(null) }
+            var autoUpdateInDialog by rememberSaveable { mutableStateOf(false) }
+            var pickerUrls by rememberSaveable(
+                stateSaver = Saver<List<String>?, Array<String>>(
+                    save = { it?.toTypedArray() },
+                    restore = { it.toList() },
+                ),
+            ) { mutableStateOf<List<String>?>(null) }
             var clipboardPromptUrl by remember { mutableStateOf<String?>(null) }
             var lastPromptedClipboardUrl by remember { mutableStateOf<String?>(null) }
 
@@ -540,6 +570,11 @@ class MainActivity : ComponentActivity() {
                 isFullPlayerOpen = false
                 pendingSharedUrl = null
                 val targetSection = if (UrlValidator.isMusicSectionUrl(shared)) AppSection.MUSIC else AppSection.VIDEO
+                if (targetSection != settings.activeSection) {
+                    app.downloadController.clearSearch()
+                    app.downloadController.closeChannelProfile()
+                    app.downloadController.closeMusicArtistProfile()
+                }
                 app.settingsRepository.setActiveSection(targetSection)
                 app.downloadController.clearPlaylistState()
                 if (!UrlValidator.isPurePlaylistUrl(shared)) {
@@ -562,9 +597,14 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(openFullPlayerNonce, playerState.currentEntry?.id) {
-                if (openFullPlayerNonce > 0 && playerState.currentEntry != null) {
-                    isFullPlayerOpen = true
-                    openFullPlayerNonce = 0
+                if (openFullPlayerNonce > 0) {
+                    if (playerState.currentEntry != null) {
+                        isFullPlayerOpen = true
+                        openFullPlayerNonce = 0
+                    } else {
+                        delay(1200L)
+                        openFullPlayerNonce = 0
+                    }
                 }
             }
 
@@ -579,6 +619,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val tabStateHolder = rememberSaveableStateHolder()
             YTPlayerTheme(themeMode = settings.themeMode) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     if (!isInPipState) {
@@ -601,6 +642,12 @@ class MainActivity : ComponentActivity() {
                         } else null
 
                         val overlayHeaderTitle = activeChannelTitle ?: activeMusicArtistTitle
+                        LaunchedEffect(currentTab, overlayHeaderTitle) {
+                            if (currentTab != AppTab.SEARCH || overlayHeaderTitle != null) {
+                                wasSearchFieldFocused = false
+                                isSearchHistoryOpen = false
+                            }
+                        }
                         val handleSearchOverlayBack: () -> Unit = {
                             if (activeChannelTitle != null) {
                                 app.downloadController.closeChannelProfile()
@@ -728,6 +775,10 @@ class MainActivity : ComponentActivity() {
                                     .fillMaxSize()
                                     .padding(innerPadding),
                             ) {
+                                StreamResolveBanner(
+                                    streamResolveState = streamResolveState,
+                                    onDismiss = { app.downloadController.clearStreamResolveState() },
+                                )
                                 clipboardPromptUrl?.let { clipUrl ->
                                     Surface(
                                         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -805,7 +856,8 @@ class MainActivity : ComponentActivity() {
                                 }
 
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                    when (currentTab) {
+                                    tabStateHolder.SaveableStateProvider(currentTab) {
+                                        when (currentTab) {
                                         AppTab.DOWNLOAD -> {
                                             DownloadTabScreen(
                                                 activeSection = activeSection,
@@ -1025,8 +1077,27 @@ class MainActivity : ComponentActivity() {
                                                 playlists = userPlaylists,
                                                 activeMediaId = playerState.currentEntry?.id,
                                                 onPlayFromList = { list, idx ->
-                                                    app.playerController.playPlaylist(list, idx)
-                                                    isFullPlayerOpen = true
+                                                    val target = list.getOrNull(idx)
+                                                    val needsResolve = target != null &&
+                                                        target.isRemoteStream &&
+                                                        target.streamUrl.isNullOrBlank() &&
+                                                        target.filePath.isBlank()
+                                                    if (needsResolve) {
+                                                        scope.launch {
+                                                            app.playerController.awaitPlayPlaylist(list, idx)
+                                                            val playing = app.playerController.state.value.currentEntry
+                                                            if (playing != null &&
+                                                                (playing.id.removePrefix("stream_") == target.id.removePrefix("stream_") ||
+                                                                    (target.sourceUrl.isNotBlank() && playing.sourceUrl == target.sourceUrl)) &&
+                                                                (!playing.streamUrl.isNullOrBlank() || playing.filePath.isNotBlank())
+                                                            ) {
+                                                                isFullPlayerOpen = true
+                                                            }
+                                                        }
+                                                    } else {
+                                                        app.playerController.playPlaylist(list, idx)
+                                                        isFullPlayerOpen = true
+                                                    }
                                                 },
                                                 onPlayNext = { entry ->
                                                     app.playerController.playNext(entry)
@@ -1229,7 +1300,11 @@ class MainActivity : ComponentActivity() {
                                                     scope.launch { app.settingsRepository.setMusicTreeUri(null) }
                                                 },
                                                 onThemeSelected = { t ->
-                                                    scope.launch { app.settingsRepository.setThemeMode(t) }
+                                                    getSharedPreferences("yt_player_ui", MODE_PRIVATE)
+                                                        .edit()
+                                                        .putString("theme_mode", t.name)
+                                                        .apply()
+                                                    app.appScope.launch { app.settingsRepository.setThemeMode(t) }
                                                 },
                                                 onExportToggle = { enabled ->
                                                     scope.launch {
@@ -1252,7 +1327,9 @@ class MainActivity : ComponentActivity() {
                                                         app.settingsRepository.setHasCookiesFile(false)
                                                     }
                                                 },
-                                                onUpdateYtDlp = { app.downloadController.updateYtDlp() },
+                                                onUpdateYtDlp = {
+                                                    app.appScope.async { app.downloadController.updateYtDlp() }.await()
+                                                },
                                                 onSkipDuplicatesToggle = { enabled ->
                                                     scope.launch { app.settingsRepository.setSkipDuplicates(enabled) }
                                                 },
@@ -1269,12 +1346,14 @@ class MainActivity : ComponentActivity() {
                                                     scope.launch { app.settingsRepository.setSmartMusicFolders(enabled) }
                                                 },
                                                 onReorganizeMusicLibrary = {
-                                                    runCatching {
-                                                        app.libraryRepository.reorganizeMusicLibrary { movedMap ->
-                                                            app.historyRepository.updateMovedPaths(movedMap)
-                                                            app.playerController.updateMovedPaths(movedMap)
+                                                    app.appScope.async {
+                                                        runCatching {
+                                                            app.libraryRepository.reorganizeMusicLibrary { movedMap ->
+                                                                app.historyRepository.updateMovedPaths(movedMap)
+                                                                app.playerController.updateMovedPaths(movedMap)
+                                                            }
                                                         }
-                                                    }
+                                                    }.await()
                                                 },
                                                 onClipboardPromptToggle = { enabled ->
                                                     scope.launch { app.settingsRepository.setClipboardQuickPrompt(enabled) }
@@ -1302,7 +1381,7 @@ class MainActivity : ComponentActivity() {
                                                     scope.launch { app.settingsRepository.setSplitChapters(enabled) }
                                                 },
                                                 onPoTokenChanged = { tok ->
-                                                    scope.launch { app.settingsRepository.setPoToken(tok) }
+                                                    app.appScope.launch { app.settingsRepository.setPoToken(tok) }
                                                 },
                                                 onWidgetThemeSelected = { theme ->
                                                     scope.launch { app.settingsRepository.setWidgetTheme(theme) }
@@ -1314,12 +1393,13 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                     }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    pickerUrls?.let { urlsToPick ->
+                    pickerUrls?.takeIf { !isInPipState }?.let { urlsToPick ->
                         DownloadPickerSheet(
                             urls = urlsToPick,
                             settings = settings,
@@ -1343,7 +1423,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    if (musicSourceProbeState !is MusicSourceProbeState.Idle) {
+                    if (!isInPipState && musicSourceProbeState !is MusicSourceProbeState.Idle) {
                         MusicSourcePickerSheet(
                             state = musicSourceProbeState,
                             settings = settings,
@@ -1371,7 +1451,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    if (isEqDialogOpen) {
+                    if (!isInPipState && isEqDialogOpen) {
                         AudioEqualizerDialog(
                             state = playerState,
                             controller = app.playerController,
@@ -1380,7 +1460,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    if (isYouTubeLoginOpen) {
+                    if (!isInPipState && isYouTubeLoginOpen) {
                         YouTubeWebLoginDialog(
                             onCookiesCaptured = { netscapeText ->
                                 isYouTubeLoginOpen = false
@@ -1396,7 +1476,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    addOnlineToPlaylistTarget?.let { targetOnline ->
+                    addOnlineToPlaylistTarget?.takeIf { !isInPipState }?.let { targetOnline ->
                         AlertDialog(
                             onDismissRequest = { addOnlineToPlaylistTarget = null },
                             title = { Text("Добавить в плейлист") },
@@ -1440,7 +1520,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    if (isLanSyncDialogOpen) {
+                    if (!isInPipState && isLanSyncDialogOpen) {
                         LanSyncDialog(
                             settings = settings,
                             libraryRepository = app.libraryRepository,
@@ -1454,8 +1534,18 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    LaunchedEffect(updateState, autoUpdateInDialog) {
+                        val us = updateState
+                        if (autoUpdateInDialog && us is AppUpdateUiState.Error) {
+                            autoUpdateInDialog = false
+                            snackbarHostState.showSnackbar("Ошибка обновления: ${us.message}")
+                        }
+                    }
+
                     // Startup / Auto-detected App Update Dialog
-                    val shouldShowAutoUpdatePopup = !autoUpdateDialogDismissed &&
+                    val shouldShowAutoUpdatePopup = !isInPipState &&
+                        !isFullPlayerOpen &&
+                        !autoUpdateDialogDismissed &&
                         settings.autoCheckAppUpdates &&
                         currentTab != AppTab.SETTINGS &&
                         when (val us = updateState) {
@@ -1618,6 +1708,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isInPipState = isInPictureInPictureMode
         windowFocusTick++
     }
 
@@ -1866,6 +1957,10 @@ private fun TopBarSearchField(
     onClear: () -> Unit,
     onSubmit: () -> Unit,
 ) {
+    val latestOnFocusChanged by rememberUpdatedState(onFocusChanged)
+    DisposableEffect(Unit) {
+        onDispose { latestOnFocusChanged(false) }
+    }
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,

@@ -218,9 +218,19 @@ pub fn save_history(history: &[DownloadHistoryEntry], path_override: Option<&Pat
         history
     };
     let json = serde_json::to_string_pretty(trimmed).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, format!("{json}\n")).map_err(|e| format!("Ошибка записи истории: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("Ошибка сохранения истории: {e}"))?;
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(e) = fs::write(&tmp, format!("{json}\n")) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Ошибка записи истории: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Ошибка сохранения истории: {e}"));
+    }
     Ok(path)
 }
 

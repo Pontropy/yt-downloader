@@ -92,8 +92,10 @@ class LanSyncServer(
         startMutex.withLock {
             stopInternal(bumpGeneration = false)
             val myGen = startGeneration.incrementAndGet()
+            var createdSocket: ServerSocket? = null
         runCatching {
             val socket = ServerSocket(0)
+            createdSocket = socket
             if (myGen != startGeneration.get()) {
                 runCatching { socket.close() }
                 return@withContext LanServerUiState(active = false)
@@ -190,6 +192,11 @@ class LanSyncServer(
                 BarcodeEncoder().encodeBitmap(syncUrl, BarcodeFormat.QR_CODE, 480, 480)
             }.getOrNull()
 
+            if (myGen != startGeneration.get() || socket.isClosed) {
+                runCatching { socket.close() }
+                return@withContext LanServerUiState(active = false)
+            }
+
             acceptJob = serverScope.launch {
                 while (isActive && !socket.isClosed) {
                     val client = runCatching { socket.accept() }.getOrNull() ?: break
@@ -221,6 +228,8 @@ class LanSyncServer(
                 transferredTracks = 0,
             )
         }.getOrElse { err ->
+            runCatching { createdSocket?.close() }
+            if (serverSocket === createdSocket) serverSocket = null
             LanServerUiState(active = false, error = err.message ?: "Не удалось запустить сервер")
         }
         }
@@ -562,7 +571,12 @@ internal fun parseHttpRangeHeader(rangeHeader: String?, fileLength: Long): LongR
     if (dash < 0) return null
     val s = spec.substring(0, dash).toLongOrNull() ?: return null
     if (s !in 0 until fileLength) return null
-    val e = spec.substring(dash + 1).toLongOrNull()
+    val endStr = spec.substring(dash + 1)
+    val e = if (endStr.isEmpty()) {
+        null
+    } else {
+        endStr.toLongOrNull() ?: return null
+    }
     val candEnd = (e ?: (fileLength - 1L)).coerceAtMost(fileLength - 1L)
     return if (candEnd >= s) s..candEnd else null
 }

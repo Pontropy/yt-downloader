@@ -195,7 +195,7 @@ impl<'de> Deserialize<'de> for SavedLanPeer {
             #[serde(default)]
             ip: String,
             #[serde(default)]
-            port: u16,
+            port: Option<u16>,
             #[serde(default)]
             pin: String,
             #[serde(alias = "last_used_at_millis", default, deserialize_with = "de_epoch_secs_flex")]
@@ -205,8 +205,8 @@ impl<'de> Deserialize<'de> for SavedLanPeer {
         let target = if !h.target.trim().is_empty() {
             h.target.trim().to_string()
         } else if !h.ip.trim().is_empty() {
-            if h.port > 0 {
-                format!("http://{}:{}", h.ip.trim(), h.port)
+            if h.port.unwrap_or(0) > 0 {
+                format!("http://{}:{}", h.ip.trim(), h.port.unwrap_or(0))
             } else {
                 format!("http://{}", h.ip.trim())
             }
@@ -1376,5 +1376,14 @@ mod tests {
         assert!(warn.is_none());
         assert_eq!(reloaded.music_volume, 1.0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_lan_peer_accepts_null_port_field() {
+        let json = r#"{"ip":"192.168.1.44","port":null,"name":"Phone","pin":"1234"}"#;
+        let peer: SavedLanPeer = serde_json::from_str(json).expect("null port must deserialize");
+        assert_eq!(peer.name, "Phone");
+        assert_eq!(peer.target, "http://192.168.1.44");
+        assert_eq!(peer.pin, "1234");
     }
 }

@@ -528,7 +528,7 @@ fn build_client_with_timeouts(proxy_setting: &str, total_timeout_secs: Option<u6
         }
         Some(p) => {
             let px = Proxy::all(&p).map_err(|e| format!("Некорректный прокси '{p}': {e}"))?;
-            builder = builder.proxy(px);
+            builder = builder.proxy(px).http1_only();
         }
         None => {}
     }

@@ -184,19 +184,25 @@ class MusicPlayerWidgetProvider : AppWidgetProvider() {
             )
         }
 
+        private data class CoverCache(
+            val sig: String,
+            val bitmap: Bitmap?,
+        )
+
+        private val coverCacheLock = Any()
+
         @Volatile
-        private var cachedCoverSig: String? = null
-        @Volatile
-        private var cachedCoverBmp: Bitmap? = null
+        private var coverCache: CoverCache? = null
 
         private fun loadCoverBitmap(thumbnailUrl: String?, filePath: String?): Bitmap? {
+            if (thumbnailUrl.isNullOrBlank() && filePath.isNullOrBlank()) return null
             val sig = "${thumbnailUrl.orEmpty()}|${filePath.orEmpty()}"
-            if (sig.isNotBlank() && sig == cachedCoverSig) {
-                return cachedCoverBmp
-            }
+            coverCache?.takeIf { it.sig == sig }?.let { return it.bitmap }
             val loaded = decodeCoverBitmapUncached(thumbnailUrl, filePath)
-            cachedCoverSig = sig
-            cachedCoverBmp = loaded
+            synchronized(coverCacheLock) {
+                coverCache?.takeIf { it.sig == sig }?.let { return it.bitmap }
+                coverCache = CoverCache(sig, loaded)
+            }
             return loaded
         }
 

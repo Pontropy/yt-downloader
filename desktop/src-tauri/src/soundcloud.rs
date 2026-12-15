@@ -23,14 +23,24 @@ pub async fn get_soundcloud_client_id(proxy_setting: &str, force_refresh: bool) 
             return cid;
         }
     }
-    if let Ok(client) = build_http_client(proxy_setting, 10) {
-        if let Ok(resp) = client.get("https://soundcloud.com").send().await {
+    if let Ok(client) = build_http_client(proxy_setting, 15) {
+        if let Ok(resp) = client
+            .get("https://soundcloud.com")
+            .header("Accept-Encoding", "identity")
+            .send()
+            .await
+        {
             if let Ok(html) = resp.text().await {
                 let script_re = Regex::new(r#"https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js"#).unwrap();
-                let cid_re = Regex::new(r#"client_id\s*:\s*"([a-zA-Z0-9]{20,40})""#).unwrap();
+                let cid_re = Regex::new(r#"(?:client_id\s*:\s*"|client_id=)([a-zA-Z0-9_-]{20,48})"#).unwrap();
                 let scripts: Vec<&str> = script_re.find_iter(&html).map(|m| m.as_str()).collect();
                 for s_url in scripts.iter().rev().take(6) {
-                    if let Ok(s_resp) = client.get(*s_url).send().await {
+                    if let Ok(s_resp) = client
+                        .get(*s_url)
+                        .header("Accept-Encoding", "identity")
+                        .send()
+                        .await
+                    {
                         if let Ok(js) = s_resp.text().await {
                             if let Some(cap) = cid_re.captures(&js) {
                                 let cid = cap[1].to_string();
@@ -166,7 +176,7 @@ pub fn parse_soundcloud_collection(root: &Value) -> Vec<SearchResultEntry> {
             },
             title,
             artist,
-            album: "SoundCloud".into(),
+            album: String::new(),
             duration_seconds: dur_sec,
             duration_label: format_duration_seconds(dur_sec),
             thumbnail_url: artwork,
@@ -191,10 +201,12 @@ pub async fn resolve_soundcloud_stream(
     let client = build_http_client(proxy_setting, 12)?;
     let mut cid = get_soundcloud_client_id(proxy_setting, false).await;
 
+    let mut hls_fallback: Option<String> = None;
+
     for attempt in 0..2 {
         let mut unauthorized = false;
 
-        // 1. Direct progressive transcoding URL (instant LieMusic-style resolution)
+        // 1. Direct transcoding URL (progressive immediately; open HLS saved as fallback)
         if let Some(hint) = stream_hint {
             if let Some(tc_url) = hint.strip_prefix("sc_transcoding:") {
                 let fetch_url = format!("{tc_url}?client_id={}", urlencoding::encode(&cid));
@@ -203,16 +215,21 @@ pub async fn resolve_soundcloud_stream(
                         unauthorized = true;
                     } else if let Ok(data) = resp.json::<Value>().await {
                         if let Some(media_url) = data.get("url").and_then(|u| u.as_str()) {
-                            if media_url.starts_with("http") && !media_url.contains(".m3u8") {
-                                return Ok(ResolvedStreamBundle {
-                                    stream_url: media_url.to_string(),
-                                    audio_stream_url: None,
-                                    user_agent: None,
-                                    height: None,
-                                    fps: None,
-                                    headers: HashMap::new(),
-                                    audio_headers: HashMap::new(),
-                                });
+                            if media_url.starts_with("http") {
+                                if !media_url.contains(".m3u8") {
+                                    return Ok(ResolvedStreamBundle {
+                                        stream_url: media_url.to_string(),
+                                        audio_stream_url: None,
+                                        user_agent: None,
+                                        height: None,
+                                        fps: None,
+                                        headers: HashMap::new(),
+                                        audio_headers: HashMap::new(),
+                                    });
+                                }
+                                if hls_fallback.is_none() {
+                                    hls_fallback = Some(media_url.to_string());
+                                }
                             }
                         }
                     }
@@ -238,16 +255,21 @@ pub async fn resolve_soundcloud_stream(
                                 unauthorized = true;
                             } else if let Ok(md) = mr.json::<Value>().await {
                                 if let Some(media_url) = md.get("url").and_then(|u| u.as_str()) {
-                                    if media_url.starts_with("http") && !media_url.contains(".m3u8") {
-                                        return Ok(ResolvedStreamBundle {
-                                            stream_url: media_url.to_string(),
-                                            audio_stream_url: None,
-                                            user_agent: None,
-                                            height: None,
-                                            fps: None,
-                                            headers: HashMap::new(),
-                                            audio_headers: HashMap::new(),
-                                        });
+                                    if media_url.starts_with("http") {
+                                        if !media_url.contains(".m3u8") {
+                                            return Ok(ResolvedStreamBundle {
+                                                stream_url: media_url.to_string(),
+                                                audio_stream_url: None,
+                                                user_agent: None,
+                                                height: None,
+                                                fps: None,
+                                                headers: HashMap::new(),
+                                                audio_headers: HashMap::new(),
+                                            });
+                                        }
+                                        if hls_fallback.is_none() {
+                                            hls_fallback = Some(media_url.to_string());
+                                        }
                                     }
                                 }
                             }
@@ -262,6 +284,18 @@ pub async fn resolve_soundcloud_stream(
             continue;
         }
         break;
+    }
+
+    if let Some(hls_url) = hls_fallback {
+        return Ok(ResolvedStreamBundle {
+            stream_url: hls_url,
+            audio_stream_url: None,
+            user_agent: None,
+            height: None,
+            fps: None,
+            headers: HashMap::new(),
+            audio_headers: HashMap::new(),
+        });
     }
 
     // 3. Fallback via yt-dlp on SoundCloud permalink
@@ -304,6 +338,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "sc_98765");
         assert_eq!(list[0].artist, "DJ Fox");
+        assert_eq!(list[0].album, "");
         assert_eq!(list[0].duration_seconds, 185);
         assert_eq!(
             list[0].thumbnail_url.as_deref(),

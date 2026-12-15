@@ -105,6 +105,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -266,18 +267,17 @@ fun FullPlayerOverlay(
     modifier: Modifier = Modifier,
 ) {
     val entry = state.currentEntry ?: return
-    val livePositionMs by positionMsFlow.collectAsState()
     val context = LocalContext.current
     val activity = context as? Activity
-    var isFullscreenLandscape by remember { mutableStateOf(false) }
+    var isFullscreenLandscape by rememberSaveable { mutableStateOf(false) }
     var isScreenLocked by remember { mutableStateOf(false) }
-    var showSleepDialog by remember { mutableStateOf(false) }
-    var showEqDialog by remember { mutableStateOf(false) }
-    var showAudioTracksDialog by remember { mutableStateOf(false) }
-    var showSubtitleTracksDialog by remember { mutableStateOf(false) }
-    var showSyncedLyrics by remember { mutableStateOf(false) }
-    var showQueueDialog by remember { mutableStateOf(false) }
-    var showLyricsEditorDialog by remember { mutableStateOf(false) }
+    var showSleepDialog by rememberSaveable { mutableStateOf(false) }
+    var showEqDialog by rememberSaveable { mutableStateOf(false) }
+    var showAudioTracksDialog by rememberSaveable { mutableStateOf(false) }
+    var showSubtitleTracksDialog by rememberSaveable { mutableStateOf(false) }
+    var showSyncedLyrics by rememberSaveable { mutableStateOf(false) }
+    var showQueueDialog by rememberSaveable { mutableStateOf(false) }
+    var showLyricsEditorDialog by rememberSaveable { mutableStateOf(false) }
     val visualizerBars by controller.visualizerBars.collectAsStateWithLifecycle()
 
     DisposableEffect(activity) {
@@ -333,6 +333,7 @@ fun FullPlayerOverlay(
         }
     }
 
+    val latestIsInPip by rememberUpdatedState(isInPictureInPicture)
     DisposableEffect(activity) {
         onDispose {
             val act = activity ?: return@onDispose
@@ -340,7 +341,7 @@ fun FullPlayerOverlay(
             win?.let {
                 WindowCompat.getInsetsController(it, it.decorView).show(WindowInsetsCompat.Type.systemBars())
             }
-            if (act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+            if (!latestIsInPip && act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
                 act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 win?.decorView?.postDelayed(
                     {
@@ -364,6 +365,8 @@ fun FullPlayerOverlay(
     }
 
     BackHandler(enabled = !isInPictureInPicture) {
+        isSeekDragging = false
+        isScreenLocked = false
         if (isFullscreenLandscape) {
             isFullscreenLandscape = false
         } else {
@@ -462,7 +465,7 @@ fun FullPlayerOverlay(
                 )
                 VideoGestureOverlay(
                     locked = isScreenLocked,
-                    currentPosMs = livePositionMs,
+                    positionMsFlow = positionMsFlow,
                     durationMs = state.durationMs,
                     onSingleTap = { showControls = !showControls },
                     onSeekDelta = { delta -> controller.seekBy(delta) },
@@ -705,7 +708,7 @@ fun FullPlayerOverlay(
                             modifier = Modifier.fillMaxSize(),
                         )
                         VideoGestureOverlay(
-                            currentPosMs = livePositionMs,
+                            positionMsFlow = positionMsFlow,
                             durationMs = state.durationMs,
                             onSingleTap = { controller.togglePlayPause() },
                             onSeekDelta = { delta -> controller.seekBy(delta) },
@@ -1194,6 +1197,14 @@ private fun PlayerSeekSection(
     val positionMs by positionMsFlow.collectAsStateWithLifecycle()
     val duration = durationMs.coerceAtLeast(1L)
     var isDragging by remember { mutableStateOf(false) }
+    val latestOnDragStateChanged by rememberUpdatedState(onDragStateChanged)
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isDragging) {
+                latestOnDragStateChanged(false)
+            }
+        }
+    }
     var dragProgress by remember { mutableFloatStateOf(0f) }
     val sliderValue = if (isDragging) {
         dragProgress
@@ -1286,9 +1297,9 @@ private fun VideoGestureOverlay(
     onSingleTap: () -> Unit,
     onSeekDelta: (Long) -> Unit,
     onTogglePlayPause: () -> Unit,
+    positionMsFlow: StateFlow<Long>,
     modifier: Modifier = Modifier,
     locked: Boolean = false,
-    currentPosMs: Long = 0L,
     durationMs: Long = 0L,
 ) {
     val context = LocalContext.current
@@ -1308,7 +1319,7 @@ private fun VideoGestureOverlay(
     val latestSeekDelta by rememberUpdatedState(onSeekDelta)
     val latestTogglePlay by rememberUpdatedState(onTogglePlayPause)
     val latestLocked by rememberUpdatedState(locked)
-    val latestPosMs by rememberUpdatedState(currentPosMs)
+    val latestPositionMsFlow by rememberUpdatedState(positionMsFlow)
     val latestDurationMs by rememberUpdatedState(durationMs)
 
     LaunchedEffect(hudSeq) {
@@ -1366,7 +1377,7 @@ private fun VideoGestureOverlay(
                         accumHorizontalDeltaMs += stepMs
                         val sign = if (accumHorizontalDeltaMs >= 0L) "+" else ""
                         val secs = accumHorizontalDeltaMs / 1000L
-                        val previewPos = (latestPosMs + accumHorizontalDeltaMs).coerceAtLeast(0L)
+                        val previewPos = (latestPositionMsFlow.value + accumHorizontalDeltaMs).coerceAtLeast(0L)
                             .let { if (latestDurationMs > 0L) it.coerceAtMost(latestDurationMs) else it }
                         hudIcon = if (accumHorizontalDeltaMs >= 0L) Icons.Default.FastForward else Icons.Default.FastRewind
                         hudLabel = "${sign}${secs} сек • ${formatDurationMillis(previewPos)}"
@@ -1974,8 +1985,8 @@ private fun LyricsEditorDialog(
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var editorText by remember(entryId) { mutableStateOf(initialText) }
-    var activeLineIdx by remember(entryId) { mutableIntStateOf(0) }
+    var editorText by rememberSaveable(entryId) { mutableStateOf(initialText) }
+    var activeLineIdx by rememberSaveable(entryId) { mutableIntStateOf(0) }
     val tsPrefixRegex = remember { Regex("""^(\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+""") }
 
     AlertDialog(
@@ -1985,7 +1996,9 @@ private fun LyricsEditorDialog(
             val splitLines = editorText.split('\n')
             val nextStampIdx = (activeLineIdx until splitLines.size).firstOrNull { splitLines[it].isNotBlank() }
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
@@ -2033,12 +2046,32 @@ private fun LyricsEditorDialog(
                 }
                 OutlinedTextField(
                     value = editorText,
-                    onValueChange = {
-                        editorText = it
-                        val lineCount = it.split('\n').size
-                        if (activeLineIdx >= lineCount) {
-                            activeLineIdx = (lineCount - 1).coerceAtLeast(0)
+                    onValueChange = { newText ->
+                        val oldLines = editorText.split('\n')
+                        val newLines = newText.split('\n')
+                        val maxNewIdx = (newLines.size - 1).coerceAtLeast(0)
+                        if (oldLines.size != newLines.size) {
+                            val minLen = minOf(oldLines.size, newLines.size)
+                            var prefix = 0
+                            while (prefix < minLen && oldLines[prefix] == newLines[prefix]) {
+                                prefix++
+                            }
+                            var suffix = 0
+                            while (suffix < minLen - prefix &&
+                                oldLines[oldLines.lastIndex - suffix] == newLines[newLines.lastIndex - suffix]
+                            ) {
+                                suffix++
+                            }
+                            activeLineIdx = when {
+                                activeLineIdx < prefix -> activeLineIdx.coerceIn(0, maxNewIdx)
+                                activeLineIdx >= oldLines.size - suffix ->
+                                    (activeLineIdx + (newLines.size - oldLines.size)).coerceIn(0, maxNewIdx)
+                                else -> activeLineIdx.coerceIn(0, maxNewIdx)
+                            }
+                        } else if (activeLineIdx > maxNewIdx) {
+                            activeLineIdx = maxNewIdx
                         }
+                        editorText = newText
                     },
                     placeholder = { Text("[00:12.50] Первая строка...") },
                     minLines = 7,

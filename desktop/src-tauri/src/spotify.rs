@@ -270,7 +270,7 @@ pub async fn search_spotify_catalog(
             let album = item
                 .get("collectionName")
                 .and_then(|v| v.as_str())
-                .unwrap_or("Spotify Match")
+                .unwrap_or("")
                 .trim()
                 .to_string();
             let dur_sec = item.get("trackTimeMillis").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;

@@ -147,12 +147,23 @@ fun SettingsTabScreen(
             lastCommittedPo = settings.poToken
         }
     }
-    LaunchedEffect(poDraft) {
+    LaunchedEffect(poDraft, settings.poToken) {
         val trimmed = poDraft.trim()
         if (trimmed != settings.poToken) {
             delay(400L)
-            lastCommittedPo = trimmed
-            onPoTokenChanged(trimmed)
+            if (poDraft.trim() == trimmed) {
+                lastCommittedPo = trimmed
+                onPoTokenChanged(trimmed)
+            }
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            val trimmed = poDraft.trim()
+            if (trimmed != lastCommittedPo) {
+                lastCommittedPo = trimmed
+                onPoTokenChanged(trimmed)
+            }
         }
     }
 

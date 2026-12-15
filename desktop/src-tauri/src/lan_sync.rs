@@ -229,12 +229,61 @@ impl LanSyncManager {
             .map_err(|e| format!("Не удалось получить порт: {e}"))?
             .port();
 
-        let ips = detect_lan_ipv4_candidates();
+        let tracks_owned = tracks.to_vec();
+        let (ips, host_name, track_files, manifest_tracks) =
+            tokio::task::spawn_blocking(move || {
+                let ips = detect_lan_ipv4_candidates();
+                let host_name = detect_host_name();
+                let mut track_files = Vec::with_capacity(tracks_owned.len());
+                let mut manifest_tracks = Vec::with_capacity(tracks_owned.len());
+                for (idx, tr) in tracks_owned.into_iter().enumerate() {
+                    let pb = PathBuf::from(&tr.path);
+                    let lrc_exists = lrc_sidecar_path(&pb).is_file();
+                    let has_cover =
+                        tr.cover_url.is_some() || extract_audio_cover_bytes(&pb).is_some();
+                    track_files.push(pb);
+                    manifest_tracks.push(LanTrackManifestItem {
+                        index: idx,
+                        id: tr.id,
+                        filename: tr.filename,
+                        title: tr.title,
+                        artist: tr.artist,
+                        album: tr.album,
+                        format: tr.format,
+                        duration_seconds: tr.duration_seconds,
+                        size_bytes: tr.size_bytes,
+                        has_lrc: lrc_exists,
+                        has_cover,
+                        download_path: format!("/api/track/{idx}"),
+                        lrc_path: if lrc_exists {
+                            Some(format!("/api/lrc/{idx}"))
+                        } else {
+                            None
+                        },
+                        cover_path: if has_cover {
+                            Some(format!("/api/cover/{idx}"))
+                        } else {
+                            None
+                        },
+                        genre: tr.genre,
+                        year: tr.year,
+                        track_number: tr.track_number,
+                        is_video: tr.is_video,
+                    });
+                }
+                (ips, host_name, track_files, manifest_tracks)
+            })
+            .await
+            .map_err(|e| format!("Ошибка подготовки LAN-передачи: {e}"))?;
+
+        if self.generation.load(Ordering::SeqCst) != start_gen {
+            return Err("LAN-передача была остановлена.".into());
+        }
+
         let primary_ip = ips
             .first()
             .cloned()
             .unwrap_or_else(|| "127.0.0.1".to_string());
-        let host_name = detect_host_name();
         let token = generate_pin_token();
 
         let sync_url = format!(
@@ -249,35 +298,6 @@ impl LanSyncManager {
             .collect();
 
         let qr_svg = render_qr_svg(&sync_url)?;
-
-        let mut track_files = Vec::with_capacity(tracks.len());
-        let mut manifest_tracks = Vec::with_capacity(tracks.len());
-        for (idx, tr) in tracks.iter().enumerate() {
-            let pb = PathBuf::from(&tr.path);
-            let lrc_exists = lrc_sidecar_path(&pb).is_file();
-            let has_cover = tr.cover_url.is_some() || extract_audio_cover_bytes(&pb).is_some();
-            track_files.push(pb);
-            manifest_tracks.push(LanTrackManifestItem {
-                index: idx,
-                id: tr.id.clone(),
-                filename: tr.filename.clone(),
-                title: tr.title.clone(),
-                artist: tr.artist.clone(),
-                album: tr.album.clone(),
-                format: tr.format.clone(),
-                duration_seconds: tr.duration_seconds,
-                size_bytes: tr.size_bytes,
-                has_lrc: lrc_exists,
-                has_cover,
-                download_path: format!("/api/track/{idx}"),
-                lrc_path: if lrc_exists { Some(format!("/api/lrc/{idx}")) } else { None },
-                cover_path: if has_cover { Some(format!("/api/cover/{idx}")) } else { None },
-                genre: tr.genre.clone(),
-                year: tr.year.clone(),
-                track_number: tr.track_number,
-                is_video: tr.is_video,
-            });
-        }
 
         let path_to_filename = |raw: &str| -> String {
             PathBuf::from(raw)
@@ -476,11 +496,12 @@ fn extract_query_param(target: &str, key: &str) -> Option<String> {
     None
 }
 
-async fn write_json_or_bytes(
+async fn write_http_head_or_bytes(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
     body: &[u8],
+    send_body: bool,
 ) -> Result<(), std::io::Error> {
     let hdr = format!(
         "HTTP/1.1 {status}\r\n\
@@ -491,10 +512,19 @@ async fn write_json_or_bytes(
         body.len()
     );
     stream.write_all(hdr.as_bytes()).await?;
-    if !body.is_empty() {
+    if send_body && !body.is_empty() {
         stream.write_all(body).await?;
     }
     Ok(())
+}
+
+async fn write_json_or_bytes(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), std::io::Error> {
+    write_http_head_or_bytes(stream, status, content_type, body, true).await
 }
 
 async fn read_lan_http_head(stream: &mut TcpStream) -> Result<String, ()> {
@@ -591,7 +621,7 @@ async fn handle_lan_connection(
             "subscription_count": sess.manifest.profile.subscribed_channels.len(),
         });
         let body = serde_json::to_vec(&payload).unwrap_or_default();
-        let _ = write_json_or_bytes(&mut stream, "200 OK", "application/json; charset=utf-8", &body).await;
+        let _ = write_http_head_or_bytes(&mut stream, "200 OK", "application/json; charset=utf-8", &body, method != "HEAD").await;
         return Ok(());
     }
 
@@ -602,7 +632,7 @@ async fn handle_lan_connection(
             }
         }
         let body = serde_json::to_vec(&sess.manifest).unwrap_or_default();
-        let _ = write_json_or_bytes(&mut stream, "200 OK", "application/json; charset=utf-8", &body).await;
+        let _ = write_http_head_or_bytes(&mut stream, "200 OK", "application/json; charset=utf-8", &body, method != "HEAD").await;
         return Ok(());
     }
 
@@ -680,7 +710,7 @@ async fn handle_lan_connection(
             if let Some(track_path) = sess.track_files.get(idx) {
                 let lrc = lrc_sidecar_path(track_path);
                 if let Ok(bytes) = tokio::fs::read(&lrc).await {
-                    let _ = write_json_or_bytes(&mut stream, "200 OK", "text/plain; charset=utf-8", &bytes).await;
+                    let _ = write_http_head_or_bytes(&mut stream, "200 OK", "text/plain; charset=utf-8", &bytes, method != "HEAD").await;
                     return Ok(());
                 }
             }
@@ -697,7 +727,7 @@ async fn handle_lan_connection(
                     .ok()
                     .flatten();
                 if let Some((mime, bytes)) = cov_opt {
-                    let _ = write_json_or_bytes(&mut stream, "200 OK", &mime, &bytes).await;
+                    let _ = write_http_head_or_bytes(&mut stream, "200 OK", &mime, &bytes, method != "HEAD").await;
                     return Ok(());
                 }
             }
@@ -722,6 +752,27 @@ pub struct PhonePullResult {
     pub imported_paths: Vec<String>,
 }
 
+fn authority_has_explicit_port(url_str: &str) -> bool {
+    let Some((_, after_scheme)) = url_str.split_once("://") else {
+        return false;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((_, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        return after_bracket
+            .strip_prefix(':')
+            .map(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false);
+    }
+    host_port
+        .rsplit_once(':')
+        .map(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
 pub fn parse_lan_sync_target(target: &str, pin_override: Option<&str>) -> Result<(String, String), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -740,7 +791,14 @@ pub fn parse_lan_sync_target(target: &str, pin_override: Option<&str>) -> Result
         .host_str()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "В адресе отсутствует IP или хост.".to_string())?;
-    let port = parsed.port().unwrap_or(8765);
+    let port = if authority_has_explicit_port(&normalized) {
+        parsed
+            .port()
+            .or_else(|| parsed.port_or_known_default())
+            .unwrap_or(8765)
+    } else {
+        parsed.port().unwrap_or(8765)
+    };
     let mut token = String::new();
     for (k, v) in parsed.query_pairs() {
         if k == "token" && !v.trim().is_empty() {
@@ -1060,7 +1118,14 @@ pub async fn pull_tracks_from_phone_lan_selective(
             .await
             .map_err(|e| format!("Ошибка загрузки трека {}: {e}", item.title))?;
         if !resp.status().is_success() {
-            continue;
+            let status = resp.status();
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                return Err("Телефон отклонил подключение (неверный PIN или доступ запрещён).".into());
+            }
+            return Err(format!(
+                "Телефон вернул HTTP {status} при загрузке «{}».",
+                item.title
+            ));
         }
         let part = target_folder.join(format!(".{final_filename}.part"));
         let mut out_file = tokio::fs::File::create(&part)
@@ -1447,6 +1512,15 @@ mod tests {
         assert_eq!(cov_resp.status().as_u16(), 200);
         assert_eq!(cov_resp.bytes().await.unwrap().len(), 320);
 
+        let head_resp = client
+            .head(format!("http://127.0.0.1:{}/api/track/0", snap.port))
+            .header("Authorization", format!("Bearer {}", snap.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status().as_u16(), 200);
+        assert_eq!(head_resp.bytes().await.unwrap().len(), 0);
+
         let base = format!("http://127.0.0.1:{}", snap.port);
         let manifest = fetch_phone_lan_manifest(&base, Some(&snap.token)).await.unwrap().2;
 
@@ -1492,5 +1566,14 @@ mod tests {
         mgr.stop();
         let _ = std::fs::remove_dir_all(&dst_dir);
         let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn authority_has_explicit_port_detects_standard_and_custom_ports() {
+        assert!(authority_has_explicit_port("http://192.168.1.10:80/api/ping"));
+        assert!(authority_has_explicit_port("https://peer.local:443/api/ping"));
+        assert!(authority_has_explicit_port("http://[::1]:8080/api"));
+        assert!(!authority_has_explicit_port("http://[::1]/api"));
+        assert!(!authority_has_explicit_port("http://192.168.1.10/api/ping"));
     }
 }

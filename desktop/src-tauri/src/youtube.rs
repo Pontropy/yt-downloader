@@ -542,7 +542,7 @@ pub fn parse_ytmusic_search_payload(raw_json: &str, limit: usize) -> Vec<SearchR
             url: format!("https://music.youtube.com/watch?v={vid}"),
             title,
             artist,
-            album: "YouTube Music".into(),
+            album: String::new(),
             duration_seconds: dur_sec,
             duration_label: format_duration_seconds(dur_sec),
             thumbnail_url: thumb,
@@ -697,7 +697,7 @@ pub async fn post_ytmusic_innertube_with_cookies(
     proxy_setting: &str,
     cookies_file: Option<&str>,
 ) -> Result<String, String> {
-    let client = build_http_client(proxy_setting, 12)?;
+    let client = build_http_client(proxy_setting, 25)?;
     let mut body = payload;
     body["context"] = json!({
         "client": {
@@ -709,20 +709,48 @@ pub async fn post_ytmusic_innertube_with_cookies(
     });
     let url = format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
     let cookie_hdr = parse_netscape_cookies_header(cookies_file).unwrap_or_else(|| "SOCS=CAI".into());
-    let resp = client
-        .post(&url)
-        .header("User-Agent", YOUTUBE_WEB_UA)
-        .header("Origin", "https://music.youtube.com")
-        .header("Referer", "https://music.youtube.com/")
-        .header("Cookie", cookie_hdr)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("YouTube Music API error: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("YouTube Music API HTTP {}", resp.status()));
+    for attempt in 0..2 {
+        let resp_res = client
+            .post(&url)
+            .header("User-Agent", YOUTUBE_WEB_UA)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("Accept-Encoding", "identity")
+            .header("Cookie", cookie_hdr.as_str())
+            .json(&body)
+            .send()
+            .await;
+        match resp_res {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    if status.is_server_error() && attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    return Err(format!("YouTube Music API HTTP {status}"));
+                }
+                match resp.text().await {
+                    Ok(txt) => return Ok(txt),
+                    Err(e) => {
+                        if attempt == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            continue;
+                        }
+                        return Err(e.to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                if attempt == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    continue;
+                }
+                return Err(format!("YouTube Music API error: {e}"));
+            }
+        }
     }
-    resp.text().await.map_err(|e| e.to_string())
+    Err("YouTube Music API request failed".into())
 }
 
 pub async fn post_ytmusic_innertube(
@@ -843,7 +871,7 @@ pub async fn search_ytmusic(
                 url: format!("https://music.youtube.com/watch?v={vid}"),
                 title: title.to_string(),
                 artist,
-                album: "YouTube Music".into(),
+                album: String::new(),
                 duration_seconds: dur,
                 duration_label: format_duration_seconds(dur),
                 thumbnail_url: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
@@ -948,7 +976,7 @@ pub fn parse_ytmusic_radio_payload(
         }
         let byline = runs_text(item.get("longBylineText").or_else(|| item.get("shortBylineText")));
         let mut artist = String::new();
-        let mut album = "YouTube Music".to_string();
+        let mut album = String::new();
         for part in byline.split('•').map(str::trim).filter(|s| !s.is_empty()) {
             if parse_duration_text(part) > 0 {
                 continue;
@@ -958,7 +986,7 @@ pub fn parse_ytmusic_radio_payload(
             }
             if artist.is_empty() {
                 artist = part.to_string();
-            } else if album == "YouTube Music" {
+            } else if album.is_empty() {
                 album = part.to_string();
             }
         }
@@ -1051,6 +1079,9 @@ pub fn pick_best_potok_seed_candidate<'a>(
             }
         }
         if ct == clean_t {
+            score += 25;
+        }
+        if !clean_a.is_empty() && ca == clean_a {
             score += 25;
         }
         if ct.contains("cover") && !clean_t.contains("cover") {
@@ -1768,5 +1799,24 @@ mod tests {
             None,
             "HTTP Error 403",
         ));
+    }
+
+    #[test]
+    fn ytmusic_search_parser_ignores_russian_song_type_badge() {
+        let raw = r#"{
+          "contents": [{
+            "musicResponsiveListItemRenderer": {
+              "playlistItemData": {"videoId": "dQw4w9WgXcQ"},
+              "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Never Gonna Give You Up"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Песня • Rick Astley • 3:33"}]}}}
+              ]
+            }
+          }]
+        }"#;
+        let out = parse_ytmusic_search_payload(raw, 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].artist, "Rick Astley");
+        assert_eq!(out[0].duration_seconds, 213);
     }
 }

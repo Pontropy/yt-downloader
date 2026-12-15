@@ -280,28 +280,20 @@ object ProfileBackupManager {
         }
 
         val entries = libraryRepository.entries.value
-        val byFileName = entries.associateBy { it.fileName.lowercase(Locale.ROOT) }
-        val byStem = entries.associateBy { File(it.fileName).nameWithoutExtension.lowercase(Locale.ROOT) }
-        val byTitle = entries.associateBy { it.title.lowercase(Locale.ROOT) }
-
         var favUpdated = 0
-        for (fname in backup.favoriteFilenames) {
-            val stem = File(fname).nameWithoutExtension.lowercase(Locale.ROOT)
-            val match = byFileName[fname.lowercase(Locale.ROOT)] ?: byStem[stem] ?: byTitle[stem]
-            if (match != null && !match.isFavorite) {
-                libraryRepository.toggleFavorite(match.id)
-                favUpdated++
-            }
+        for (favId in collectFavoriteIdsToEnable(entries, backup.favoriteFilenames)) {
+            libraryRepository.toggleFavorite(favId)
+            favUpdated++
         }
 
+        val entryLookup = MediaEntryLookup.from(entries)
         var playlistsAdded = 0
         val existingPls = libraryRepository.playlists.value.toMutableList()
         for (pl in backup.playlists) {
             val plName = pl.name.trim()
             if (plName.isEmpty()) continue
             val matchedIds = pl.trackFilenames.mapNotNull { fname ->
-                val stem = File(fname).nameWithoutExtension.lowercase(Locale.ROOT)
-                (byFileName[fname.lowercase(Locale.ROOT)] ?: byStem[stem] ?: byTitle[stem])?.id
+                entryLookup.findByFilename(fname)?.id
             }.distinct()
             var targetPl = existingPls.firstOrNull { it.name.equals(plName, ignoreCase = true) }
             if (targetPl == null && matchedIds.isNotEmpty()) {
@@ -325,6 +317,41 @@ object ProfileBackupManager {
             historyAdded = histAdded,
             favoritesUpdated = favUpdated,
         )
+    }
+
+    private class MediaEntryLookup(
+        private val byFileName: Map<String, MediaEntry>,
+        private val byStem: Map<String, MediaEntry>,
+        private val byTitle: Map<String, MediaEntry>,
+    ) {
+        fun findByFilename(fname: String): MediaEntry? {
+            val stem = File(fname).nameWithoutExtension.lowercase(Locale.ROOT)
+            return byFileName[fname.lowercase(Locale.ROOT)] ?: byStem[stem] ?: byTitle[stem]
+        }
+
+        companion object {
+            fun from(entries: List<MediaEntry>): MediaEntryLookup = MediaEntryLookup(
+                byFileName = entries.associateBy { it.fileName.lowercase(Locale.ROOT) },
+                byStem = entries.associateBy { File(it.fileName).nameWithoutExtension.lowercase(Locale.ROOT) },
+                byTitle = entries.associateBy { it.title.lowercase(Locale.ROOT) },
+            )
+        }
+    }
+
+    internal fun collectFavoriteIdsToEnable(
+        entries: List<MediaEntry>,
+        favoriteFilenames: List<String>,
+    ): List<String> {
+        val lookup = MediaEntryLookup.from(entries)
+        val seenIds = HashSet<String>()
+        val result = mutableListOf<String>()
+        for (fname in favoriteFilenames) {
+            val match = lookup.findByFilename(fname)
+            if (match != null && !match.isFavorite && seenIds.add(match.id)) {
+                result += match.id
+            }
+        }
+        return result
     }
 
     private fun mapAndroidThemeToDesktop(theme: AppThemeMode): String = when (theme) {

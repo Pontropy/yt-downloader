@@ -17,7 +17,26 @@ const EMBEDDED_BUNDLE: Option<&[u8]> = Some(include_bytes!(concat!(
 const EMBEDDED_BUNDLE: Option<&[u8]> = None;
 
 const SENTINEL_FILENAME: &str = ".bundle_version";
+#[cfg(target_os = "windows")]
+const YTDLP_FILENAME: &str = "yt-dlp.exe";
+#[cfg(not(target_os = "windows"))]
+const YTDLP_FILENAME: &str = "yt-dlp";
 const REQUIRED_EXECUTABLES: &[&str] = &["yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe"];
+
+fn read_ytdlp_version_sync(bin_path: &Path) -> Option<String> {
+    if !bin_path.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(bin_path);
+    configure_hidden_std_command(&mut cmd);
+    cmd.arg("--version");
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if ver.is_empty() { None } else { Some(ver) }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DependencyStatus {
@@ -137,19 +156,46 @@ fn extract_tar_xz_bytes<R: std::io::Read>(
             .map_err(|e| format!("Failed writing version sentinel: {e}"))?;
 
         if target_dir.exists() {
-            let _ = fs::remove_dir_all(target_dir);
-        }
-        fs::rename(&stage_dir, target_dir).or_else(|_| {
             fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+            let existing_ytdlp = read_ytdlp_version_sync(&target_dir.join(YTDLP_FILENAME));
+            let staged_ytdlp = read_ytdlp_version_sync(&stage_dir.join(YTDLP_FILENAME));
+            let keep_existing_ytdlp = match (existing_ytdlp, staged_ytdlp) {
+                (Some(ex), Some(st)) => ex.as_str() > st.as_str(),
+                (Some(_), None) => true,
+                _ => false,
+            };
             for item in fs::read_dir(&stage_dir).map_err(|e| e.to_string())? {
                 let item = item.map_err(|e| e.to_string())?;
-                let dst = target_dir.join(item.file_name());
+                let fname = item.file_name();
+                if fname == std::ffi::OsStr::new(YTDLP_FILENAME)
+                    && keep_existing_ytdlp
+                    && target_dir.join(&fname).is_file()
+                {
+                    continue;
+                }
+                let dst = target_dir.join(&fname);
                 let _ = fs::remove_file(&dst);
-                fs::copy(item.path(), &dst).map_err(|e| e.to_string())?;
+                if let Err(copy_err) = fs::copy(item.path(), &dst) {
+                    if !dst.exists() {
+                        return Err(copy_err.to_string());
+                    }
+                }
             }
             let _ = fs::remove_dir_all(&stage_dir);
             Ok::<(), String>(())
-        })?;
+        } else {
+            fs::rename(&stage_dir, target_dir).or_else(|_| {
+                fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+                for item in fs::read_dir(&stage_dir).map_err(|e| e.to_string())? {
+                    let item = item.map_err(|e| e.to_string())?;
+                    let dst = target_dir.join(item.file_name());
+                    let _ = fs::remove_file(&dst);
+                    fs::copy(item.path(), &dst).map_err(|e| e.to_string())?;
+                }
+                let _ = fs::remove_dir_all(&stage_dir);
+                Ok::<(), String>(())
+            })
+        }?;
         Ok(())
     })();
 
@@ -360,15 +406,21 @@ pub async fn run_command_with_timeout(
     }
 }
 
-pub async fn update_ytdlp_binary() -> Result<String, String> {
+pub async fn update_ytdlp_binary(proxy_setting: &str) -> Result<String, String> {
     let bin = find_ytdlp_bin();
     let mut cmd = tokio::process::Command::new(&bin);
     configure_hidden_tokio_command(&mut cmd);
+    if let Some(proxy_url) = crate::presets::resolve_effective_proxy(proxy_setting) {
+        cmd.args(["--proxy", &proxy_url]);
+    }
     cmd.arg("-U");
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Не удалось запустить yt-dlp -U: {e}"))?;
+    let out = run_command_with_timeout(
+        &mut cmd,
+        60,
+        "Превышено время ожидания обновления yt-dlp (60 с).",
+        "Не удалось запустить yt-dlp -U: ",
+    )
+    .await?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let msg = if stdout.is_empty() { stderr } else { stdout };

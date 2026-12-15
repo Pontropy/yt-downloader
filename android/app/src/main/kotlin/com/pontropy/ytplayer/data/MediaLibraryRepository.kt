@@ -75,6 +75,7 @@ class MediaLibraryRepository(private val context: Context) {
     }
 
     private val mutex = Mutex()
+    private val fileOpMutex = Mutex()
 
     val mediaDir: File = File(context.filesDir, "media").apply { mkdirs() }
     val coversDir: File = File(context.filesDir, "covers").apply { mkdirs() }
@@ -357,6 +358,9 @@ class MediaLibraryRepository(private val context: Context) {
         coverUrl: String? = null,
         coverLocalPath: String? = null,
     ): Boolean = withContext(Dispatchers.IO) {
+        val exists = mutex.withLock { _entries.value.any { it.id == entryId } }
+        if (!exists) return@withContext false
+
         val persistedCoverFile = coverLocalPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }?.let { src ->
             persistCoverFile(src, "edit_$entryId")
         }
@@ -366,51 +370,53 @@ class MediaLibraryRepository(private val context: Context) {
             else -> null
         }
 
-        val updatedEntry = mutex.withLock {
-            val target = _entries.value.firstOrNull { it.id == entryId } ?: return@withContext false
-            val next = target.copy(
-                title = title.trim().ifBlank { target.title },
-                artist = artist.trim(),
-                album = album.trim(),
-                genre = genre.trim(),
-                year = year.trim(),
-                trackNumber = trackNumber.trim(),
-                thumbnailUrl = nextThumb ?: target.thumbnailUrl,
-            )
-            val updated = _entries.value.map { if (it.id == entryId) next else it }
-            _entries.value = updated
-            saveToDisk(updated)
-            next
-        }
-        if (updatedEntry.isAudioOnly) {
-            val retagged = AudioTagger.retagAudioFile(
-                context = context,
-                audioFile = File(updatedEntry.filePath),
-                title = updatedEntry.title,
-                artist = updatedEntry.artist,
-                album = updatedEntry.album,
-                coverUrl = nextThumb ?: updatedEntry.thumbnailUrl,
-                genre = updatedEntry.genre,
-                year = updatedEntry.year,
-                trackNumber = updatedEntry.trackNumber,
-                coverLocalPath = persistedCoverFile?.absolutePath,
-                clearEmptyOptional = true,
-            )
-            if (retagged) {
-                val newSize = File(updatedEntry.filePath).length()
-                if (newSize > 0L) {
-                    mutex.withLock {
-                        val updated = _entries.value.map {
-                            if (it.id == entryId) it.copy(fileSizeBytes = newSize) else it
+        fileOpMutex.withLock {
+            val updatedEntry = mutex.withLock {
+                val target = _entries.value.firstOrNull { it.id == entryId } ?: return@withContext false
+                val next = target.copy(
+                    title = title.trim().ifBlank { target.title },
+                    artist = artist.trim(),
+                    album = album.trim(),
+                    genre = genre.trim(),
+                    year = year.trim(),
+                    trackNumber = trackNumber.trim(),
+                    thumbnailUrl = nextThumb ?: target.thumbnailUrl,
+                )
+                val updated = _entries.value.map { if (it.id == entryId) next else it }
+                _entries.value = updated
+                saveToDisk(updated)
+                next
+            }
+            if (updatedEntry.isAudioOnly) {
+                val retagged = AudioTagger.retagAudioFile(
+                    context = context,
+                    audioFile = File(updatedEntry.filePath),
+                    title = updatedEntry.title,
+                    artist = updatedEntry.artist,
+                    album = updatedEntry.album,
+                    coverUrl = nextThumb ?: updatedEntry.thumbnailUrl,
+                    genre = updatedEntry.genre,
+                    year = updatedEntry.year,
+                    trackNumber = updatedEntry.trackNumber,
+                    coverLocalPath = persistedCoverFile?.absolutePath,
+                    clearEmptyOptional = true,
+                )
+                if (retagged) {
+                    val newSize = File(updatedEntry.filePath).length()
+                    if (newSize > 0L) {
+                        mutex.withLock {
+                            val updated = _entries.value.map {
+                                if (it.id == entryId) it.copy(fileSizeBytes = newSize) else it
+                            }
+                            _entries.value = updated
+                            saveToDisk(updated)
                         }
-                        _entries.value = updated
-                        saveToDisk(updated)
                     }
                 }
+                retagged
+            } else {
+                true
             }
-            retagged
-        } else {
-            true
         }
     }
 
@@ -419,44 +425,48 @@ class MediaLibraryRepository(private val context: Context) {
         coverFile: File,
         retagAudio: Boolean = true,
     ): Boolean = withContext(Dispatchers.IO) {
+        val exists = mutex.withLock { _entries.value.any { it.id == entryId } }
+        if (!exists) return@withContext false
         val persisted = persistCoverFile(coverFile, "lan_$entryId") ?: return@withContext false
         val thumbUri = Uri.fromFile(persisted).toString()
-        val target = mutex.withLock {
-            val existing = _entries.value.firstOrNull { it.id == entryId } ?: return@withContext false
-            val updated = _entries.value.map {
-                if (it.id == entryId) it.copy(thumbnailUrl = thumbUri) else it
+        fileOpMutex.withLock {
+            val target = mutex.withLock {
+                val existing = _entries.value.firstOrNull { it.id == entryId } ?: return@withContext false
+                val updated = _entries.value.map {
+                    if (it.id == entryId) it.copy(thumbnailUrl = thumbUri) else it
+                }
+                _entries.value = updated
+                saveToDisk(updated)
+                existing.copy(thumbnailUrl = thumbUri)
             }
-            _entries.value = updated
-            saveToDisk(updated)
-            existing.copy(thumbnailUrl = thumbUri)
-        }
-        if (retagAudio && target.isAudioOnly) {
-            val retagged = AudioTagger.retagAudioFile(
-                context = context,
-                audioFile = File(target.filePath),
-                title = target.title,
-                artist = target.artist,
-                album = target.album,
-                coverUrl = thumbUri,
-                genre = target.genre,
-                year = target.year,
-                trackNumber = target.trackNumber,
-                coverLocalPath = persisted.absolutePath,
-            )
-            if (retagged) {
-                val newSize = File(target.filePath).length()
-                if (newSize > 0L) {
-                    mutex.withLock {
-                        val updated = _entries.value.map {
-                            if (it.id == entryId) it.copy(fileSizeBytes = newSize) else it
+            if (retagAudio && target.isAudioOnly) {
+                val retagged = AudioTagger.retagAudioFile(
+                    context = context,
+                    audioFile = File(target.filePath),
+                    title = target.title,
+                    artist = target.artist,
+                    album = target.album,
+                    coverUrl = thumbUri,
+                    genre = target.genre,
+                    year = target.year,
+                    trackNumber = target.trackNumber,
+                    coverLocalPath = persisted.absolutePath,
+                )
+                if (retagged) {
+                    val newSize = File(target.filePath).length()
+                    if (newSize > 0L) {
+                        mutex.withLock {
+                            val updated = _entries.value.map {
+                                if (it.id == entryId) it.copy(fileSizeBytes = newSize) else it
+                            }
+                            _entries.value = updated
+                            saveToDisk(updated)
                         }
-                        _entries.value = updated
-                        saveToDisk(updated)
                     }
                 }
             }
+            true
         }
-        true
     }
 
     suspend fun toggleFavorite(entryId: String) = withContext(Dispatchers.IO) {
@@ -497,7 +507,8 @@ class MediaLibraryRepository(private val context: Context) {
         onMovedPaths: suspend (Map<String, String>) -> Unit = {},
     ): Pair<Int, Int> = withContext(Dispatchers.IO) {
         val movedMap = LinkedHashMap<String, String>()
-        val result = mutex.withLock {
+        val result = fileOpMutex.withLock {
+            mutex.withLock {
             mediaDir.mkdirs()
             val list = _entries.value.toMutableList()
             var moved = 0
@@ -547,6 +558,7 @@ class MediaLibraryRepository(private val context: Context) {
                 saveToDisk(list)
             }
             moved to total
+            }
         }
         if (movedMap.isNotEmpty()) {
             runCatching { onMovedPaths(movedMap) }
@@ -555,7 +567,8 @@ class MediaLibraryRepository(private val context: Context) {
     }
 
     suspend fun deleteEntry(entryId: String) = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        fileOpMutex.withLock {
+            mutex.withLock {
             val target = _entries.value.firstOrNull { it.id == entryId } ?: return@withContext
             File(target.filePath).delete()
             target.subtitlePath?.let { File(it).delete() }
@@ -578,6 +591,7 @@ class MediaLibraryRepository(private val context: Context) {
             }
             _playlists.value = updatedPlaylists
             savePlaylistsToDisk(updatedPlaylists)
+            }
         }
     }
 

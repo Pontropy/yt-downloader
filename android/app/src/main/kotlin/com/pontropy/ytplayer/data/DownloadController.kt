@@ -605,7 +605,13 @@ object MetadataJsonParser {
                 val d = RelativeDateFormatter.parseDurationText(part)
                 if (d > 0 && durSec == 0) {
                     durSec = d
-                } else if (artist.isBlank() && !part.equals("song", ignoreCase = true) && !part.equals("трек", ignoreCase = true)) {
+                } else if (artist.isBlank() &&
+                    !part.equals("song", ignoreCase = true) &&
+                    !part.equals("трек", ignoreCase = true) &&
+                    !part.equals("песня", ignoreCase = true) &&
+                    !part.equals("video", ignoreCase = true) &&
+                    !part.equals("видео", ignoreCase = true)
+                ) {
                     artist = part
                 }
             }
@@ -2572,6 +2578,7 @@ class DownloadController(
                             addOption("--dump-single-json")
                             addOption("--skip-download")
                             addOption("--no-warnings")
+                            applyCookiesIfPresent(this)
                         }
                         val resp = executeCancellable(req, "preview_pl_${UUID.randomUUID()}")
                         val parsedPl = MetadataJsonParser.parsePlaylist(resp.out)
@@ -2753,35 +2760,48 @@ class DownloadController(
             )
         }
 
-        val currentQueue = _queue.value
-        val seenBatchKeys = HashSet<String>()
         var skippedDups = 0
-        val newItems = candidateItems.filter { item ->
-            val mkey = MediaKeyNormalizer.extractCanonicalMediaKey(item.url, item.title, item.artist)
-            val batchDupKey = "${item.section.id}|${item.quality.id}|$mkey"
-            if (!seenBatchKeys.add(batchDupKey)) {
-                skippedDups++
-                return@filter false
-            }
-            val dupActive = currentQueue.any { q ->
-                (q.status == QueueItemStatus.PENDING || q.status == QueueItemStatus.DOWNLOADING) &&
-                    q.section == item.section &&
-                    q.quality == item.quality &&
-                    MediaKeyNormalizer.extractCanonicalMediaKey(q.url, q.title, q.artist) == mkey
-            }
-            if (dupActive) {
-                skippedDups++
-                return@filter false
-            }
-            if (!forceRedownload && cachedSkipDuplicates) {
-                val existing = historyRepository.findExistingDuplicate(mkey, item.section.id)
-                if (existing != null) {
+        var newItems: List<QueueItem> = emptyList()
+        synchronized(queueLock) {
+            val currentQueue = _queue.value
+            val seenBatchKeys = HashSet<String>()
+            newItems = candidateItems.filter { item ->
+                val mkey = MediaKeyNormalizer.extractCanonicalMediaKey(item.url, item.title, item.artist)
+                val batchDupKey = "${item.section.id}|${item.quality.id}|$mkey"
+                if (!seenBatchKeys.add(batchDupKey)) {
                     skippedDups++
-                    appendLog("⏭ Пропущено (уже скачано): ${item.displayTitle}")
                     return@filter false
                 }
+                val dupActive = currentQueue.any { q ->
+                    (q.status == QueueItemStatus.PENDING || q.status == QueueItemStatus.DOWNLOADING) &&
+                        q.section == item.section &&
+                        q.quality == item.quality &&
+                        MediaKeyNormalizer.extractCanonicalMediaKey(q.url, q.title, q.artist) == mkey
+                }
+                if (dupActive) {
+                    skippedDups++
+                    return@filter false
+                }
+                if (!forceRedownload && cachedSkipDuplicates) {
+                    val existing = historyRepository.findExistingDuplicate(mkey, item.section.id)
+                    if (existing != null) {
+                        skippedDups++
+                        appendLog("⏭ Пропущено (уже скачано): ${item.displayTitle}")
+                        return@filter false
+                    }
+                }
+                true
             }
-            true
+            if (newItems.isNotEmpty()) {
+                val wasRunning = _progress.value.isActive
+                _queue.update { it + newItems }
+                batchItemIds = if (wasRunning) {
+                    batchItemIds + newItems.map { it.id }
+                } else {
+                    batchFloorPercent = 0f
+                    newItems.map { it.id }.toSet()
+                }
+            }
         }
 
         if (skippedDups > 0 && newItems.isEmpty()) {
@@ -2793,16 +2813,6 @@ class DownloadController(
         }
         if (newItems.isEmpty()) return
 
-        synchronized(queueLock) {
-            val wasRunning = _progress.value.isActive
-            _queue.update { it + newItems }
-            batchItemIds = if (wasRunning) {
-                batchItemIds + newItems.map { it.id }
-            } else {
-                batchFloorPercent = 0f
-                newItems.map { it.id }.toSet()
-            }
-        }
         val fmtSummary = newItems.map { it.quality.shortLabel }.distinct().take(4).joinToString(", ")
         appendLog("В очередь: ${newItems.size} задач ($fmtSummary)")
 
@@ -3006,20 +3016,22 @@ class DownloadController(
             }
         } finally {
             synchronized(queueLock) {
-                if (_queue.value.none { it.status == QueueItemStatus.PENDING }) {
+                val hasActiveOrPending = _queue.value.any {
+                    it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING
+                }
+                if (!hasActiveOrPending) {
                     dispatcherJob = null
+                    _progress.update {
+                        val hasDoneInBatch = _queue.value.any { it.id in batchItemIds && it.status == QueueItemStatus.DONE }
+                        it.copy(
+                            isActive = false,
+                            activeCount = 0,
+                            progressPercent = if (hasDoneInBatch && it.progressPercent == 100f) 100f else null,
+                            etaSeconds = -1L,
+                        )
+                    }
                 }
             }
-        }
-
-        _progress.update {
-            val hasDoneInBatch = _queue.value.any { it.id in batchItemIds && it.status == QueueItemStatus.DONE }
-            it.copy(
-                isActive = false,
-                activeCount = 0,
-                progressPercent = if (hasDoneInBatch && it.progressPercent == 100f) 100f else null,
-                etaSeconds = -1L,
-            )
         }
     }
 
@@ -3158,6 +3170,13 @@ class DownloadController(
                 }
                 addOption("-P", stagingDir.absolutePath)
                 addOption("-o", "%(title)s [%(id)s].%(ext)s")
+            }
+
+            if (next.id in cancelledIds) {
+                updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
+                refreshAggregateProgress("Загрузка отменена", -1L)
+                appendLog("Отменено: ${next.displayTitle}")
+                return
             }
 
             withContext(Dispatchers.IO) {
@@ -3320,8 +3339,22 @@ class DownloadController(
                     itemDuration
                 }
 
+                if (next.id in cancelledIds || subPid in cancelledIds) {
+                    updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
+                    refreshAggregateProgress("Загрузка отменена", -1L)
+                    appendLog("Отменено: ${next.displayTitle}")
+                    return
+                }
+
                 if (next.quality.isAudioOnly && (next.metadataLocked || sourcePlatform == "spotify" || itemAlbum.isNotBlank())) {
-                    withContext(Dispatchers.IO) {
+                    if (next.id in cancelledIds) {
+                updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
+                refreshAggregateProgress("Загрузка отменена", -1L)
+                appendLog("Отменено: ${next.displayTitle}")
+                return
+            }
+
+            withContext(Dispatchers.IO) {
                         AudioTagger.retagAudioFile(
                             context = context,
                             audioFile = partFile,
@@ -3641,7 +3674,9 @@ class DownloadController(
         coroutineContext.ensureActive()
         val reg = coroutineContext[Job]?.invokeOnCompletion { cause ->
             if (cause is CancellationException) {
-                runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+                appScope.launch(Dispatchers.IO) {
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+                }
             }
         }
         try {

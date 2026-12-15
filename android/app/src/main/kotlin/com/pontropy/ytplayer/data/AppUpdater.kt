@@ -151,7 +151,11 @@ object VersionComparator {
 
     fun extractApkUrlFromAssetsHtml(html: String, tagName: String): String? {
         val apkHrefRegex = Regex("""href="([^"]+/releases/download/[^"]+\.apk)"""", RegexOption.IGNORE_CASE)
-        val match = apkHrefRegex.find(html)?.groupValues?.getOrNull(1) ?: return null
+        val matches = apkHrefRegex.findAll(html).mapNotNull { it.groupValues.getOrNull(1) }.toList()
+        val match = matches.firstOrNull {
+            it.endsWith("/YT-Downloader.apk", ignoreCase = true) ||
+                it.endsWith("YT-Downloader.apk", ignoreCase = true)
+        } ?: matches.firstOrNull() ?: return null
         return if (match.startsWith("http", ignoreCase = true)) {
             match
         } else {
@@ -344,6 +348,10 @@ class AppUpdateManager(private val context: Context) {
                         }
                     }
                 }
+                if (downloaded <= 0L) error("Получен пустой APK-файл")
+                if (total > 0L && downloaded != total) {
+                    error("Загрузка APK прервана ($downloaded из $total Б)")
+                }
                 if (outFile.exists()) outFile.delete()
                 if (!tmpFile.renameTo(outFile)) {
                     tmpFile.copyTo(outFile, overwrite = true)
@@ -352,6 +360,7 @@ class AppUpdateManager(private val context: Context) {
                 onProgress(100)
                 outFile
             } finally {
+                if (tmpFile.exists()) tmpFile.delete()
                 finalConn.disconnect()
             }
         }

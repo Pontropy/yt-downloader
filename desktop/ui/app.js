@@ -107,6 +107,7 @@
   let currentVideoUrls = [];
   let currentVideoSubIdx = 0;
   let waitingDashAudio = false;
+  let dashPausedForAudio = false;
   let videoSubsCues = [];
   let subReqSeq = 0;
   let videoSeekDragging = false;
@@ -256,6 +257,11 @@
     document.querySelectorAll("[data-msource]").forEach((b) => {
       b.classList.toggle("active", b.dataset.msource === src);
     });
+    if (state?.music_artist?.open) {
+      state.music_artist.open = false;
+      renderMusicSearch(state);
+      void call("close_music_artist");
+    }
   }
 
   // ── Web Audio 10-Band EQ & Music Mini-Player ───────────────────────────
@@ -442,13 +448,16 @@
       clearInterval(crossfadeTimer);
       crossfadeTimer = null;
     }
+    const targetVol = Number(el("mp-vol")?.value || 0.9);
+    const active = curAudio();
+    if (active) active.volume = targetVol;
     const standby = altAudio();
     if (standby) {
       try {
         standby.pause();
         standby.currentTime = 0;
       } catch (_) {}
-      standby.volume = Number(el("mp-vol")?.value || 0.9);
+      standby.volume = targetVol;
     }
   }
 
@@ -566,9 +575,16 @@
             added += 1;
           }
         }
+        while (potokHistoryKeys.size > 300) {
+          const oldest = potokHistoryKeys.values().next().value;
+          if (oldest === undefined) break;
+          potokHistoryKeys.delete(oldest);
+        }
         if (added > 0) {
           updateMiniTransportState();
           if (notify) showToast(`🌊 Поток (Beta): добавлено ${added} похожих треков`, "success");
+        } else if (notify) {
+          showToast("🌊 Поток (Beta): новых подходящих треков не найдено", "info");
         }
         return added;
       } catch (e) {
@@ -687,7 +703,7 @@
     }, 45);
 
     syncSmtcNow(true);
-    if (!el("lyrics-backdrop").classList.contains("hidden")) {
+    if (!el("lyrics-backdrop").classList.contains("hidden") && !lyricsEditMode) {
       void openLyricsForTrack(tr, false);
     }
     renderMusicSearch(state);
@@ -752,7 +768,7 @@
     aud.volume = Number(el("mp-vol").value || 0.9);
     aud.playbackRate = Number(el("mp-speed").value || 1);
     syncSmtcNow(true);
-    if (!el("lyrics-backdrop").classList.contains("hidden")) {
+    if (!el("lyrics-backdrop").classList.contains("hidden") && !lyricsEditMode) {
       void openLyricsForTrack(tr, false);
     }
     aud.play()
@@ -852,6 +868,7 @@
       return;
     }
     lyricsTrack = tr;
+    lyricsData = null;
     activeLyricIdx = -1;
     setLyricsEditorMode(false);
     el("lyrics-cover").src = tr.cover_url || tr.thumbnail_url || FALLBACK_AVATAR;
@@ -919,6 +936,9 @@
   }
 
   function restartCurrentTrack() {
+    playReqSeq += 1;
+    stopCrossfadeTransition();
+    crossfadeArmedForIdx = -1;
     const aud = curAudio();
     ensureAudioGraph();
     if (audioCtx && audioCtx.state === "suspended") {
@@ -1109,8 +1129,9 @@
     renderUpdatesStatus(s);
     renderLanSyncModal(s);
     updateMiniFavIcon();
+    updateMiniTransportState();
 
-    if (s.toast && s.toast.id !== lastToastId) {
+    if (s.toast && s.toast.id > lastToastId) {
       lastToastId = s.toast.id;
       showToast(s.toast.message, s.toast.severity);
     }
@@ -1344,7 +1365,11 @@
           <button class="mode-chip ${channelTab === "latest" ? "active" : ""}" data-ch-tab="latest" type="button">Новое</button>
           <button class="mode-chip ${channelTab === "popular" ? "active" : ""}" data-ch-tab="popular" type="button">Популярное</button>
         </div>
-        <div class="results-grid">${vids.map(renderVideoCard).join("")}</div>
+        ${channelTab === "popular" && ch.popular_loading
+          ? `<div class="empty-state">Загружаем популярные видео...</div>`
+          : vids.length
+            ? `<div class="results-grid">${vids.map(renderVideoCard).join("")}</div>`
+            : `<div class="empty-state">Нет доступных видео в этой вкладке.</div>`}
       `;
       return;
     }
@@ -1386,8 +1411,11 @@
 
     const chans = (search.mode === "youtube" || search.mode === "authors") ? search.channels || [] : [];
     const vids = (search.mode === "youtube") ? search.videos || [] : [];
+    const hasVideoQuery = Boolean((search.query || "").trim()) && search.mode === activeVideoMode;
     if (!chans.length && !vids.length) {
-      el("search-results-view").innerHTML = '<div class="empty-state">Ничего не найдено.</div>';
+      el("search-results-view").innerHTML = hasVideoQuery
+        ? '<div class="empty-state">Ничего не найдено.</div>'
+        : `<div class="empty-state">${activeVideoMode === "authors" ? "Введите имя или @handle канала выше, чтобы найти авторов YouTube." : "Введите запрос выше и нажмите «Поиск», чтобы найти видео или каналы YouTube."}</div>`;
       return;
     }
     el("search-results-view").innerHTML = `
@@ -1963,7 +1991,7 @@
       currentPlaylistKey = "";
       currentAudioKey = "";
       selPlaylist.clear();
-      selAudio = "__use_settings__";
+      selAudio = (s.config && s.config.video_audio) || "original";
       const defVid = (s.config && s.config.video_formats && s.config.video_formats.length) ? s.config.video_formats : ["max"];
       selVideo = new Set(defVid);
       selMusic = new Set();
@@ -2020,10 +2048,15 @@
       .map(([q, lbl]) => `<button class="format-chip ${selMusic.has(q) ? "selected" : ""}" data-pq="m:${q}" type="button">${lbl}</button>`)
       .join("");
 
-    const tracks = (m && m.available_audio_tracks) || [
-      { code: "original", label: "Оригинал" },
-      { code: "ru", label: "Русский (ru)" },
-    ];
+    const tracks = (m && m.available_audio_tracks && m.available_audio_tracks.length)
+      ? m.available_audio_tracks
+      : [
+          { code: "original", label: "Оригинал" },
+          { code: "ru", label: "Русский (ru)" },
+        ];
+    if (!tracks.some((t) => t.code === selAudio)) {
+      selAudio = tracks[0].code;
+    }
     el("prompt-audio-chips").innerHTML = tracks
       .map((t) => `<button class="format-chip ${selAudio === t.code ? "selected" : ""}" data-paudio="${esc(t.code)}" type="button">${esc(t.label)}</button>`)
       .join("");
@@ -2034,15 +2067,17 @@
     el("btn-prompt-play").classList.toggle("hidden", (p.urls || []).length !== 1 || p.is_playlist);
     el("prompt-playlist-section").classList.toggle("hidden", !p.is_playlist);
     if (p.is_playlist && p.playlist_loaded) {
-      el("btn-pl-all").classList.remove("hidden");
-      el("btn-pl-none").classList.remove("hidden");
-      el("playlist-list").classList.remove("hidden");
       const entries = p.playlist_entries || [];
+      el("btn-pl-all").classList.toggle("hidden", entries.length === 0);
+      el("btn-pl-none").classList.toggle("hidden", entries.length === 0);
+      el("playlist-list").classList.toggle("hidden", entries.length === 0);
       if (currentPlaylistKey !== String(entries.length)) {
         currentPlaylistKey = String(entries.length);
         entries.forEach((e) => selPlaylist.add(e.url));
       }
-      el("playlist-status").textContent = `Выбрано ${selPlaylist.size} из ${entries.length}`;
+      el("playlist-status").textContent = entries.length
+        ? `Выбрано ${selPlaylist.size} из ${entries.length}`
+        : "Список элементов пуст — будет загружена основная ссылка.";
       el("playlist-list").innerHTML = entries
         .map(
           (e) => `<label class="pl-row"><input type="checkbox" data-pl-url="${esc(e.url)}" ${selPlaylist.has(e.url) ? "checked" : ""}/><span>${esc(e.title)}</span><span class="spacer"></span><span class="muted-note">${esc(e.duration_label || e.duration_str || "")}</span></label>`
@@ -2076,7 +2111,7 @@
       el("update-banner-text").textContent = `🚀 Обновление ${readyVer} скачано и готово к установке`;
     }
 
-    const showPrompt = Boolean(readyVer && up.restart_prompt_open && !up.applying && !playerOpen);
+    const showPrompt = Boolean(readyVer && up.restart_prompt_open && !up.applying && !playerOpen && !compactMiniMode);
     promptBd.classList.toggle("hidden", !showPrompt);
     promptBd.setAttribute("aria-hidden", showPrompt ? "false" : "true");
     if (showPrompt) {
@@ -2245,10 +2280,12 @@
           }
           invoke("save_video_position", { key: currentVideoKey, seconds: saveS }).catch(() => {});
         }
+        if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
         if (document.pictureInPictureElement) document.exitPictureInPicture?.().catch(() => {});
         loadedVideoSrc = "";
         currentVideoKey = "";
         waitingDashAudio = false;
+        dashPausedForAudio = false;
         subReqSeq += 1;
         videoSubsCues = [];
         const subOv = el("player-subtitles-overlay");
@@ -2299,6 +2336,9 @@
       const v = el("player-video");
       const a = el("player-audio");
       const savedSec = Number((state?.config?.video_positions || {})[currentVideoKey] || 0);
+      v.pause();
+      a.pause();
+      dashPausedForAudio = false;
       v.src = myVideoSrc;
       if (pl.audio_stream_url) {
         waitingDashAudio = true;
@@ -2312,6 +2352,7 @@
         a.muted = false;
         v.volume = Number(el("player-vol")?.value ?? 1);
         a.removeAttribute("src");
+        a.load();
       }
       const volNow = Number(el("player-vol")?.value ?? 1);
       const spdNow = Number(el("player-speed")?.value || 1);
@@ -2325,7 +2366,7 @@
         if (waitingDashAudio) a.playbackRate = spdMeta;
         if (savedSec > 5 && v.duration && savedSec < v.duration - 10) {
           v.currentTime = savedSec;
-          if (waitingDashAudio) a.currentTime = savedSec;
+          if (waitingDashAudio && a.readyState >= 1) a.currentTime = savedSec;
           showVideoHud(`Продолжить с ${fmtTime(savedSec)}`);
         }
       };
@@ -2494,6 +2535,15 @@
     el("lan-sync-close-x").addEventListener("click", () => el("lan-sync-backdrop").classList.add("hidden"));
     el("btn-lan-sync-close").addEventListener("click", () => el("lan-sync-backdrop").classList.add("hidden"));
     el("btn-lan-sync-refresh").addEventListener("click", async () => {
+      if (!state?.lan_sync?.active) {
+        el("lan-sync-body").innerHTML = `<div class="empty-state">Запуск Wi-Fi раздачи и генерация QR...</div>`;
+        const res = await call("start_lan_sync_selective", {
+          includeVideos: Boolean(el("lan-send-videos")?.checked),
+          playlistId: el("lan-send-playlist")?.value || null,
+        });
+        if (!res) el("lan-sync-body").innerHTML = `<div class="empty-state">Не удалось запустить раздачу</div>`;
+        return;
+      }
       await refreshState();
       if (state) renderLanSyncModal(state);
     });
@@ -2680,6 +2730,12 @@
       }
     });
     el("btn-search-submit").addEventListener("click", runVideoSearch);
+    document.addEventListener("click", (e) => {
+      if (historyOpen && !e.target.closest("#search-input, #search-history-box")) {
+        historyOpen = false;
+        renderHistory();
+      }
+    });
     el("search-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter") runVideoSearch();
     });
@@ -3088,20 +3144,20 @@
     el("btn-edit-track-save").addEventListener("click", async () => {
       if (!currentEditTrackPath) return;
       const covRaw = (el("edit-track-cover")?.value || "").trim();
-      const yrRaw = Number(el("edit-track-year")?.value || 0);
-      const numRaw = Number(el("edit-track-num")?.value || 0);
-      await call("edit_track_tags", {
+      const yrRaw = Math.trunc(Number(el("edit-track-year")?.value || 0));
+      const numRaw = Math.trunc(Number(el("edit-track-num")?.value || 0));
+      const res = await call("edit_track_tags", {
         path: currentEditTrackPath,
         title: el("edit-track-title").value,
         artist: el("edit-track-artist").value,
         album: el("edit-track-album").value,
-        year: yrRaw > 1900 ? yrRaw : null,
+        year: Number.isFinite(yrRaw) && yrRaw > 1900 ? yrRaw : null,
         genre: (el("edit-track-genre")?.value || "").trim() || null,
-        trackNumber: numRaw > 0 ? numRaw : null,
+        trackNumber: Number.isFinite(numRaw) && numRaw > 0 ? numRaw : null,
         coverUrl: covRaw.startsWith("http") ? covRaw : null,
         coverLocalPath: covRaw && !covRaw.startsWith("http") ? covRaw : null,
       });
-      el("edit-track-backdrop").classList.add("hidden");
+      if (res) el("edit-track-backdrop").classList.add("hidden");
     });
 
     el("pl-pick-close-x").addEventListener("click", () => el("pl-pick-backdrop").classList.add("hidden"));
@@ -3274,6 +3330,9 @@
     });
     el("mp-seek").addEventListener("change", () => {
       musicSeekDragging = false;
+      playReqSeq += 1;
+      stopCrossfadeTransition();
+      crossfadeArmedForIdx = -1;
       const aud = curAudio();
       if (aud.duration) aud.currentTime = (el("mp-seek").value / 1000) * aud.duration;
     });
@@ -3293,7 +3352,28 @@
       updateMiniTransportState();
       showToast(nextVal ? "🌊 Поток (Beta) включён" : "Поток (Beta) выключен", "info");
     });
-    el("mp-queue-btn").addEventListener("click", () => {
+    const toggleCompactMode = async (forceOff = false) => {
+      compactMiniMode = forceOff ? false : !compactMiniMode;
+      if (compactMiniMode) {
+        setLyricsEditorMode(false);
+        [
+          "eq-backdrop", "lyrics-backdrop", "upnext-backdrop", "settings-backdrop",
+          "lan-sync-backdrop", "player-backdrop", "edit-track-backdrop", "pl-pick-backdrop",
+          "tags-backdrop", "music-probe-backdrop", "prompt-backdrop", "update-prompt-backdrop",
+        ].forEach((id) => el(id)?.classList.add("hidden"));
+      }
+      document.body.classList.toggle("compact-mini-mode", compactMiniMode);
+      el("mp-compact-btn").textContent = compactMiniMode ? "🗖" : "🗕";
+      el("mp-compact-btn").title = compactMiniMode ? "Вернуть полное окно" : "Компактный мини-плеер поверх окон";
+      try {
+        await invoke("set_compact_mini_mode", { compact: compactMiniMode });
+      } catch (_) {}
+    };
+    const ensureExpandedWindow = async () => {
+      if (compactMiniMode) await toggleCompactMode(true);
+    };
+    el("mp-queue-btn").addEventListener("click", async () => {
+      await ensureExpandedWindow();
       renderUpNextModal();
       el("upnext-backdrop").classList.remove("hidden");
     });
@@ -3386,22 +3466,6 @@
         updateMiniTransportState();
       }
     });
-    const toggleCompactMode = async () => {
-      compactMiniMode = !compactMiniMode;
-      if (compactMiniMode) {
-        [
-          "eq-backdrop", "lyrics-backdrop", "upnext-backdrop", "settings-backdrop",
-          "lan-sync-backdrop", "player-backdrop", "edit-track-backdrop", "pl-pick-backdrop",
-          "tags-backdrop", "music-probe-backdrop", "prompt-backdrop", "update-prompt-backdrop",
-        ].forEach((id) => el(id)?.classList.add("hidden"));
-      }
-      document.body.classList.toggle("compact-mini-mode", compactMiniMode);
-      el("mp-compact-btn").textContent = compactMiniMode ? "🗖" : "🗕";
-      el("mp-compact-btn").title = compactMiniMode ? "Вернуть полное окно" : "Компактный мини-плеер поверх окон";
-      try {
-        await invoke("set_compact_mini_mode", { compact: compactMiniMode });
-      } catch (_) {}
-    };
     el("mp-compact-btn").addEventListener("click", () => void toggleCompactMode());
     el("music-miniplayer").addEventListener("dblclick", (e) => {
       if (compactMiniMode && !e.target.closest("button, input, select")) void toggleCompactMode();
@@ -3443,11 +3507,15 @@
     });
 
     // Lyrics Modal + LRC Time-Sync Editor (2.4)
-    el("mp-lyrics-btn").addEventListener("click", () => {
+    el("mp-lyrics-btn").addEventListener("click", async () => {
       const tr = musicQueue[musicIdx];
+      await ensureExpandedWindow();
       void openLyricsForTrack(tr, false);
     });
-    el("lyrics-close-x").addEventListener("click", () => el("lyrics-backdrop").classList.add("hidden"));
+    el("lyrics-close-x").addEventListener("click", () => {
+      setLyricsEditorMode(false);
+      el("lyrics-backdrop").classList.add("hidden");
+    });
     el("btn-lyrics-edit-toggle").addEventListener("click", () => setLyricsEditorMode(!lyricsEditMode));
     el("lyrics-editor-textarea").addEventListener("input", refreshLyricsEditorActivePreview);
     el("btn-lrc-stamp-prev").addEventListener("click", () => {
@@ -3517,7 +3585,8 @@
     });
 
     // EQ Modal
-    el("mp-eq-btn").addEventListener("click", () => {
+    el("mp-eq-btn").addEventListener("click", async () => {
+      await ensureExpandedWindow();
       ensureAudioGraph();
       renderEqModal();
       el("eq-backdrop").classList.remove("hidden");
@@ -3592,6 +3661,7 @@
       if (qBtn) {
         const [kind, q] = qBtn.dataset.pq.split(":");
         const set = kind === "v" ? selVideo : selMusic;
+        promptAutoFallbackAppliedId = currentPromptId;
         if (set.has(q)) set.delete(q); else set.add(q);
         renderPrompt(state);
         return;
@@ -3637,7 +3707,8 @@
     });
     el("btn-prompt-confirm").addEventListener("click", () => {
       const qualities = [...selVideo, ...selMusic];
-      const pl = state && state.prompt && state.prompt.playlist_loaded ? [...selPlaylist] : null;
+      const hasEntries = Boolean(state?.prompt?.playlist_loaded && (state.prompt.playlist_entries || []).length > 0);
+      const pl = hasEntries ? [...selPlaylist] : null;
       call("confirm_download", {
         qualities,
         audio: selAudio,
@@ -3809,10 +3880,12 @@
     });
     el("btn-player-play").addEventListener("click", () => {
       if (pv.paused) {
+        dashPausedForAudio = false;
         pv.play().catch(() => {});
         if (waitingDashAudio) pa.play().catch(() => {});
         showVideoHud("▶");
       } else {
+        dashPausedForAudio = false;
         pv.pause();
         if (waitingDashAudio) pa.pause();
         showVideoHud("⏸");
@@ -3853,18 +3926,46 @@
       if (!document.fullscreenElement) fsTarget.requestFullscreen?.().catch(() => {});
       else document.exitFullscreen?.().catch(() => {});
     });
-    pv.addEventListener("pause", () => { if (waitingDashAudio && !pa.paused) pa.pause(); });
-    pv.addEventListener("waiting", () => { if (waitingDashAudio) pa.pause(); });
-    pv.addEventListener("playing", () => { if (waitingDashAudio) { pa.currentTime = pv.currentTime; pa.play().catch(() => {}); } });
-    pa.addEventListener("waiting", () => { if (waitingDashAudio && !pv.paused) pv.pause(); });
-    pa.addEventListener("canplay", () => {
-      if (waitingDashAudio && !pv.paused && pa.paused && pv.readyState >= 3) {
-        pa.currentTime = pv.currentTime;
+    pv.addEventListener("pause", () => {
+      if (waitingDashAudio && !dashPausedForAudio && !pa.paused) pa.pause();
+    });
+    pv.addEventListener("waiting", () => {
+      if (waitingDashAudio && !pa.paused) pa.pause();
+    });
+    pv.addEventListener("playing", () => {
+      if (waitingDashAudio) {
+        dashPausedForAudio = false;
+        if (pa.readyState >= 1) pa.currentTime = pv.currentTime;
         pa.play().catch(() => {});
       }
     });
-    pv.addEventListener("seeked", () => { if (waitingDashAudio) pa.currentTime = pv.currentTime; });
-    pv.addEventListener("ended", () => { if (waitingDashAudio) pa.pause(); });
+    pa.addEventListener("waiting", () => {
+      if (waitingDashAudio && !pv.paused) {
+        dashPausedForAudio = true;
+        pv.pause();
+      }
+    });
+    const resumeDashFromAudio = () => {
+      if (!waitingDashAudio) return;
+      if (dashPausedForAudio && pa.readyState >= 2) {
+        dashPausedForAudio = false;
+        if (pa.readyState >= 1) pa.currentTime = pv.currentTime;
+        pv.play().catch(() => {});
+        if (pa.paused) pa.play().catch(() => {});
+      } else if (!pv.paused && pa.paused && pv.readyState >= 3) {
+        if (pa.readyState >= 1) pa.currentTime = pv.currentTime;
+        pa.play().catch(() => {});
+      }
+    };
+    pa.addEventListener("canplay", resumeDashFromAudio);
+    pa.addEventListener("playing", resumeDashFromAudio);
+    pv.addEventListener("seeked", () => {
+      if (waitingDashAudio && pa.readyState >= 1) pa.currentTime = pv.currentTime;
+    });
+    pv.addEventListener("ended", () => {
+      dashPausedForAudio = false;
+      if (waitingDashAudio) pa.pause();
+    });
     const showPlayerMediaError = (msg) => {
       const errEl = el("player-error");
       if (errEl) {
@@ -3873,6 +3974,7 @@
       }
       el("player-loading")?.classList.add("hidden");
       waitingDashAudio = false;
+      dashPausedForAudio = false;
       pa.pause();
     };
     pv.addEventListener("error", () => {
@@ -3918,7 +4020,7 @@
       if (pv.duration) {
         const t = (el("player-seek").value / 1000) * pv.duration;
         pv.currentTime = t;
-        if (waitingDashAudio) pa.currentTime = t;
+        if (waitingDashAudio && pa.readyState >= 1) pa.currentTime = t;
       }
     });
 
@@ -3928,7 +4030,10 @@
         if (!el("update-prompt-backdrop").classList.contains("hidden")) return void call("dismiss_update_prompt");
         if (!el("upnext-backdrop").classList.contains("hidden")) return void el("upnext-backdrop").classList.add("hidden");
         if (!el("lan-sync-backdrop").classList.contains("hidden")) return void el("lan-sync-backdrop").classList.add("hidden");
-        if (!el("lyrics-backdrop").classList.contains("hidden")) return void el("lyrics-backdrop").classList.add("hidden");
+        if (!el("lyrics-backdrop").classList.contains("hidden")) {
+          setLyricsEditorMode(false);
+          return void el("lyrics-backdrop").classList.add("hidden");
+        }
         if (!el("player-backdrop").classList.contains("hidden")) return void call("close_online_player");
         if (!el("eq-backdrop").classList.contains("hidden")) return void el("eq-backdrop").classList.add("hidden");
         if (!el("edit-track-backdrop").classList.contains("hidden")) return void el("edit-track-backdrop").classList.add("hidden");
@@ -3965,7 +4070,7 @@
           e.preventDefault();
           const delta = kl === "j" ? 10 : 5;
           pv.currentTime = Math.max(0, (pv.currentTime || 0) - delta);
-          if (waitingDashAudio) pa.currentTime = pv.currentTime;
+          if (waitingDashAudio && pa.readyState >= 1) pa.currentTime = pv.currentTime;
           showVideoHud(`⏪ -${delta}с`);
           return;
         }
@@ -3973,7 +4078,7 @@
           e.preventDefault();
           const delta = kl === "l" ? 10 : 5;
           pv.currentTime = Math.min(pv.duration || 1e9, (pv.currentTime || 0) + delta);
-          if (waitingDashAudio) pa.currentTime = pv.currentTime;
+          if (waitingDashAudio && pa.readyState >= 1) pa.currentTime = pv.currentTime;
           showVideoHud(`⏩ +${delta}с`);
           return;
         }
@@ -4058,7 +4163,7 @@
     });
     await listen("app-toast", (ev) => {
       const t = ev.payload || {};
-      if (t.id && t.id !== lastToastId) {
+      if (t.id && t.id > lastToastId) {
         lastToastId = t.id;
         showToast(t.message, t.severity || "info");
       }
@@ -4067,6 +4172,7 @@
       const p = ev.payload || {};
       const aud = curAudio();
       const pv = el("player-video");
+      const pa = el("player-audio");
       const videoOpen = !el("player-backdrop").classList.contains("hidden");
       if (p.action === "toggle") {
         if (videoOpen) el("btn-player-play").click();
@@ -4083,31 +4189,57 @@
           else syncSmtcNow(false);
         }
       } else if (p.action === "next") {
-        void playNextMusic(false);
+        if (!videoOpen) void playNextMusic(false);
       } else if (p.action === "prev") {
-        playPrevMusic();
+        if (!videoOpen) playPrevMusic();
       } else if (p.action === "stop") {
-        playReqSeq += 1;
-        stopCrossfadeTransition();
-        aud.pause();
-        aud.currentTime = 0;
-        syncSmtcNow(false);
-      } else if (p.action === "seek_fwd" && Number.isFinite(aud.duration)) {
-        aud.currentTime = Math.min(aud.duration, aud.currentTime + (p.position_ms || 10000) / 1000);
-      } else if (p.action === "seek_back" && Number.isFinite(aud.duration)) {
-        aud.currentTime = Math.max(0, aud.currentTime - (p.position_ms || 10000) / 1000);
-      } else if (p.action === "seek_abs" && typeof p.position_ms === "number" && Number.isFinite(aud.duration)) {
-        aud.currentTime = Math.max(0, Math.min(aud.duration, p.position_ms / 1000));
+        if (videoOpen) {
+          dashPausedForAudio = false;
+          pv.pause();
+          if (waitingDashAudio) pa.pause();
+        } else {
+          playReqSeq += 1;
+          stopCrossfadeTransition();
+          aud.pause();
+          aud.currentTime = 0;
+          syncSmtcNow(false);
+        }
+      } else if (p.action === "seek_fwd") {
+        if (videoOpen && Number.isFinite(pv.duration)) {
+          pv.currentTime = Math.min(pv.duration, pv.currentTime + (p.position_ms || 10000) / 1000);
+          if (waitingDashAudio && pa.readyState >= 1) pa.currentTime = pv.currentTime;
+        } else if (!videoOpen && Number.isFinite(aud.duration)) {
+          aud.currentTime = Math.min(aud.duration, aud.currentTime + (p.position_ms || 10000) / 1000);
+        }
+      } else if (p.action === "seek_back") {
+        if (videoOpen && Number.isFinite(pv.duration)) {
+          pv.currentTime = Math.max(0, pv.currentTime - (p.position_ms || 10000) / 1000);
+          if (waitingDashAudio && pa.readyState >= 1) pa.currentTime = pv.currentTime;
+        } else if (!videoOpen && Number.isFinite(aud.duration)) {
+          aud.currentTime = Math.max(0, aud.currentTime - (p.position_ms || 10000) / 1000);
+        }
+      } else if (p.action === "seek_abs" && typeof p.position_ms === "number") {
+        if (videoOpen && Number.isFinite(pv.duration)) {
+          pv.currentTime = Math.max(0, Math.min(pv.duration, p.position_ms / 1000));
+          if (waitingDashAudio && pa.readyState >= 1) pa.currentTime = pv.currentTime;
+        } else if (!videoOpen && Number.isFinite(aud.duration)) {
+          aud.currentTime = Math.max(0, Math.min(aud.duration, p.position_ms / 1000));
+        }
       }
     });
     const checkClipboardPrompt = async () => {
+      if (compactMiniMode) return;
       if (state && state.config && state.config.clipboard_watch === false) return;
       try {
         const raw = await invoke("paste_clipboard");
         const m = String(raw || "").match(/(https?:\/\/(?:[a-z0-9-]+\.)*(?:youtube\.com|youtu\.be|music\.youtube\.com|soundcloud\.com|spotify\.com)[^\s"'<>]*)/i);
         if (!m) return;
         const foundUrl = m[1];
-        if (foundUrl === clipboardDismissedUrl || foundUrl === (el("url-input")?.value || "").trim()) return;
+        if (
+          foundUrl === clipboardDismissedUrl ||
+          foundUrl === (el("url-input")?.value || "").trim() ||
+          foundUrl === (el("music-search-input")?.value || "").trim()
+        ) return;
         pendingClipboardUrl = foundUrl;
         const label = foundUrl.length > 68 ? foundUrl.slice(0, 68) + "…" : foundUrl;
         el("clipboard-banner-text").textContent = `📋 Найдена ссылка в буфере: ${label}`;

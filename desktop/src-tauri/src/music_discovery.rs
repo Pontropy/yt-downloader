@@ -370,7 +370,7 @@ fn parse_music_album_two_row(
                 None
             }
         })
-        .unwrap_or(subtitle);
+        .unwrap_or_default();
     let is_single = force_single_or_ep
         || parts.iter().any(|p| {
             let low = p.to_lowercase();
@@ -410,11 +410,7 @@ fn parse_music_track_list_item(
         .and_then(|r| r.get("text"));
     let mut dur_sec = parse_duration_text(&extract_runs_or_simple(fixed_dur));
     let mut artist = default_artist.to_string();
-    let mut album = if default_album.is_empty() {
-        "YouTube Music".to_string()
-    } else {
-        default_album.to_string()
-    };
+    let mut album = default_album.to_string();
     let mut plays = String::new();
 
     for col in cols.iter().skip(1) {
@@ -448,7 +444,7 @@ fn parse_music_track_list_item(
                 continue;
             } else if artist.is_empty() {
                 artist = part;
-            } else if (album == "YouTube Music" || album.is_empty()) && part != artist {
+            } else if album.is_empty() && part != artist {
                 album = part;
             }
         }
@@ -527,7 +523,7 @@ pub(crate) fn parse_unified_music_search_json(raw_json: &str) -> MusicSearchPage
                         .unwrap_or("");
 
                     if !vid.is_empty() {
-                        if let Some(tr) = parse_music_track_list_item(item, vid, "", "YouTube Music", None) {
+                        if let Some(tr) = parse_music_track_list_item(item, vid, "", "", None) {
                             if seen_t.insert(tr.id.clone()) {
                                 tracks.push(tr);
                             }
@@ -547,19 +543,26 @@ pub(crate) fn parse_unified_music_search_json(raw_json: &str) -> MusicSearchPage
                     }
                 }
                 if let Some(two_row) = obj.get("musicTwoRowItemRenderer") {
-                    let browse_id = two_row
+                    let two_nav = two_row
                         .get("navigationEndpoint")
-                        .and_then(|n| n.get("browseEndpoint"))
+                        .and_then(|n| n.get("browseEndpoint"));
+                    let browse_id = two_nav
                         .and_then(|b| b.get("browseId"))
                         .and_then(|s| s.as_str())
                         .unwrap_or("");
-                    if browse_id.starts_with("MPREb_") {
+                    let two_page_type = two_nav
+                        .and_then(|b| b.get("browseEndpointContextSupportedConfigs"))
+                        .and_then(|c| c.get("browseEndpointContextMusicConfig"))
+                        .and_then(|m| m.get("pageType"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    if browse_id.starts_with("MPREb_") || two_page_type == "MUSIC_PAGE_TYPE_ALBUM" {
                         if let Some(alb) = parse_music_album_two_row(two_row, browse_id, "", false) {
                             if seen_alb.insert(alb.browse_id.clone()) {
                                 albums.push(alb);
                             }
                         }
-                    } else if browse_id.starts_with("UC") {
+                    } else if browse_id.starts_with("UC") || two_page_type == "MUSIC_PAGE_TYPE_ARTIST" {
                         let name = extract_runs_or_simple(two_row.get("title"));
                         if !name.is_empty() && seen_a.insert(browse_id.to_string()) {
                             let sub = extract_runs_or_simple(two_row.get("subtitle"));
@@ -784,7 +787,7 @@ pub(crate) fn parse_artist_browse_json(
                     continue;
                 }
                 if let Some(tr) =
-                    parse_music_track_list_item(item, vid, &artist_name, "YouTube Music", None)
+                    parse_music_track_list_item(item, vid, &artist_name, "", None)
                 {
                     if !popular_tracks.iter().any(|x| x.id == tr.id) {
                         popular_tracks.push(tr);
@@ -1696,7 +1699,7 @@ mod tests {
                   "playlistItemData": {"videoId": "kx_3XFLkJn0"},
                   "flexColumns": [
                     {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Дом"}]}}},
-                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Miyagi • 43 млн прослушиваний • 3:25"}]}}}
+                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Песня • Miyagi • 43 млн прослушиваний • 3:25"}]}}}
                   ]
                 }
               }]
@@ -1717,6 +1720,7 @@ mod tests {
         assert_eq!(parsed.top_songs_playlist_id.as_deref(), Some("VLOLAK5uy_top"));
         assert_eq!(parsed.profile.popular_tracks.len(), 1);
         assert_eq!(parsed.profile.popular_tracks[0].title, "Дом");
+        assert_eq!(parsed.profile.popular_tracks[0].artist, "Miyagi");
         assert_eq!(parsed.profile.popular_tracks[0].view_count_text, "43 млн просл.");
         assert_eq!(parsed.profile.albums.len(), 1);
         assert_eq!(parsed.profile.albums[0].title, "YAMAKASI");

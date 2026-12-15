@@ -161,10 +161,6 @@ fun SearchTabScreen(
     var showPresetsEditor by remember { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxSize()) {
-        StreamResolveBanner(
-            streamResolveState = streamResolveState,
-            onDismiss = onDismissStreamResolve,
-        )
 
         if (channelProfileState !is ChannelProfileUiState.Closed) {
             ChannelProfileScreen(
@@ -582,7 +578,10 @@ fun SearchTabScreen(
                                 items(subscribedChannels, key = { it.channelId }) { sub ->
                                     FilterChip(
                                         selected = false,
-                                        onClick = { onOpenChannel(sub.toSearchEntry()) },
+                                        onClick = {
+                                            dismissSearchChrome()
+                                            onOpenChannel(sub.toSearchEntry())
+                                        },
                                         shape = MaterialTheme.shapes.small,
                                         leadingIcon = {
                                             Icon(
@@ -1369,7 +1368,7 @@ internal fun SearchResultCard(
 }
 
 @Composable
-private fun StreamResolveBanner(
+fun StreamResolveBanner(
     streamResolveState: StreamResolveState,
     onDismiss: () -> Unit,
 ) {

@@ -33,7 +33,7 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let b = backend.clone();
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::block_on(async move {
                 let mut st = b.inner.lock().await;
                 st.app_handle = Some(handle);
             });

@@ -26,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
@@ -74,7 +75,7 @@ class ChannelSubscriptionWorker(
 
     override suspend fun doWork(): Result {
         val app = applicationContext as? YTPlayerApplication ?: return Result.failure()
-        val summaryResult = runCatching {
+        return try {
             runSubscriptionSync(
                 context = applicationContext,
                 app = app,
@@ -85,8 +86,12 @@ class ChannelSubscriptionWorker(
                     }
                 },
             )
+            Result.success()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            Result.retry()
         }
-        return if (summaryResult.isSuccess) Result.success() else Result.retry()
     }
 
     private fun createWorkerForegroundInfo(title: String): ForegroundInfo {
@@ -141,7 +146,7 @@ class ChannelSubscriptionWorker(
                         val newestId = latest.firstOrNull()?.id
                         app.settingsRepository.updateChannelSnapshot(
                             channelId = ch.channelId,
-                            lastSeenVideoId = ch.lastSeenVideoId,
+                            lastSeenVideoId = null,
                             bannerUrl = profile.bannerUrl,
                             avatarUrl = profile.avatarUrl,
                             subscriberCountText = profile.subscriberCountText,
@@ -207,7 +212,7 @@ class ChannelSubscriptionWorker(
 
                 showNewVideosNotification(context, foundPairs, specs.size)
 
-                val failedUrls = if (specs.isNotEmpty()) {
+                if (specs.isNotEmpty()) {
                     if (isBackgroundWorker) {
                         promoteWorkerForeground?.invoke("Скачиваем ${specs.size} новых видео из подписок")
                     }
@@ -218,18 +223,25 @@ class ChannelSubscriptionWorker(
                     ) { app.ensureEngineReady() }
                     if (isBackgroundWorker) {
                         app.downloadController.awaitIdleQueue()
-                        app.downloadController.queue.value
-                            .filter { it.url in enqueuedUrls && it.status == QueueItemStatus.ERROR }
+                        val unresolvedUrls = app.downloadController.queue.value
+                            .filter { it.url in enqueuedUrls && it.status != QueueItemStatus.DONE }
                             .map { it.url }
                             .toSet()
+                        persistLastSeenSnapshots(unresolvedUrls)
                     } else {
-                        emptySet()
+                        persistLastSeenSnapshots(enqueuedUrls)
+                        app.appScope.launch(Dispatchers.IO) {
+                            app.downloadController.awaitIdleQueue()
+                            val unresolvedUrls = app.downloadController.queue.value
+                                .filter { it.url in enqueuedUrls && it.status != QueueItemStatus.DONE }
+                                .map { it.url }
+                                .toSet()
+                            persistLastSeenSnapshots(unresolvedUrls)
+                        }
                     }
                 } else {
-                    emptySet()
+                    persistLastSeenSnapshots()
                 }
-
-                persistLastSeenSnapshots(failedUrls)
 
                 return@withContext SubscriptionCheckSummary(
                     checkedChannels = channels.size,

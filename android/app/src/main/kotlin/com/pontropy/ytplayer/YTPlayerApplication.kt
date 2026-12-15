@@ -61,6 +61,10 @@ class YTPlayerApplication : Application() {
 
     private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
     val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
+    private val updateCheckLock = Any()
+    private var updateCheckJob: kotlinx.coroutines.Job? = null
+    @Volatile
+    private var updateCheckQuietOnly: Boolean = true
 
     override fun onCreate() {
         super.onCreate()
@@ -162,32 +166,53 @@ class YTPlayerApplication : Application() {
     }
 
     fun checkForAppUpdates(quiet: Boolean = false) {
-        if (_updateState.value is AppUpdateUiState.Checking ||
-            _updateState.value is AppUpdateUiState.Downloading
-        ) {
+        if (_updateState.value is AppUpdateUiState.Downloading) {
             return
         }
-        if (!quiet) {
-            _updateState.value = AppUpdateUiState.Checking
-        }
-        appScope.launch {
-            val res = appUpdateManager.checkLatestRelease(
-                currentVersion = BuildConfig.VERSION_NAME,
-                repoSlug = BuildConfig.GITHUB_REPO,
-            )
-            res.onSuccess { rel ->
-                _updateState.value = if (rel.isNewerThanCurrent) {
-                    AppUpdateUiState.Available(BuildConfig.VERSION_NAME, rel)
-                } else if (quiet) {
-                    AppUpdateUiState.Idle
-                } else {
-                    AppUpdateUiState.UpToDate(BuildConfig.VERSION_NAME, rel)
+        synchronized(updateCheckLock) {
+            if (updateCheckJob?.isActive == true) {
+                if (!quiet && updateCheckQuietOnly) {
+                    updateCheckQuietOnly = false
+                    _updateState.value = AppUpdateUiState.Checking
                 }
-            }.onFailure { err ->
-                if (!quiet) {
-                    _updateState.value = AppUpdateUiState.Error(
-                        err.message ?: "Не удалось проверить обновления",
+                return
+            }
+            updateCheckQuietOnly = quiet
+            if (!quiet) {
+                _updateState.value = AppUpdateUiState.Checking
+            }
+            updateCheckJob = appScope.launch {
+                try {
+                    val res = appUpdateManager.checkLatestRelease(
+                        currentVersion = BuildConfig.VERSION_NAME,
+                        repoSlug = BuildConfig.GITHUB_REPO,
                     )
+                    val isQuietNow = updateCheckQuietOnly
+                    res.onSuccess { rel ->
+                        _updateState.value = if (rel.isNewerThanCurrent) {
+                            AppUpdateUiState.Available(BuildConfig.VERSION_NAME, rel)
+                        } else if (isQuietNow) {
+                            if (_updateState.value is AppUpdateUiState.Idle ||
+                                _updateState.value is AppUpdateUiState.Checking
+                            ) {
+                                AppUpdateUiState.Idle
+                            } else {
+                                _updateState.value
+                            }
+                        } else {
+                            AppUpdateUiState.UpToDate(BuildConfig.VERSION_NAME, rel)
+                        }
+                    }.onFailure { err ->
+                        if (!isQuietNow) {
+                            _updateState.value = AppUpdateUiState.Error(
+                                err.message ?: "Не удалось проверить обновления",
+                            )
+                        }
+                    }
+                } finally {
+                    synchronized(updateCheckLock) {
+                        updateCheckJob = null
+                    }
                 }
             }
         }

@@ -3,6 +3,7 @@ package com.pontropy.ytplayer.data
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -147,7 +148,7 @@ object MusicDiscoveryClient {
                 MusicSearchPage(artists = enrichTopArtistWithDeezerIfNeeded(mergedArtists))
             }
 
-            SearchSource.MUSIC_ALBUMS -> {
+            SearchSource.MUSIC_ALBUMS -> withContext(Dispatchers.IO) {
                 val raw = runCatching {
                     YoutubeApiClient.postYtMusicInnerTube(
                         endpoint = "search",
@@ -203,11 +204,11 @@ object MusicDiscoveryClient {
         }
     }
 
-    suspend fun searchArtistFromSpotifyUrl(spotifyArtistUrl: String): MusicSearchPage = coroutineScope {
+    suspend fun searchArtistFromSpotifyUrl(spotifyArtistUrl: String): MusicSearchPage = withContext(Dispatchers.IO) {
         val spCollection = runCatching { SpotifyApiClient.fetchCollection(spotifyArtistUrl) }.getOrNull()
         val artistName = spCollection?.title?.trim().orEmpty()
         if (artistName.isBlank()) {
-            return@coroutineScope MusicSearchPage(tracks = spCollection?.tracks.orEmpty())
+            return@withContext MusicSearchPage(tracks = spCollection?.tracks.orEmpty())
         }
         val ytmOverview = searchUnified(artistName, SearchSource.MUSIC_ARTISTS)
         val updatedArtists = ytmOverview.artists.mapIndexed { idx, a ->
@@ -846,7 +847,7 @@ object MusicDiscoveryClient {
                                 .replace("прослушиваний", "просл.", ignoreCase = true)
                         }
                     }
-                    part.equals("song", true) || part.equals("трек", true) || part.equals("video", true) || part.equals("видео", true) -> Unit
+                    part.equals("song", true) || part.equals("трек", true) || part.equals("песня", true) || part.equals("video", true) || part.equals("видео", true) -> Unit
                     artist.isBlank() -> artist = part
                     album == "YouTube Music" || album.isBlank() -> if (part != artist) album = part
                 }

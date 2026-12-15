@@ -1,5 +1,6 @@
 package com.pontropy.ytplayer.ui.library
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -157,7 +158,7 @@ fun LibraryTabScreen(
     var showCreatePlaylistDialog by rememberSaveable { mutableStateOf(false) }
     var newPlaylistName by rememberSaveable { mutableStateOf("") }
     var renamePlaylistTarget by remember { mutableStateOf<UserPlaylist?>(null) }
-    var renamePlaylistInput by remember { mutableStateOf("") }
+    var renamePlaylistInput by rememberSaveable { mutableStateOf("") }
     var addToPlaylistTarget by remember { mutableStateOf<MediaEntry?>(null) }
     var editTagsEntryId by rememberSaveable { mutableStateOf<String?>(null) }
     var editTitleInput by rememberSaveable { mutableStateOf("") }
@@ -168,10 +169,16 @@ fun LibraryTabScreen(
     var editTrackNumberInput by rememberSaveable { mutableStateOf("") }
     var editCoverLocalPath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(pickedCoverEvent) {
+    BackHandler(enabled = selectedFilter == LibraryFilter.PLAYLISTS && activePlaylistId != null) {
+        activePlaylistId = null
+    }
+
+    LaunchedEffect(pickedCoverEvent, editTagsEntryId) {
         val ev = pickedCoverEvent ?: return@LaunchedEffect
         if (ev.first == editTagsEntryId) {
             editCoverLocalPath = ev.second
+            onConsumePickedCover()
+        } else if (editTagsEntryId == null) {
             onConsumePickedCover()
         }
     }
@@ -749,7 +756,23 @@ fun LibraryTabScreen(
                 }
             }
 
-            if (filtered.isEmpty() && !(selectedFilter == LibraryFilter.FAVORITES && activeSection == AppSection.MUSIC && onlineBookmarks.any { it.isFavorite })) {
+            val favOnline = remember(onlineBookmarks, selectedFilter, activeSection, selectedArtist, searchQuery) {
+                if (selectedFilter == LibraryFilter.FAVORITES && activeSection == AppSection.MUSIC) {
+                    val q = searchQuery.trim().lowercase()
+                    onlineBookmarks.filter { bm ->
+                        bm.isFavorite &&
+                            (selectedArtist == null || bm.artist.equals(selectedArtist, ignoreCase = true)) &&
+                            (q.isBlank() ||
+                                bm.title.contains(q, ignoreCase = true) ||
+                                bm.artist.contains(q, ignoreCase = true) ||
+                                bm.album.contains(q, ignoreCase = true))
+                    }
+                } else {
+                    emptyList()
+                }
+            }
+
+            if (filtered.isEmpty() && favOnline.isEmpty()) {
                 EmptyMessage(
                     if (searchQuery.isNotBlank()) "Ничего не найдено"
                     else if (activeSection == AppSection.MUSIC) "Музыкальная медиатека пуста" else "Видео-медиатека пуста",
@@ -790,7 +813,6 @@ fun LibraryTabScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (selectedFilter == LibraryFilter.FAVORITES && activeSection == AppSection.MUSIC) {
-                        val favOnline = onlineBookmarks.filter { it.isFavorite }
                         items(favOnline, key = { "ol_fav_${it.id}" }) { bm ->
                             Card(
                                 modifier = Modifier

@@ -274,9 +274,15 @@ pub async fn fetch_lyrics_lrclib(
             urlencoding::encode(&norm_title),
             urlencoding::encode(&norm_artist),
         );
-        if !album.trim().is_empty() {
+        let trimmed_album = album.trim();
+        let is_placeholder_album = trimmed_album.is_empty()
+            || trimmed_album.eq_ignore_ascii_case("YouTube Music")
+            || trimmed_album.eq_ignore_ascii_case("SoundCloud")
+            || trimmed_album.eq_ignore_ascii_case("Spotify")
+            || trimmed_album.eq_ignore_ascii_case("Spotify Match");
+        if !is_placeholder_album {
             url.push_str("&album_name=");
-            url.push_str(&urlencoding::encode(album.trim()));
+            url.push_str(&urlencoding::encode(trimmed_album));
         }
         if duration_seconds > 0 {
             url.push_str(&format!("&duration={duration_seconds}"));

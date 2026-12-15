@@ -12,8 +12,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -41,7 +44,12 @@ fun YouTubeWebLoginDialog(
         onDismissRequest = onDismiss,
         title = { Text("Вход в YouTube (Cookies)") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
                     text = statusText,
                     style = MaterialTheme.typography.bodySmall,
@@ -50,7 +58,7 @@ fun YouTubeWebLoginDialog(
                 AndroidView(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(360.dp),
+                        .heightIn(min = 200.dp, max = 360.dp),
                     factory = { ctx ->
                         val cm = CookieManager.getInstance()
                         cm.setAcceptCookie(true)

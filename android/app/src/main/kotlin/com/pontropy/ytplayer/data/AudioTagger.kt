@@ -41,9 +41,9 @@ object AudioTagger {
 
         return try {
             val coverSourceFile: File? = if (supportsAttachedCover) {
-                val explicitLocal = coverLocalPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.length() > 512L }
+                val explicitLocal = coverLocalPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.length() >= 256L }
                 val uriFile = if (explicitLocal == null && !coverUrl.isNullOrBlank() && coverUrl.startsWith("file://", ignoreCase = true)) {
-                    runCatching { Uri.parse(coverUrl).path?.let(::File) }.getOrNull()?.takeIf { it.isFile && it.length() > 512L }
+                    runCatching { Uri.parse(coverUrl).path?.let(::File) }.getOrNull()?.takeIf { it.isFile && it.length() >= 256L }
                 } else null
                 explicitLocal ?: uriFile ?: run {
                     if (!coverUrl.isNullOrBlank() && coverUrl.startsWith("http", ignoreCase = true)) {
@@ -55,7 +55,7 @@ object AudioTagger {
 
             val cmd = mutableListOf(ffmpegBin.absolutePath, "-y", "-nostdin", "-hide_banner", "-loglevel", "error")
             cmd += listOf("-i", audioFile.absolutePath)
-            val validCover = coverSourceFile?.takeIf { it.isFile && it.length() > 512L }
+            val validCover = coverSourceFile?.takeIf { it.isFile && it.length() >= 256L }
             if (validCover != null) {
                 cmd += listOf("-i", validCover.absolutePath)
                 cmd += listOf("-map", "0:a", "-map", "1:v")
@@ -178,7 +178,7 @@ object AudioTagger {
             conn.inputStream.use { input ->
                 dest.outputStream().use { out -> input.copyTo(out) }
             }
-            if (dest.length() in 513L..8_388_608L) dest else {
+            if (dest.length() in 256L..8_388_608L) dest else {
                 dest.delete()
                 null
             }

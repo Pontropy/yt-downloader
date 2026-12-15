@@ -598,7 +598,7 @@ pub async fn fetch_playlist_entries(
         } else if !entry_url.starts_with("http") && !eid.is_empty() {
             entry_url = format!("https://www.youtube.com/watch?v={eid}");
         }
-        if entry_url.is_empty() {
+        if !entry_url.starts_with("http://") && !entry_url.starts_with("https://") {
             continue;
         }
         let title = item
@@ -874,11 +874,11 @@ fn move_srt_files_from_stage(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn download_subtitles_best_effort<F>(
+async fn run_subtitle_ytdlp_pass(
     url: &str,
-    audio: &str,
+    sub_args: &[String],
     template: &str,
-    stage_dir: &Path,
+    sub_stage: &Path,
     target_dir: &Path,
     expected_src_stem: &str,
     dest_stem: &str,
@@ -887,19 +887,10 @@ async fn download_subtitles_best_effort<F>(
     cookies_file: Option<&str>,
     cancel_notify: &Arc<Notify>,
     is_cancelled_flag: &Arc<std::sync::atomic::AtomicBool>,
-    emit: &mut F,
-) where
-    F: FnMut(DownloadProgressEvent) + Send,
-{
-    let sub_stage = stage_dir.join("_subs");
-    if fs::create_dir_all(&sub_stage).is_err() {
-        return;
-    }
-
+) -> (Vec<String>, bool) {
     let mut args = vec![
         "--newline".into(),
         "--no-playlist".into(),
-        "--no-warnings".into(),
         "--no-check-certificates".into(),
         "-P".into(),
         sub_stage.to_string_lossy().to_string(),
@@ -907,7 +898,8 @@ async fn download_subtitles_best_effort<F>(
         template.to_string(),
     ];
     append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
-    args.extend(get_ytdlp_subtitle_args(audio));
+    args.extend(sub_args.iter().cloned());
+    args.push("--".into());
     args.push(url.to_string());
 
     let bin = find_ytdlp_bin();
@@ -918,8 +910,7 @@ async fn download_subtitles_best_effort<F>(
         .stderr(std::process::Stdio::piped());
 
     let Ok(mut child) = cmd.spawn() else {
-        let _ = fs::remove_dir_all(&sub_stage);
-        return;
+        return (Vec::new(), false);
     };
 
     let stderr_handle = child.stderr.take().map(|err| {
@@ -950,7 +941,7 @@ async fn download_subtitles_best_effort<F>(
                 kill_process_tree(&mut child).await;
                 None
             }
-            res = tokio::time::timeout(Duration::from_secs(45), child.wait()) => Some(res),
+            res = tokio::time::timeout(Duration::from_secs(75), child.wait()) => Some(res),
         }
     };
 
@@ -964,12 +955,95 @@ async fn download_subtitles_best_effort<F>(
     };
 
     if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
-        let _ = fs::remove_dir_all(&sub_stage);
+        return (Vec::new(), saw_429);
+    }
+
+    let saved = move_srt_files_from_stage(sub_stage, expected_src_stem, target_dir, dest_stem);
+    (saved, saw_429)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_subtitles_best_effort<F>(
+    url: &str,
+    audio: &str,
+    template: &str,
+    stage_dir: &Path,
+    target_dir: &Path,
+    expected_src_stem: &str,
+    dest_stem: &str,
+    proxy_setting: &str,
+    cookies_browser: &str,
+    cookies_file: Option<&str>,
+    cancel_notify: &Arc<Notify>,
+    is_cancelled_flag: &Arc<std::sync::atomic::AtomicBool>,
+    emit: &mut F,
+) where
+    F: FnMut(DownloadProgressEvent) + Send,
+{
+    let sub_stage = stage_dir.join("_subs");
+    if fs::create_dir_all(&sub_stage).is_err() {
         return;
     }
 
-    let saved = move_srt_files_from_stage(&sub_stage, expected_src_stem, target_dir, dest_stem);
+    let mut sub_args = get_ytdlp_subtitle_args(audio);
+    let primary_langs = sub_args
+        .windows(2)
+        .find(|w| w[0] == "--sub-langs")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "ru,en".to_string());
+
+    let (mut saved, mut saw_429) = run_subtitle_ytdlp_pass(
+        url,
+        &sub_args,
+        template,
+        &sub_stage,
+        target_dir,
+        expected_src_stem,
+        dest_stem,
+        proxy_setting,
+        cookies_browser,
+        cookies_file,
+        cancel_notify,
+        is_cancelled_flag,
+    )
+    .await;
+
+    if !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed)
+        && saved.is_empty()
+        && saw_429
+        && primary_langs != "en,en-orig"
+    {
+        if let Some(pos) = sub_args.iter().position(|a| a == "--sub-langs") {
+            if pos + 1 < sub_args.len() {
+                sub_args[pos + 1] = "en,en-orig".to_string();
+            }
+        }
+        let (fb_saved, fb_429) = run_subtitle_ytdlp_pass(
+            url,
+            &sub_args,
+            template,
+            &sub_stage,
+            target_dir,
+            expected_src_stem,
+            dest_stem,
+            proxy_setting,
+            cookies_browser,
+            cookies_file,
+            cancel_notify,
+            is_cancelled_flag,
+        )
+        .await;
+        if !fb_saved.is_empty() {
+            saved = fb_saved;
+        }
+        saw_429 = saw_429 || fb_429;
+    }
+
     let _ = fs::remove_dir_all(&sub_stage);
+
+    if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
 
     if !saved.is_empty() && saw_429 {
         emit(DownloadProgressEvent::Log {
@@ -1088,6 +1162,7 @@ pub async fn run_download_task<F>(
     {
         args.extend(["--remux-video".into(), "mp4".into()]);
     }
+    args.push("--".into());
     args.push(item.url.clone());
 
     let bin = find_ytdlp_bin();

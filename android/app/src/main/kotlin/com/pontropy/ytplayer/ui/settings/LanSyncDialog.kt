@@ -49,6 +49,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,10 +88,10 @@ fun LanSyncDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var syncDirection by remember { mutableIntStateOf(0) } // 0 = pull from PC, 1 = send to PC (QR)
+    var syncDirection by rememberSaveable { mutableIntStateOf(0) } // 0 = pull from PC, 1 = send to PC (QR)
     var serverState by remember { mutableStateOf(LanServerUiState()) }
     var serverStarting by remember { mutableStateOf(false) }
-    var sendIncludeVideos by remember { mutableStateOf(false) }
+    var sendIncludeVideos by rememberSaveable { mutableStateOf(false) }
     var selectedSendIds by remember {
         mutableStateOf(
             libraryRepository.entries.value
@@ -100,13 +101,13 @@ fun LanSyncDialog(
         )
     }
 
-    var addressInput by remember { mutableStateOf("") }
-    var pinInput by remember { mutableStateOf("") }
+    var addressInput by rememberSaveable { mutableStateOf("") }
+    var pinInput by rememberSaveable { mutableStateOf("") }
     var activeTarget by remember { mutableStateOf<ParsedLanTarget?>(null) }
     var manifest by remember { mutableStateOf<LanSyncManifest?>(null) }
     var selectedIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
-    var importPlaylists by remember { mutableStateOf(true) }
-    var importProfile by remember { mutableStateOf(true) }
+    var importPlaylists by rememberSaveable { mutableStateOf(true) }
+    var importProfile by rememberSaveable { mutableStateOf(true) }
     var connecting by remember { mutableStateOf(false) }
     var transferring by remember { mutableStateOf(false) }
     var progressCurrent by remember { mutableIntStateOf(0) }
@@ -207,14 +208,14 @@ fun LanSyncDialog(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = syncDirection == 0,
-                            enabled = !transferring && !connecting,
+                            enabled = !transferring && !connecting && !serverStarting,
                             onClick = { syncDirection = 0 },
                             label = { Text("📥 С ПК") },
                             modifier = Modifier.weight(1f),
                         )
                         FilterChip(
                             selected = syncDirection == 1,
-                            enabled = !transferring && !connecting,
+                            enabled = !transferring && !connecting && !serverStarting,
                             onClick = { syncDirection = 1 },
                             label = { Text("📤 На ПК (QR)") },
                             modifier = Modifier.weight(1f),

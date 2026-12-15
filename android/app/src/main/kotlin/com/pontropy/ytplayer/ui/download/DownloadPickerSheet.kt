@@ -96,9 +96,12 @@ fun DownloadPickerSheet(
         }
     }
 
-    val isProbing = urls.size == 1 &&
-        playlistLoaded == null &&
-        (previewState is PreviewState.Loading || (previewState is PreviewState.Idle && !hasPlaylistUrl))
+    val isPlaylistLoading = hasPlaylistUrl && playlistState is PlaylistLoadState.Loading
+    val isProbing = isPlaylistLoading || (
+        urls.size == 1 &&
+            playlistLoaded == null &&
+            (previewState is PreviewState.Loading || (previewState is PreviewState.Idle && !hasPlaylistUrl))
+    )
 
     val availableVideo = remember(loadedPreview, playlistLoaded) {
         when {
@@ -424,6 +427,7 @@ fun DownloadPickerSheet(
                     Switch(
                         checked = useSponsorBlock,
                         onCheckedChange = { useSponsorBlock = it },
+                        enabled = selectedVideo.isNotEmpty(),
                     )
                 }
             }

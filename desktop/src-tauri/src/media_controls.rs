@@ -29,6 +29,7 @@ pub enum SmtcCommand {
 pub struct MediaControlsBridge {
     tx: Option<mpsc::Sender<SmtcCommand>>,
     enabled_flag: Arc<AtomicBool>,
+    last_sent_media: Arc<AtomicBool>,
 }
 
 impl MediaControlsBridge {
@@ -36,6 +37,7 @@ impl MediaControlsBridge {
         Self {
             tx: None,
             enabled_flag,
+            last_sent_media: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -180,6 +182,7 @@ impl MediaControlsBridge {
         Self {
             tx: Some(tx),
             enabled_flag,
+            last_sent_media: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -195,8 +198,23 @@ impl MediaControlsBridge {
         duration_ms: u64,
     ) {
         if !self.enabled_flag.load(Ordering::Relaxed) {
+            if self.last_sent_media.swap(false, Ordering::SeqCst) {
+                if let Some(ref tx) = self.tx {
+                    let _ = tx.send(SmtcCommand::Update {
+                        title: String::new(),
+                        artist: String::new(),
+                        album: String::new(),
+                        cover_url: None,
+                        is_playing: false,
+                        has_media: false,
+                        position_ms: 0,
+                        duration_ms: 0,
+                    });
+                }
+            }
             return;
         }
+        self.last_sent_media.store(has_media, Ordering::SeqCst);
         if let Some(ref tx) = self.tx {
             let _ = tx.send(SmtcCommand::Update {
                 title,
@@ -227,6 +245,8 @@ pub fn show_main_window(app: &AppHandle) {
 }
 
 const SINGLE_INSTANCE_PING: &[u8] = b"YT_DOWNLOADER_SHOW\n";
+#[allow(dead_code)]
+const _SINGLE_INSTANCE_PING_COMPAT: &[u8] = SINGLE_INSTANCE_PING;
 
 fn single_instance_port_file() -> std::path::PathBuf {
     let custom = std::env::var("WEBVIEW2_USER_DATA_FOLDER").unwrap_or_default();
@@ -243,8 +263,105 @@ fn single_instance_port_file() -> std::path::PathBuf {
     }
 }
 
-/// Attempts to wake an already-running v1.1.0+ instance (for example one hidden in the system tray).
-/// Returns `true` if the existing instance acknowledged the wake request so this process can exit.
+pub fn remove_single_instance_port_file() {
+    let _ = std::fs::remove_file(single_instance_port_file());
+}
+
+fn current_instance_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+fn current_instance_exe() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+        .map(|p| {
+            p.to_string_lossy()
+                .replace(['\r', '\n', '|'], "_")
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PortFileInfo {
+    port: u16,
+    version: Option<String>,
+    exe: Option<String>,
+}
+
+fn parse_port_file_content(raw: &str) -> Option<PortFileInfo> {
+    let mut lines = raw.lines();
+    let port = lines.next()?.trim().parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let version = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let exe = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    Some(PortFileInfo { port, version, exe })
+}
+
+fn parse_handshake_show_request(req: &str) -> Option<(Option<&str>, Option<&str>)> {
+    let line = req.trim();
+    if line == "YT_DOWNLOADER_SHOW" {
+        return Some((None, None));
+    }
+    let rest = line.strip_prefix("YT_DOWNLOADER_SHOW|")?;
+    let mut parts = rest.splitn(2, '|');
+    let ver = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let exe = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    Some((ver, exe))
+}
+
+fn is_matching_instance(
+    remote_ver: Option<&str>,
+    remote_exe: Option<&str>,
+    local_ver: &str,
+    local_exe: &str,
+) -> bool {
+    let Some(v) = remote_ver else {
+        return false;
+    };
+    if v.trim() != local_ver.trim() {
+        return false;
+    }
+    if let Some(e) = remote_exe {
+        if !e.is_empty() && !local_exe.is_empty() && !e.eq_ignore_ascii_case(local_exe) {
+            return false;
+        }
+    }
+    true
+}
+
+fn send_quit_to_instance(port: u16) -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    if stream.write_all(b"YT_DOWNLOADER_QUIT\n").is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    matches!(stream.read(&mut buf), Ok(n) if buf[..n].starts_with(b"BYE"))
+}
+
+/// Attempts to wake an already-running instance only if it matches this binary's version and path.
+/// If a different/older version holds the single-instance port (e.g. a stale tray process), requests
+/// clean shutdown when supported and lets this newer instance start instead of silently yielding.
 pub fn try_wake_existing_instance() -> bool {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
@@ -254,26 +371,62 @@ pub fn try_wake_existing_instance() -> bool {
     let Ok(raw) = std::fs::read_to_string(&port_file) else {
         return false;
     };
-    let Ok(port) = raw.trim().parse::<u16>() else {
+    let Some(info) = parse_port_file_content(&raw) else {
         return false;
     };
-    if port == 0 {
+    let my_ver = current_instance_version();
+    let my_exe = current_instance_exe();
+
+    // If the port file explicitly names a different version/executable, take over cleanly instead
+    // of waking the stale UI (which could lack newer IPC commands).
+    if info.version.is_some()
+        && !is_matching_instance(info.version.as_deref(), info.exe.as_deref(), my_ver, &my_exe)
+    {
+        if send_quit_to_instance(info.port) {
+            std::thread::sleep(Duration::from_millis(350));
+        }
+        let _ = std::fs::remove_file(&port_file);
         return false;
     }
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        let _ = std::fs::remove_file(&port_file);
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    if stream.write_all(SINGLE_INSTANCE_PING).is_err() {
+    let ping = format!("YT_DOWNLOADER_SHOW|{my_ver}|{my_exe}\n");
+    if stream.write_all(ping.as_bytes()).is_err() {
         return false;
     }
-    let mut ack = [0u8; 8];
-    matches!(stream.read(&mut ack), Ok(n) if n >= 2 && &ack[..2] == b"OK")
+    let mut ack = [0u8; 512];
+    let Ok(n) = stream.read(&mut ack) else {
+        return false;
+    };
+    let reply = String::from_utf8_lossy(&ack[..n]);
+    let reply_trim = reply.trim();
+    if let Some(rest) = reply_trim.strip_prefix("OK|") {
+        let mut parts = rest.splitn(2, '|');
+        let r_ver = parts.next().map(str::trim);
+        let r_exe = parts.next().map(str::trim);
+        if is_matching_instance(r_ver, r_exe, my_ver, &my_exe) {
+            return true;
+        }
+    }
+    // Legacy instances (<1.3.3) reply bare "OK" without version info, and mismatched instances reply "MISMATCH".
+    // Never exit a newer binary to yield to an unverified or older tray process.
+    if reply_trim == "MISMATCH" && send_quit_to_instance(info.port) {
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    false
 }
 
-fn spawn_single_instance_listener(app_handle: AppHandle) {
+fn spawn_single_instance_listener(
+    app_handle: AppHandle,
+    exit_requested: Arc<AtomicBool>,
+    media_bridge: MediaControlsBridge,
+) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -283,20 +436,39 @@ fn spawn_single_instance_listener(app_handle: AppHandle) {
     let Ok(addr) = listener.local_addr() else {
         return;
     };
+    let my_ver = current_instance_version();
+    let my_exe = current_instance_exe();
     let port_file = single_instance_port_file();
-    let _ = std::fs::write(&port_file, addr.port().to_string());
+    let _ = std::fs::write(&port_file, format!("{}\n{my_ver}\n{my_exe}\n", addr.port()));
 
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
             let Ok(mut stream) = incoming else {
                 break;
             };
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
-            let mut buf = [0u8; 64];
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+            let mut buf = [0u8; 512];
             if let Ok(n) = stream.read(&mut buf) {
-                if buf[..n].starts_with(b"YT_DOWNLOADER_SHOW") {
-                    show_main_window(&app_handle);
-                    let _ = stream.write_all(b"OK\n");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_trim = req.trim();
+                if req_trim == "YT_DOWNLOADER_QUIT" {
+                    exit_requested.store(true, Ordering::SeqCst);
+                    remove_single_instance_port_file();
+                    media_bridge.shutdown();
+                    let _ = stream.write_all(b"BYE\n");
+                    app_handle.exit(0);
+                    break;
+                }
+                if let Some((r_ver, r_exe)) = parse_handshake_show_request(req_trim) {
+                    let allow = r_ver.is_none()
+                        || is_matching_instance(r_ver, r_exe, my_ver, &my_exe);
+                    if allow {
+                        show_main_window(&app_handle);
+                        let resp = format!("OK|{my_ver}|{my_exe}\n");
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let _ = stream.write_all(b"MISMATCH\n");
+                    }
                 }
             }
         }
@@ -382,6 +554,8 @@ pub fn setup_tray_and_close_handler(
         })
         .build(app)?;
 
+    let exit_flag_for_listener = exit_requested.clone();
+    let bridge_for_listener = media_bridge.clone();
     if let Some(win) = app.get_webview_window("main") {
         let win_clone = win.clone();
         let min_flag = minimize_to_tray;
@@ -392,14 +566,66 @@ pub fn setup_tray_and_close_handler(
                     api.prevent_close();
                     let _ = win_clone.hide();
                 } else {
-                    let _ = std::fs::remove_file(single_instance_port_file());
+                    remove_single_instance_port_file();
                     media_bridge.shutdown();
                 }
             }
         });
     }
 
-    spawn_single_instance_listener(app.handle().clone());
+    spawn_single_instance_listener(
+        app.handle().clone(),
+        exit_flag_for_listener,
+        bridge_for_listener,
+    );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_file_and_instance_matching_reject_legacy_and_stale_processes() {
+        let full = parse_port_file_content("49123\n1.3.2\nC:\\Apps\\YT Downloader.exe\n").unwrap();
+        assert_eq!(full.port, 49123);
+        assert_eq!(full.version.as_deref(), Some("1.3.2"));
+        assert_eq!(
+            full.exe.as_deref().map(str::to_ascii_lowercase).as_deref(),
+            Some("c:\\apps\\yt downloader.exe")
+        );
+
+        let legacy = parse_port_file_content("49123").unwrap();
+        assert_eq!(legacy.port, 49123);
+        assert!(legacy.version.is_none());
+        assert!(legacy.exe.is_none());
+
+        assert!(parse_port_file_content("0\n1.3.2").is_none());
+
+        assert!(is_matching_instance(
+            Some("1.3.2"),
+            Some("c:\\apps\\yt downloader.exe"),
+            "1.3.2",
+            "C:\\Apps\\YT Downloader.exe",
+        ));
+        assert!(!is_matching_instance(
+            None,
+            None,
+            "1.3.2",
+            "C:\\Apps\\YT Downloader.exe",
+        ));
+        assert!(!is_matching_instance(
+            Some("1.3.1"),
+            Some("C:\\Apps\\YT Downloader.exe"),
+            "1.3.2",
+            "C:\\Apps\\YT Downloader.exe",
+        ));
+        assert!(!is_matching_instance(
+            Some("1.3.2"),
+            Some("D:\\Old\\yt.exe"),
+            "1.3.2",
+            "C:\\Apps\\YT Downloader.exe",
+        ));
+    }
 }

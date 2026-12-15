@@ -287,14 +287,23 @@ for ($j = 0; $j -lt 45; $j++) {{
 }}
 
 if ($replaced) {{
+    $errLog = Join-Path (Split-Path -Parent $staged) 'update_error.log'
+    if (Test-Path -LiteralPath $errLog) {{
+        Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue
+    }}
     if (Test-Path -LiteralPath $backup) {{
         Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
     }}
     Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     $workDir = Split-Path -Parent $target
     Start-Process -FilePath $target -WorkingDirectory $workDir
-}} elseif ((Test-Path -LiteralPath $backup) -and (-not (Test-Path -LiteralPath $target))) {{
-    Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+}} else {{
+    $errLog = Join-Path (Split-Path -Parent $staged) 'update_error.log'
+    $msg = "[$(Get-Date -Format 's')] Failed to replace '$target' from '$staged'."
+    Set-Content -LiteralPath $errLog -Value $msg -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $backup) -and (-not (Test-Path -LiteralPath $target))) {{
+        Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+    }}
 }}
 
 if ($scriptPath) {{
