@@ -148,13 +148,13 @@ fun LibraryTabScreen(
     modifier: Modifier = Modifier,
 ) {
     val defaultFilter = if (activeSection == AppSection.MUSIC) LibraryFilter.AUDIO else LibraryFilter.VIDEO
-    var selectedFilter by rememberSaveable(activeSection) { mutableStateOf(defaultFilter) }
-    var selectedArtist by rememberSaveable(activeSection) { mutableStateOf<String?>(null) }
+    var selectedFilter by rememberSaveable(activeSection, key = "lib_filter_${activeSection.id}") { mutableStateOf(defaultFilter) }
+    var selectedArtist by rememberSaveable(activeSection, key = "lib_artist_${activeSection.id}") { mutableStateOf<String?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var sortMode by rememberSaveable { mutableStateOf(LibrarySort.NEWEST) }
     var showSortMenu by remember { mutableStateOf(false) }
 
-    var activePlaylistId by rememberSaveable(activeSection) { mutableStateOf<String?>(null) }
+    var activePlaylistId by rememberSaveable(activeSection, key = "lib_pl_${activeSection.id}") { mutableStateOf<String?>(null) }
     var showCreatePlaylistDialog by rememberSaveable { mutableStateOf(false) }
     var newPlaylistName by rememberSaveable { mutableStateOf("") }
     var renamePlaylistTarget by remember { mutableStateOf<UserPlaylist?>(null) }
@@ -201,6 +201,12 @@ fun LibraryTabScreen(
             )
         } else {
             listOf(LibraryFilter.VIDEO, LibraryFilter.UNWATCHED, LibraryFilter.FAVORITES, LibraryFilter.PLAYLISTS)
+        }
+    }
+
+    LaunchedEffect(activeSection, visibleFilters) {
+        if (selectedFilter !in visibleFilters) {
+            selectedFilter = defaultFilter
         }
     }
 

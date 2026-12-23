@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use crate::presets::build_http_client;
 use crate::soundcloud::search_soundcloud;
 use crate::spotify::{
-    fetch_spotify_collection, parse_spotify_target, search_spotify_catalog, SpotifyCollection,
+    fetch_spotify_collection, search_spotify_catalog, SpotifyCollection,
 };
 use crate::youtube::{
     parse_duration_text, post_ytmusic_innertube, post_ytmusic_innertube_with_cookies, search_ytmusic,
@@ -1327,11 +1327,8 @@ pub async fn search_artist_from_spotify_url(
     cb: &str,
     cf: Option<&str>,
 ) -> Result<(MusicSearchPage, Option<SpotifyCollection>), String> {
-    let Some((kind, _)) = parse_spotify_target(spotify_url) else {
-        return Err("Некорректная ссылка Spotify.".into());
-    };
     let col = fetch_spotify_collection(spotify_url, proxy).await?;
-    if kind != "artist" {
+    if col.kind != "artist" {
         return Ok((
             MusicSearchPage {
                 artists: Vec::new(),

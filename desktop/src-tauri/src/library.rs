@@ -420,7 +420,10 @@ pub fn sanitize_folder_segment(raw: &str, fallback: &str) -> String {
             | "LPT9"
     );
     if is_reserved_win {
-        format!("{trimmed}_")
+        match trimmed.split_once('.') {
+            Some((head, rest)) => format!("{head}_.{rest}"),
+            None => format!("{trimmed}_"),
+        }
     } else {
         trimmed.to_string()
     }
@@ -748,13 +751,13 @@ pub fn scan_video_library(video_dir: &Path, server: &LocalMediaServer) -> Vec<Me
                         .map(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
                         .unwrap_or(false);
                     if is_sub {
-                        let ename = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        let ename = ep.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
                         let matches_stem = ename
                             .strip_prefix(stem)
                             .map(|rest| rest.starts_with('.'))
                             .unwrap_or(false);
                         if matches_stem {
-                            sub_urls.push(server.register_file(ep));
+                            sub_urls.push(server.register_file_with_hint(ep, &ename));
                         }
                     }
                 }
@@ -1001,7 +1004,7 @@ mod tests {
     fn sanitize_folder_segment_escapes_windows_reserved_device_names() {
         assert_eq!(sanitize_folder_segment("CON", "fallback"), "CON_");
         assert_eq!(sanitize_folder_segment("aux", "fallback"), "aux_");
-        assert_eq!(sanitize_folder_segment("NUL.txt", "fallback"), "NUL.txt_");
+        assert_eq!(sanitize_folder_segment("NUL.txt", "fallback"), "NUL_.txt");
         assert_eq!(sanitize_folder_segment("COM1", "fallback"), "COM1_");
         assert_eq!(sanitize_folder_segment("LPT9", "fallback"), "LPT9_");
         assert_eq!(sanitize_folder_segment("Artist", "fallback"), "Artist");
@@ -1034,5 +1037,11 @@ mod tests {
         .expect_err("expected MoveTrackError");
         assert_eq!(err.relocated_audio, Some(target_dir.join("Track.mp3")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_folder_segment_guards_reserved_name_with_extension() {
+        assert_eq!(sanitize_folder_segment("NUL.txt", "fallback"), "NUL_.txt");
+        assert_eq!(sanitize_folder_segment("con.mp3", "fallback"), "con_.mp3");
     }
 }

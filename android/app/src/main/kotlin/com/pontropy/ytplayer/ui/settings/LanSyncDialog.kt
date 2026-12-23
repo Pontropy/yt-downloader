@@ -456,10 +456,10 @@ fun LanSyncDialog(
                             style = MaterialTheme.typography.labelLarge,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(onClick = { selectedIndices = m.tracks.map { it.index }.toSet() }) {
+                            TextButton(enabled = !transferring, onClick = { selectedIndices = m.tracks.map { it.index }.toSet() }) {
                                 Text("Все")
                             }
-                            TextButton(onClick = { selectedIndices = emptySet() }) {
+                            TextButton(enabled = !transferring, onClick = { selectedIndices = emptySet() }) {
                                 Text("Снять")
                             }
                         }

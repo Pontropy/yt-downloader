@@ -62,11 +62,17 @@ fn main() {
             if let Ok(mut g) = backend.media_bridge.write() {
                 *g = Some(bridge.clone());
             }
+            let backend_for_exit = backend.clone();
+            let on_exit_cleanup: std::sync::Arc<dyn Fn() + Send + Sync> =
+                std::sync::Arc::new(move || {
+                    backend_for_exit.trigger_shutdown_nonblocking();
+                });
             if let Err(e) = media_controls::setup_tray_and_close_handler(
                 app,
                 backend.minimize_to_tray_flag.clone(),
                 backend.exit_requested_flag.clone(),
                 bridge,
+                on_exit_cleanup,
             ) {
                 eprintln!("Tray setup warning: {e}");
             }

@@ -55,8 +55,13 @@ class PlaybackService : MediaLibraryService() {
     private var outgoingFadeJob: Job? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private var cachedAutoPotokEntries: List<MediaEntry> = emptyList()
-    private var cachedAutoPotokAtMs: Long = 0L
+    private data class AutoPotokCache(
+        val entries: List<MediaEntry>,
+        val atMs: Long,
+    )
+
+    @Volatile
+    private var autoPotokCache: AutoPotokCache = AutoPotokCache(emptyList(), 0L)
 
     private fun createDataSourceFactory(
         userAgent: String,
@@ -184,6 +189,22 @@ class PlaybackService : MediaLibraryService() {
         player.addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 _audioSessionId.value = audioSessionId
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady) {
+                    stopOutgoingCrossfade()
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
+                    stopOutgoingCrossfade()
+                }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                stopOutgoingCrossfade()
             }
         })
 
@@ -382,12 +403,16 @@ class PlaybackService : MediaLibraryService() {
                         ).map(::entryToPlayableItem)
                         parentId == AUTO_POTOK -> {
                             val now = System.currentTimeMillis()
-                            if (page == 0 || cachedAutoPotokEntries.isEmpty() || now - cachedAutoPotokAtMs > 60_000L) {
+                            val curCache = autoPotokCache
+                            val effectiveEntries = if (page == 0 || curCache.entries.isEmpty() || now - curCache.atMs > 60_000L) {
                                 val audio = entries.filter { it.isAudioOnly }
-                                cachedAutoPotokEntries = audio.filter { it.isFavorite }.ifEmpty { audio }.shuffled().take(25)
-                                cachedAutoPotokAtMs = now
+                                val fresh = audio.filter { it.isFavorite }.ifEmpty { audio }.shuffled().take(25)
+                                autoPotokCache = AutoPotokCache(fresh, now)
+                                fresh
+                            } else {
+                                curCache.entries
                             }
-                            paginateLibraryItems(cachedAutoPotokEntries, page, pageSize).map(::entryToPlayableItem)
+                            paginateLibraryItems(effectiveEntries, page, pageSize).map(::entryToPlayableItem)
                         }
                         parentId == AUTO_PLAYLISTS -> paginateLibraryItems(playlists, page, pageSize).map { pl ->
                             entryToBrowsableItem("$AUTO_PLAYLIST_PREFIX${pl.id}", pl.name, "${pl.entryIds.size} треков")

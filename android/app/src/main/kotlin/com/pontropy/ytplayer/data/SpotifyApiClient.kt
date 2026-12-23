@@ -35,7 +35,11 @@ object SpotifyApiClient {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private val spotifyUrlRegex = Regex(
-        """open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist|artist)/([A-Za-z0-9]+)""",
+        """(?:open|play)\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist|artist)/([A-Za-z0-9]+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val spotifyShortRegex = Regex(
+        """https?://spotify\.link/[A-Za-z0-9_-]+""",
         RegexOption.IGNORE_CASE,
     )
     private val spotifyUriRegex = Regex(
@@ -59,8 +63,44 @@ object SpotifyApiClient {
         return null
     }
 
+    fun resolveShortSpotifyUrl(rawUrl: String): String {
+        val cleaned = rawUrl.trim()
+        if (!spotifyShortRegex.containsMatchIn(cleaned)) return cleaned
+        var current = cleaned
+        repeat(3) {
+            val conn = runCatching {
+                (URL(current).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    connectTimeout = 6_000
+                    readTimeout = 6_000
+                    setRequestProperty("User-Agent", USER_AGENT)
+                }
+            }.getOrNull() ?: return current
+            try {
+                val code = conn.responseCode
+                if (code !in 300..399) return current
+                val loc = conn.getHeaderField("Location").orEmpty()
+                if (loc.isBlank()) return current
+                val next = runCatching { URL(URL(current), loc).toString() }.getOrNull() ?: return current
+                val nextHost = runCatching { URL(next).host.lowercase() }.getOrDefault("")
+                if (nextHost !in setOf("spotify.link", "open.spotify.com", "play.spotify.com", "spotify.app.link")) {
+                    return current
+                }
+                current = next
+                if (parseSpotifyTarget(current) != null) return current
+            } catch (_: Throwable) {
+                return current
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return current
+    }
+
     fun fetchCollection(rawUrl: String): SpotifyCollection {
-        val target = parseSpotifyTarget(rawUrl)
+        val resolvedUrl = resolveShortSpotifyUrl(rawUrl)
+        val target = parseSpotifyTarget(resolvedUrl)
             ?: error("Некорректная ссылка Spotify (нужен трек, альбом или плейлист)")
 
         val oembedUrl = "https://open.spotify.com/oembed?url=${

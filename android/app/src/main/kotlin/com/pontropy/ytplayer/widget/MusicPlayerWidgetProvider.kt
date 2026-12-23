@@ -53,7 +53,7 @@ class MusicPlayerWidgetProvider : AppWidgetProvider() {
         app.appScope.launch(Dispatchers.IO) {
             try {
                 val st = app.playerController.state.value
-                val activeLine = if (st.subtitleCues.isNotEmpty()) {
+                val activeLine = if (st.lyricsSynced && st.subtitleCues.isNotEmpty()) {
                     val pos = app.playerController.positionMsFlow.value
                     val idx = com.pontropy.ytplayer.data.SubtitleParser.findActiveCueIndex(st.subtitleCues, pos)
                     if (idx in st.subtitleCues.indices) st.subtitleCues[idx].text else ""

@@ -926,7 +926,13 @@ fun SettingsTabScreen(
 
                 Spacer(Modifier.height(10.dp))
 
-                when (updateState) {
+                if (isDemoBuild) {
+                    Text(
+                        text = "Автообновление отключено в локальной demo-сборке.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else when (updateState) {
                     is AppUpdateUiState.Idle -> {
                         OutlinedButton(
                             onClick = onCheckAppUpdate,

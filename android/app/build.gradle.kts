@@ -23,8 +23,8 @@ android {
     applicationId = "com.pontropy.ytplayer"
     minSdk = 26
     targetSdk = 36
-    versionCode = 14
-    versionName = "0.7.4"
+    versionCode = 15
+    versionName = "0.7.5"
     buildConfigField("String", "GITHUB_REPO", "\"Pontropy/yt-downloader\"")
   }
 
@@ -127,6 +127,8 @@ dependencies {
 
   // Media3 ExoPlayer & MediaSession
   implementation(libs.androidx.media3.exoplayer)
+  implementation(libs.androidx.media3.hls)
+  implementation(libs.androidx.media3.dash)
   implementation(libs.androidx.media3.ui)
   implementation(libs.androidx.media3.common)
   implementation(libs.androidx.media3.session)

@@ -61,8 +61,11 @@ class YTPlayerApplication : Application() {
 
     private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
     val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
+    private val _pendingUpdateInstall = MutableStateFlow<Pair<File, ReleaseUpdateInfo>?>(null)
+    val pendingUpdateInstall: StateFlow<Pair<File, ReleaseUpdateInfo>?> = _pendingUpdateInstall.asStateFlow()
     private val updateCheckLock = Any()
     private var updateCheckJob: kotlinx.coroutines.Job? = null
+    private var updateDownloadJob: kotlinx.coroutines.Job? = null
     @Volatile
     private var updateCheckQuietOnly: Boolean = true
 
@@ -163,6 +166,7 @@ class YTPlayerApplication : Application() {
 
         appScope.launch(Dispatchers.IO) {
             delay(2_500L)
+            if (BuildConfig.IS_DEMO) return@launch
             val s = runCatching { settingsRepository.settingsFlow.first() }.getOrNull() ?: return@launch
             if (s.autoCheckAppUpdates) {
                 checkForAppUpdates(quiet = true)
@@ -170,11 +174,21 @@ class YTPlayerApplication : Application() {
         }
     }
 
-    fun checkForAppUpdates(quiet: Boolean = false) {
-        if (_updateState.value is AppUpdateUiState.Downloading) {
-            return
+    fun consumePendingUpdateInstall(): Pair<File, ReleaseUpdateInfo>? {
+        val pending = _pendingUpdateInstall.value
+        if (pending != null) {
+            _pendingUpdateInstall.value = null
         }
+        return pending
+    }
+
+    fun checkForAppUpdates(quiet: Boolean = false) {
+        if (BuildConfig.IS_DEMO) return
         synchronized(updateCheckLock) {
+            val cur = _updateState.value
+            if (cur is AppUpdateUiState.Downloading || cur is AppUpdateUiState.ReadyToInstall || updateDownloadJob?.isActive == true) {
+                return
+            }
             if (updateCheckJob?.isActive == true) {
                 if (!quiet && updateCheckQuietOnly) {
                     updateCheckQuietOnly = false
@@ -193,25 +207,29 @@ class YTPlayerApplication : Application() {
                         repoSlug = BuildConfig.GITHUB_REPO,
                     )
                     val isQuietNow = updateCheckQuietOnly
-                    res.onSuccess { rel ->
-                        _updateState.value = if (rel.isNewerThanCurrent) {
-                            AppUpdateUiState.Available(BuildConfig.VERSION_NAME, rel)
-                        } else if (isQuietNow) {
-                            if (_updateState.value is AppUpdateUiState.Idle ||
-                                _updateState.value is AppUpdateUiState.Checking
-                            ) {
-                                AppUpdateUiState.Idle
-                            } else {
-                                _updateState.value
-                            }
-                        } else {
-                            AppUpdateUiState.UpToDate(BuildConfig.VERSION_NAME, rel)
+                    synchronized(updateCheckLock) {
+                        val latest = _updateState.value
+                        if (latest is AppUpdateUiState.Downloading || latest is AppUpdateUiState.ReadyToInstall) {
+                            return@synchronized
                         }
-                    }.onFailure { err ->
-                        if (!isQuietNow) {
-                            _updateState.value = AppUpdateUiState.Error(
-                                err.message ?: "Не удалось проверить обновления",
-                            )
+                        res.onSuccess { rel ->
+                            _updateState.value = if (rel.isNewerThanCurrent) {
+                                AppUpdateUiState.Available(BuildConfig.VERSION_NAME, rel)
+                            } else if (isQuietNow) {
+                                if (latest is AppUpdateUiState.Idle || latest is AppUpdateUiState.Checking) {
+                                    AppUpdateUiState.Idle
+                                } else {
+                                    latest
+                                }
+                            } else {
+                                AppUpdateUiState.UpToDate(BuildConfig.VERSION_NAME, rel)
+                            }
+                        }.onFailure { err ->
+                            if (!isQuietNow) {
+                                _updateState.value = AppUpdateUiState.Error(
+                                    err.message ?: "Не удалось проверить обновления",
+                                )
+                            }
                         }
                     }
                 } finally {
@@ -224,37 +242,48 @@ class YTPlayerApplication : Application() {
     }
 
     fun clearFailedReadyUpdate(message: String) {
+        _pendingUpdateInstall.value = null
         _updateState.value = AppUpdateUiState.Error(message)
     }
 
     fun downloadAppUpdate(
         release: ReleaseUpdateInfo,
-        onReadyToInstall: (File, ReleaseUpdateInfo) -> Unit,
     ) {
+        if (BuildConfig.IS_DEMO) return
         val url = release.apkUrl
         if (url.isNullOrBlank()) {
             _updateState.value = AppUpdateUiState.Error("В этом релизе нет готового APK-файла")
             return
         }
-        if (_updateState.value is AppUpdateUiState.Downloading) return
-
-        _updateState.value = AppUpdateUiState.Downloading(release, null)
-        appScope.launch {
-            val res = appUpdateManager.downloadApkToCache(
-                apkUrl = url,
-                fileName = release.apkName ?: "YT-Downloader-${release.tagName}.apk",
-                expectedSize = release.apkSizeBytes,
-                expectedSha256 = release.apkSha256,
-            ) { pct ->
-                _updateState.value = AppUpdateUiState.Downloading(release, pct)
-            }
-            res.onSuccess { apk ->
-                _updateState.value = AppUpdateUiState.ReadyToInstall(apk, release)
-                onReadyToInstall(apk, release)
-            }.onFailure { err ->
-                _updateState.value = AppUpdateUiState.Error(
-                    err.message ?: "Ошибка скачивания обновления",
-                )
+        synchronized(updateCheckLock) {
+            if (_updateState.value is AppUpdateUiState.Downloading || updateDownloadJob?.isActive == true) return
+            updateCheckJob?.cancel()
+            updateCheckJob = null
+            _pendingUpdateInstall.value = null
+            _updateState.value = AppUpdateUiState.Downloading(release, null)
+            updateDownloadJob = appScope.launch {
+                try {
+                    val res = appUpdateManager.downloadApkToCache(
+                        apkUrl = url,
+                        fileName = release.apkName ?: "YT-Downloader-${release.tagName}.apk",
+                        expectedSize = release.apkSizeBytes,
+                        expectedSha256 = release.apkSha256,
+                    ) { pct ->
+                        _updateState.value = AppUpdateUiState.Downloading(release, pct)
+                    }
+                    res.onSuccess { apk ->
+                        _updateState.value = AppUpdateUiState.ReadyToInstall(apk, release)
+                        _pendingUpdateInstall.value = apk to release
+                    }.onFailure { err ->
+                        _updateState.value = AppUpdateUiState.Error(
+                            err.message ?: "Ошибка скачивания обновления",
+                        )
+                    }
+                } finally {
+                    synchronized(updateCheckLock) {
+                        updateDownloadJob = null
+                    }
+                }
             }
         }
     }
@@ -284,23 +313,24 @@ class YTPlayerApplication : Application() {
     }
 
     private fun syncBundledYtDlpIfUpdated() {
-        runCatching {
-            val prefs = getSharedPreferences("yt_downloader_engine", MODE_PRIVATE)
-            val pkgInfo = packageManager.getPackageInfo(packageName, 0)
-            val stamp = "${PackageInfoCompat.getLongVersionCode(pkgInfo)}_${pkgInfo.lastUpdateTime}"
-            val ytdlpDir = File(File(noBackupFilesDir, "youtubedl-android"), "yt-dlp")
-            val ytdlpBin = File(ytdlpDir, "yt-dlp")
-            val prevStamp = prefs.getString("bundled_ytdlp_stamp", null)
-            if (prevStamp != stamp || !ytdlpBin.exists() || ytdlpBin.length() < 100_000L) {
-                ytdlpDir.mkdirs()
-                val tmp = File(ytdlpDir, "yt-dlp.tmp")
-                resources.openRawResource(R.raw.ytdlp).use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output) }
+        synchronized(engineProcessLock) {
+            runCatching {
+                val prefs = getSharedPreferences("yt_downloader_engine", MODE_PRIVATE)
+                val pkgInfo = packageManager.getPackageInfo(packageName, 0)
+                val stamp = "${PackageInfoCompat.getLongVersionCode(pkgInfo)}_${pkgInfo.lastUpdateTime}"
+                val ytdlpDir = File(File(noBackupFilesDir, "youtubedl-android"), "yt-dlp")
+                val ytdlpBin = File(ytdlpDir, "yt-dlp")
+                val prevStamp = prefs.getString("bundled_ytdlp_stamp", null)
+                if (prevStamp != stamp || !ytdlpBin.exists() || ytdlpBin.length() < 100_000L) {
+                    ytdlpDir.mkdirs()
+                    val tmp = File(ytdlpDir, "yt-dlp.tmp")
+                    resources.openRawResource(R.raw.ytdlp).use { input ->
+                        tmp.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    tmp.setExecutable(true, false)
+                    check(tmp.renameTo(ytdlpBin)) { "Failed to atomically replace yt-dlp" }
+                    prefs.edit().putString("bundled_ytdlp_stamp", stamp).apply()
                 }
-                if (ytdlpBin.exists()) ytdlpBin.delete()
-                tmp.renameTo(ytdlpBin)
-                ytdlpBin.setExecutable(true)
-                prefs.edit().putString("bundled_ytdlp_stamp", stamp).apply()
             }
         }
     }

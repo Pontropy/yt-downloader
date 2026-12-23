@@ -164,9 +164,15 @@ fn extract_tar_xz_bytes<R: std::io::Read>(
                 (Some(_), None) => true,
                 _ => false,
             };
+            let mut copy_failed = false;
+            let mut sentinel_src: Option<PathBuf> = None;
             for item in fs::read_dir(&stage_dir).map_err(|e| e.to_string())? {
                 let item = item.map_err(|e| e.to_string())?;
                 let fname = item.file_name();
+                if fname == std::ffi::OsStr::new(SENTINEL_FILENAME) {
+                    sentinel_src = Some(item.path());
+                    continue;
+                }
                 if fname == std::ffi::OsStr::new(YTDLP_FILENAME)
                     && keep_existing_ytdlp
                     && target_dir.join(&fname).is_file()
@@ -176,12 +182,23 @@ fn extract_tar_xz_bytes<R: std::io::Read>(
                 let dst = target_dir.join(&fname);
                 let _ = fs::remove_file(&dst);
                 if let Err(copy_err) = fs::copy(item.path(), &dst) {
+                    copy_failed = true;
                     if !dst.exists() {
+                        let _ = fs::remove_dir_all(&stage_dir);
                         return Err(copy_err.to_string());
                     }
+                    eprintln!("Runtime binary update skipped while locked ({}): {copy_err}", dst.display());
+                }
+            }
+            if !copy_failed {
+                if let Some(s_src) = sentinel_src {
+                    let _ = fs::copy(s_src, target_dir.join(SENTINEL_FILENAME));
                 }
             }
             let _ = fs::remove_dir_all(&stage_dir);
+            if copy_failed {
+                return Err("Не удалось обновить часть встроенных утилит (файлы заняты); повтор при следующем запуске.".into());
+            }
             Ok::<(), String>(())
         } else {
             fs::rename(&stage_dir, target_dir).or_else(|_| {

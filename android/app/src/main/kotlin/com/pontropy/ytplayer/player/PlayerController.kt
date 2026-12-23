@@ -47,11 +47,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicLong
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -95,6 +93,7 @@ data class PlayerUiState(
     val lyricsSource: String? = null,
     val lyricsRawText: String? = null,
     val lyricsSavedToFile: Boolean = false,
+    val lyricsSynced: Boolean = false,
     val audioTracks: List<InternalAudioTrack> = emptyList(),
     val sleepTimerRemainingMs: Long? = null,
     val sleepAfterTrack: Boolean = false,
@@ -134,6 +133,7 @@ class PlayerController(
     private var positionTickerJob: Job? = null
     private var sleepTickerJob: Job? = null
     private var subtitleLoadJob: Job? = null
+    private var lazyResolveJob: Job? = null
     private var fadeInJob: Job? = null
     private var waveJob: Job? = null
 
@@ -155,6 +155,7 @@ class PlayerController(
     private var lyricsSource: String? = null
     private var lyricsRawText: String? = null
     private var lyricsSavedToFile: Boolean = false
+    private var lyricsSynced: Boolean = false
     private var sleepRemainingMs: Long? = null
     private var sleepAfterTrack: Boolean = false
     private var lastTransitionEntryId: String? = null
@@ -223,9 +224,7 @@ class PlayerController(
             val controller = mediaController
             val curIdx = controller?.currentMediaItemIndex ?: -1
             val currentId = mediaItem?.mediaId
-            val curEntry = playlistEntries.getOrNull(curIdx)?.takeIf { currentId == null || it.id == currentId }
-                ?: playlistEntries.firstOrNull { it.id == currentId }
-                ?: playlistEntries.getOrNull(curIdx)
+            val curEntry = resolveActiveEntry(controller, currentId)
             curEntry?.let { entry ->
                 statTrackedEntry = entry
                 statAccumulatedMs = 0L
@@ -237,9 +236,10 @@ class PlayerController(
                     scope.launch { settingsRepository?.setLastPlayedEntryId(entry.id) }
                 }
             }
+            lazyResolveJob?.cancel()
             if (curEntry != null && curEntry.isRemoteStream && curEntry.streamUrl.isNullOrBlank() && curEntry.filePath.isBlank() && streamResolver != null) {
                 controller?.pause()
-                scope.launch(Dispatchers.Main.immediate) {
+                lazyResolveJob = scope.launch(Dispatchers.Main.immediate) {
                     val resolved = streamResolver.invoke(curEntry)
                     if (resolved == null) {
                         lastPlayerError = "Не удалось загрузить поток трека «${curEntry.title}»"
@@ -248,7 +248,7 @@ class PlayerController(
                         }
                         return@launch
                     }
-                    val built = buildMediaItem(resolved)
+                    val built = buildMediaItem(resolved, loadEmbeddedArtwork = true)
                     queueOpMutex.withLock {
                         val mc = mediaController ?: return@withLock
                         val liveIdx = mc.currentMediaItemIndex
@@ -265,17 +265,19 @@ class PlayerController(
                         }
                     }
                 }
-            } else if (curIdx >= 0 && streamResolver != null) {
-                val nextEntry = playlistEntries.getOrNull(curIdx + 1)
+            } else if (controller != null && streamResolver != null) {
+                val nextIdx = controller.nextMediaItemIndex
+                val nextEntry = if (nextIdx != C.INDEX_UNSET) playlistEntries.getOrNull(nextIdx) else null
                 if (nextEntry != null && nextEntry.isRemoteStream && nextEntry.streamUrl.isNullOrBlank() && nextEntry.filePath.isBlank()) {
-                    scope.launch {
+                    lazyResolveJob = scope.launch {
                         val resolved = streamResolver.invoke(nextEntry) ?: return@launch
-                        val built = buildMediaItem(resolved)
+                        val built = buildMediaItem(resolved, loadEmbeddedArtwork = false)
                         withContext(Dispatchers.Main.immediate) {
                             queueOpMutex.withLock {
                                 val mc = mediaController ?: return@withLock
-                                val liveNext = mc.currentMediaItemIndex + 1
-                                if (liveNext in playlistEntries.indices &&
+                                val liveNext = mc.nextMediaItemIndex
+                                if (liveNext != C.INDEX_UNSET &&
+                                    liveNext in playlistEntries.indices &&
                                     liveNext < mc.mediaItemCount &&
                                     playlistEntries[liveNext].id == nextEntry.id &&
                                     playlistEntries[liveNext].streamUrl.isNullOrBlank()
@@ -298,6 +300,16 @@ class PlayerController(
                 triggerFadeIn(crossfadeSecondsConfig)
             } else {
                 restoreFullVolume()
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying) {
+                startPositionTicker()
+            } else {
+                positionTickerJob?.cancel()
+                positionTickerJob = null
+                _visualizerBars.value = List(14) { 0.08f }
             }
         }
 
@@ -404,6 +416,10 @@ class PlayerController(
             .setListener(object : MediaController.Listener {
                 override fun onDisconnected(controller: MediaController) {
                     if (mediaController === controller) {
+                        positionTickerJob?.cancel()
+                        positionTickerJob = null
+                        lazyResolveJob?.cancel()
+                        lazyResolveJob = null
                         mediaController = null
                         _playerInstance.value = null
                         controllerFuture = null
@@ -428,7 +444,9 @@ class PlayerController(
                 _playerInstance.value = controller
                 controller.addListener(playerListener)
                 syncStateFromPlayer(controller)
-                startPositionTicker()
+                if (controller.isPlaying) {
+                    startPositionTicker()
+                }
                 onReady(controller)
             },
             ContextCompat.getMainExecutor(context),
@@ -438,24 +456,27 @@ class PlayerController(
     private suspend fun buildMediaItem(
         entry: MediaEntry,
         preferredSubPath: String? = null,
+        loadEmbeddedArtwork: Boolean = true,
     ): MediaItem = withContext(Dispatchers.IO) {
         val extras = Bundle().apply {
             PlaybackService.putEntryStreamExtras(this, entry)
         }
-        val artworkBytes: ByteArray? = runCatching {
-            val thumb = entry.thumbnailUrl.orEmpty()
-            if (thumb.startsWith("file://", ignoreCase = true)) {
-                Uri.parse(thumb).path?.let(::File)?.takeIf { it.isFile && it.length() in 256L..512_000L }?.readBytes()
-            } else if (!entry.isRemoteStream && entry.filePath.isNotBlank()) {
-                val mmr = MediaMetadataRetriever()
-                try {
-                    mmr.setDataSource(entry.filePath)
-                    mmr.embeddedPicture?.takeIf { it.size <= 512_000 }
-                } finally {
-                    runCatching { mmr.release() }
-                }
-            } else null
-        }.getOrNull()
+        val artworkBytes: ByteArray? = if (loadEmbeddedArtwork) {
+            runCatching {
+                val thumb = entry.thumbnailUrl.orEmpty()
+                if (thumb.startsWith("file://", ignoreCase = true)) {
+                    Uri.parse(thumb).path?.let(::File)?.takeIf { it.isFile && it.length() in 256L..512_000L }?.readBytes()
+                } else if (!entry.isRemoteStream && entry.filePath.isNotBlank()) {
+                    val mmr = MediaMetadataRetriever()
+                    try {
+                        mmr.setDataSource(entry.filePath)
+                        mmr.embeddedPicture?.takeIf { it.size <= 512_000 }
+                    } finally {
+                        runCatching { mmr.release() }
+                    }
+                } else null
+            }.getOrNull()
+        } else null
 
         val metadata = MediaMetadata.Builder()
             .setTitle(entry.title)
@@ -525,7 +546,9 @@ class PlayerController(
                     }
                     working[startIndex] = resolved
                 }
-                val mediaItems = working.map { buildMediaItem(it) }
+                val mediaItems = working.mapIndexed { idx, item ->
+                    buildMediaItem(item, loadEmbeddedArtwork = idx == startIndex)
+                }
                 if (myGen != playGeneration.get()) return@withLock
                 playlistEntries = working
                 val startEntry = working[startIndex]
@@ -706,21 +729,81 @@ class PlayerController(
         }
     }
 
+    fun removeEntryById(entryId: String) {
+        scope.launch(Dispatchers.Main.immediate) {
+            var shouldClearAll = false
+            queueOpMutex.withLock {
+                val controller = mediaController
+                val matchingIndices = playlistEntries.indices.filter { playlistEntries[it].id == entryId }
+                if (matchingIndices.isEmpty()) return@withLock
+                if (matchingIndices.size >= playlistEntries.size) {
+                    shouldClearAll = true
+                    return@withLock
+                }
+                for (idx in matchingIndices.asReversed()) {
+                    playlistEntries.removeAt(idx)
+                    if (controller != null && idx < controller.mediaItemCount) {
+                        controller.removeMediaItem(idx)
+                    }
+                }
+                if (controller != null) {
+                    syncStateFromPlayer(controller)
+                }
+            }
+            if (shouldClearAll) {
+                stopAndClear()
+            }
+        }
+    }
+
+    fun refreshEntryMetadata(updated: MediaEntry) {
+        scope.launch(Dispatchers.Main.immediate) {
+            queueOpMutex.withLock {
+                val matched = mutableListOf<Int>()
+                for (i in playlistEntries.indices) {
+                    if (playlistEntries[i].id == updated.id) {
+                        playlistEntries[i] = updated
+                        matched.add(i)
+                    }
+                }
+                if (statTrackedEntry?.id == updated.id) {
+                    statTrackedEntry = updated
+                }
+                val mc = mediaController
+                if (mc != null && matched.isNotEmpty()) {
+                    for (idx in matched) {
+                        if (idx < mc.mediaItemCount && idx != mc.currentMediaItemIndex) {
+                            mc.replaceMediaItem(idx, buildMediaItem(updated, loadEmbeddedArtwork = false))
+                        }
+                    }
+                    syncStateFromPlayer(mc)
+                } else if (_state.value.currentEntry?.id == updated.id) {
+                    _state.update { it.copy(currentEntry = updated, queueEntries = playlistEntries.toList()) }
+                    pushWidgetUpdateIfNeeded(_positionMs.value)
+                }
+            }
+        }
+    }
+
     fun playQueueItemAt(index: Int) {
         val controller = mediaController ?: return
         if (index !in playlistEntries.indices) return
         val target = playlistEntries[index]
         if (target.isRemoteStream && target.streamUrl.isNullOrBlank() && target.filePath.isBlank() && streamResolver != null) {
-            scope.launch(Dispatchers.Main.immediate) {
+            val myGen = playGeneration.incrementAndGet()
+            lazyResolveJob?.cancel()
+            lazyResolveJob = scope.launch(Dispatchers.Main.immediate) {
+                val resolved = streamResolver.invoke(target)
+                if (myGen != playGeneration.get()) return@launch
+                if (resolved == null) {
+                    lastPlayerError = "Не удалось загрузить поток трека «${target.title}»"
+                    mediaController?.let { syncStateFromPlayer(it) }
+                    return@launch
+                }
+                val builtItem = buildMediaItem(resolved, loadEmbeddedArtwork = true)
                 queueOpMutex.withLock {
+                    if (myGen != playGeneration.get()) return@withLock
                     val curMc = mediaController ?: return@withLock
-                    val resolved = streamResolver.invoke(target)
-                    if (resolved == null) {
-                        lastPlayerError = "Не удалось загрузить поток трека «${target.title}»"
-                        syncStateFromPlayer(curMc)
-                        return@withLock
-                    }
-                    val builtItem = buildMediaItem(resolved)
                     val curIdx = if (index in playlistEntries.indices && playlistEntries[index].id == target.id) {
                         index
                     } else {
@@ -834,12 +917,14 @@ class PlayerController(
                     lastPlayerError = "Не удалось подобрать треки для Потока"
                 }
             } finally {
-                waveLoadingFlag = false
-                mediaController?.let { syncStateFromPlayer(it) } ?: run {
-                    _state.value = _state.value.copy(
-                        waveLoading = false,
-                        playerError = lastPlayerError,
-                    )
+                if (waveJob === coroutineContext[Job]) {
+                    waveLoadingFlag = false
+                    mediaController?.let { syncStateFromPlayer(it) } ?: run {
+                        _state.value = _state.value.copy(
+                            waveLoading = false,
+                            playerError = lastPlayerError,
+                        )
+                    }
                 }
             }
         }
@@ -876,8 +961,10 @@ class PlayerController(
             }
             queueOpMutex.withLock {
                 if (myGen != playGeneration.get()) {
-                    waveLoadingFlag = false
-                    _state.value = _state.value.copy(waveLoading = false)
+                    if (waveJob === coroutineContext[Job]) {
+                        waveLoadingFlag = false
+                        _state.value = _state.value.copy(waveLoading = false)
+                    }
                     return@withLock
                 }
                 val existingIds = playlistEntries.map { it.id }.toMutableSet()
@@ -894,9 +981,11 @@ class PlayerController(
                         mc.play()
                     }
                 }
-                waveLoadingFlag = false
+                if (waveJob === coroutineContext[Job]) {
+                    waveLoadingFlag = false
+                }
                 mc?.let { syncStateFromPlayer(it) } ?: run {
-                    _state.value = _state.value.copy(waveLoading = false)
+                    _state.value = _state.value.copy(waveLoading = waveLoadingFlag)
                 }
             }
         }
@@ -918,6 +1007,8 @@ class PlayerController(
                     val saved = LyricsClient.saveLocalLrc(File(entry.filePath), rawText)
                     libraryRepository.attachLyricsFile(entry.id, saved.absolutePath)
                     saved
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
                 }
             }
             res.onSuccess { saved ->
@@ -1343,6 +1434,10 @@ class PlayerController(
         activePotokMood = ""
         playGeneration.incrementAndGet()
         playPlaylistJob?.cancel()
+        lazyResolveJob?.cancel()
+        lazyResolveJob = null
+        positionTickerJob?.cancel()
+        positionTickerJob = null
         waveJob?.cancel()
         waveJob = null
         waveLoadingFlag = false
@@ -1358,6 +1453,7 @@ class PlayerController(
         currentSubtitleCues = emptyList()
         availableSubtitleFiles = emptyList()
         selectedSubtitlePath = null
+        lyricsSynced = false
         lastPlayerError = null
         _positionMs.value = 0L
         _visualizerBars.value = List(14) { 0.08f }
@@ -1603,7 +1699,7 @@ class PlayerController(
                             if (rem in 500L..22_000L &&
                                 autoMixWaveEnabled &&
                                 controller.repeatMode != Player.REPEAT_MODE_ONE &&
-                                (!controller.hasNextMediaItem() || (controller.shuffleModeEnabled && playlistEntries.size <= controller.currentMediaItemIndex + 1)) &&
+                                !controller.hasNextMediaItem() &&
                                 wavePrefetchedEntryId != curEntry.id
                             ) {
                                 wavePrefetchedEntryId = curEntry.id
@@ -1671,6 +1767,7 @@ class PlayerController(
         lyricsSource = null
         lyricsRawText = null
         lyricsSavedToFile = false
+        lyricsSynced = false
 
         if (entry.isAudioOnly) {
             val lrcCandidate = entry.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)
@@ -1718,9 +1815,10 @@ class PlayerController(
                         }.getOrNull()
                 }
                 if (loadedSubtitleEntryId == entry.id) {
+                    lyricsSynced = res?.synced == true
                     currentSubtitleCues = res?.let {
                         if (it.synced) LyricsClient.toSubtitleCues(it.lines)
-                        else it.lines.mapIndexed { i, ln -> SubtitleCue(i * 1000L, i * 1000L + 900L, ln.text) }
+                        else it.lines.map { ln -> SubtitleCue(0L, 0L, ln.text) }
                     } ?: emptyList()
                     lyricsSource = res?.source
                     lyricsRawText = res?.rawLrc ?: res?.plainText
@@ -1734,6 +1832,7 @@ class PlayerController(
                         lyricsSource = lyricsSource,
                         lyricsRawText = lyricsRawText,
                         lyricsSavedToFile = lyricsSavedToFile,
+                        lyricsSynced = lyricsSynced,
                     )
                 }
             }
@@ -1769,10 +1868,12 @@ class PlayerController(
             if (loadedSubtitleEntryId == entry.id) {
                 availableSubtitleFiles = allSubs
                 currentSubtitleCues = cues
+                lyricsSynced = cues.isNotEmpty()
                 _state.value = _state.value.copy(
                     subtitleCues = cues,
                     availableSubtitleFiles = allSubs,
                     selectedSubtitlePath = selectedSubtitlePath,
+                    lyricsSynced = lyricsSynced,
                 )
             }
         }
@@ -1802,10 +1903,11 @@ class PlayerController(
             if (loadedSubtitleEntryId != entryId) return@launch
             lyricsLoading = false
             result.onSuccess { res ->
+                lyricsSynced = res.synced
                 val cues = if (res.synced) {
                     LyricsClient.toSubtitleCues(res.lines)
                 } else {
-                    res.lines.mapIndexed { i, ln -> SubtitleCue(i * 1000L, i * 1000L + 900L, ln.text) }
+                    res.lines.map { ln -> SubtitleCue(0L, 0L, ln.text) }
                 }
                 currentSubtitleCues = cues
                 lyricsError = null
@@ -1820,6 +1922,7 @@ class PlayerController(
                     lyricsSource = lyricsSource,
                     lyricsRawText = lyricsRawText,
                     lyricsSavedToFile = lyricsSavedToFile,
+                    lyricsSynced = lyricsSynced,
                 )
             }.onFailure { err ->
                 lyricsError = err.message ?: "Текст не найден"
@@ -1831,12 +1934,30 @@ class PlayerController(
         }
     }
 
+    private fun resolveActiveEntry(player: Player?, currentId: String?): MediaEntry? {
+        if (currentId != null) {
+            playlistEntries.firstOrNull { it.id == currentId }?.let { return it }
+            val repoById = libraryRepository.entries.value.associateBy { it.id }
+            val libHit = repoById[currentId] ?: repoById[currentId.removePrefix("stream_")]
+            if (libHit != null && player != null) {
+                val rebuilt = (0 until player.mediaItemCount).mapNotNull { idx ->
+                    val mid = player.getMediaItemAt(idx).mediaId
+                    repoById[mid] ?: repoById[mid.removePrefix("stream_")]
+                }
+                if (rebuilt.isNotEmpty()) {
+                    playlistEntries = rebuilt.toMutableList()
+                    return playlistEntries.firstOrNull { it.id == currentId } ?: libHit
+                }
+            }
+            return libHit
+        }
+        val curIdx = player?.currentMediaItemIndex ?: -1
+        return playlistEntries.getOrNull(curIdx)
+    }
+
     private fun syncStateFromPlayer(player: Player) {
         val currentId = player.currentMediaItem?.mediaId
-        val entry = playlistEntries.getOrNull(player.currentMediaItemIndex)
-            ?.takeIf { currentId == null || it.id == currentId }
-            ?: playlistEntries.firstOrNull { it.id == currentId }
-            ?: playlistEntries.getOrNull(player.currentMediaItemIndex)
+        val entry = resolveActiveEntry(player, currentId)
         if (entry?.id != loadedSubtitleEntryId) {
             loadSubtitlesForEntry(entry)
         }
@@ -1893,6 +2014,7 @@ class PlayerController(
             lyricsSource = lyricsSource,
             lyricsRawText = lyricsRawText,
             lyricsSavedToFile = lyricsSavedToFile,
+            lyricsSynced = lyricsSynced,
             audioTracks = audioTracks,
             sleepTimerRemainingMs = sleepRemainingMs,
             sleepAfterTrack = sleepAfterTrack,
@@ -1923,7 +2045,7 @@ class PlayerController(
         val cur = st.currentEntry
         val title = cur?.title ?: "Трек не выбран"
         val artist = cur?.artist ?: "Откройте медиатеку YT Downloader"
-        val activeLine = if (st.subtitleCues.isNotEmpty()) {
+        val activeLine = if (st.lyricsSynced && st.subtitleCues.isNotEmpty()) {
             val idx = SubtitleParser.findActiveCueIndex(st.subtitleCues, posMs)
             if (idx in st.subtitleCues.indices) st.subtitleCues[idx].text else ""
         } else ""

@@ -291,8 +291,26 @@ fun FullPlayerOverlay(
         }
     }
 
+    LaunchedEffect(entry.id, isFullscreenLandscape) {
+        if (!isFullscreenLandscape) {
+            isScreenLocked = false
+        }
+    }
+
+    LaunchedEffect(isInPictureInPicture, entry.isAudioOnly) {
+        if (isInPictureInPicture || entry.isAudioOnly) {
+            val win = activity?.window ?: return@LaunchedEffect
+            val attrs = win.attributes
+            if (attrs.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                win.attributes = attrs
+            }
+        }
+    }
+
     LaunchedEffect(entry.id) {
         showSyncedLyrics = false
+        isScreenLocked = false
     }
 
     var hadEnteredFullscreen by remember { mutableStateOf(false) }
@@ -356,12 +374,14 @@ fun FullPlayerOverlay(
             } else if (act.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
                 win?.decorView?.postDelayed(
                     {
-                        if (act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+                        if (act.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
                             act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         }
                     },
                     450L,
-                )
+                ) ?: run {
+                    act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
             }
         }
     }
@@ -734,6 +754,7 @@ fun FullPlayerOverlay(
                     if (showSyncedLyrics && state.subtitleCues.isNotEmpty()) {
                         SyncedLyricsPanel(
                             cues = state.subtitleCues,
+                            isSynced = state.lyricsSynced,
                             positionMsFlow = positionMsFlow,
                             onSeekTo = { controller.seekTo(it) },
                             modifier = Modifier
@@ -806,6 +827,7 @@ fun FullPlayerOverlay(
                                 state.subtitleCues.isNotEmpty() -> {
                                     SyncedLyricsPanel(
                                         cues = state.subtitleCues,
+                                        isSynced = state.lyricsSynced,
                                         positionMsFlow = positionMsFlow,
                                         onSeekTo = { controller.seekTo(it) },
                                         modifier = Modifier
@@ -1130,11 +1152,16 @@ fun FullPlayerOverlay(
         val editorTargetSnapshot = remember(showLyricsEditorDialog) { entry }
         val editorInitialSnapshot = remember(showLyricsEditorDialog) {
             state.lyricsRawText
-                ?: state.subtitleCues.joinToString("\n") { "${LyricsClient.formatLrcTimestamp(it.startMs)} ${it.text}" }
+                ?: if (state.lyricsSynced) {
+                    state.subtitleCues.joinToString("\n") { "${LyricsClient.formatLrcTimestamp(it.startMs)} ${it.text}" }
+                } else {
+                    state.subtitleCues.joinToString("\n") { it.text }
+                }
         }
         LyricsEditorDialog(
             entryId = editorTargetSnapshot.id,
             initialText = editorInitialSnapshot,
+            isTargetTrackActive = state.currentEntry?.id == editorTargetSnapshot.id,
             positionMsFlow = positionMsFlow,
             onSave = { rawLrc ->
                 controller.saveManualLyrics(rawLrc, targetEntry = editorTargetSnapshot) { ok, msg ->
@@ -1651,16 +1678,17 @@ private fun SyncedLyricsPanel(
     cues: List<SubtitleCue>,
     positionMsFlow: StateFlow<Long>,
     onSeekTo: (Long) -> Unit,
+    isSynced: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val positionMs by positionMsFlow.collectAsStateWithLifecycle()
-    val activeIdx = remember(cues, positionMs) {
-        SubtitleParser.findActiveCueIndex(cues, positionMs)
+    val activeIdx = remember(cues, positionMs, isSynced) {
+        if (isSynced) SubtitleParser.findActiveCueIndex(cues, positionMs) else -1
     }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(activeIdx) {
-        if (activeIdx in cues.indices) {
+    LaunchedEffect(activeIdx, isSynced) {
+        if (isSynced && activeIdx in cues.indices) {
             listState.animateScrollToItem(index = activeIdx)
         }
     }
@@ -1675,12 +1703,12 @@ private fun SyncedLyricsPanel(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             itemsIndexed(cues, key = { idx, cue -> "${idx}_${cue.startMs}" }) { idx, cue ->
-                val isActive = idx == activeIdx
+                val isActive = isSynced && idx == activeIdx
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(MaterialTheme.shapes.small)
-                        .clickable { onSeekTo(cue.startMs) }
+                        .clickable(enabled = isSynced) { onSeekTo(cue.startMs) }
                         .background(
                             if (isActive) {
                                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
@@ -1692,16 +1720,18 @@ private fun SyncedLyricsPanel(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
-                    Text(
-                        text = formatDurationMillis(cue.startMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isActive) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
+                    if (isSynced) {
+                        Text(
+                            text = formatDurationMillis(cue.startMs),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isActive) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                     Text(
                         text = cue.text,
                         style = MaterialTheme.typography.bodyMedium,
@@ -1983,6 +2013,7 @@ private fun UpNextQueueDialog(
 private fun LyricsEditorDialog(
     entryId: String,
     initialText: String,
+    isTargetTrackActive: Boolean = true,
     positionMsFlow: StateFlow<Long>,
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -2026,13 +2057,13 @@ private fun LyricsEditorDialog(
                                 }
                             }
                         },
-                        enabled = nextStampIdx != null,
+                        enabled = isTargetTrackActive && nextStampIdx != null,
                         modifier = Modifier.weight(1f),
                     ) {
-                        val stampLabel = if (nextStampIdx != null) {
-                            "⏱ Строка #${nextStampIdx + 1}"
-                        } else {
-                            "✓ Все строки размечены"
+                        val stampLabel = when {
+                            !isTargetTrackActive -> "Трек сменился"
+                            nextStampIdx != null -> "⏱ Строка #${nextStampIdx + 1}"
+                            else -> "✓ Все строки размечены"
                         }
                         Text(stampLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }

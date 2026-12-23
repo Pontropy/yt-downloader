@@ -1347,11 +1347,7 @@ pub async fn resolve_online_streams_with_options(
         ];
         append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
         if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
-            let formatted = if pot.contains(':') || pot.contains('+') {
-                pot.to_string()
-            } else {
-                format!("web.gvs+{pot}")
-            };
+            let formatted = crate::downloader::format_po_token_arg(pot);
             args.extend(["--extractor-args".into(), format!("youtube:po_token={formatted}")]);
         } else if attempt == 1 {
             args.extend([

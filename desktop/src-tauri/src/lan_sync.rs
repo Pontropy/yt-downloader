@@ -11,8 +11,7 @@ use std::collections::HashSet;
 use std::io::SeekFrom;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -23,6 +22,16 @@ use crate::library::{
 };
 use crate::lyrics::lrc_sidecar_path;
 use crate::proxy_server::parse_http_range;
+
+fn ser_opt_u32_as_string<S>(val: &Option<u32>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match val {
+        Some(n) => serializer.serialize_str(&n.to_string()),
+        None => serializer.serialize_str(""),
+    }
+}
 
 fn de_opt_u32_flex<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
 where
@@ -108,7 +117,7 @@ pub struct LanTrackManifestItem {
     pub genre: String,
     #[serde(default)]
     pub year: String,
-    #[serde(default, deserialize_with = "de_opt_u32_flex")]
+    #[serde(default, serialize_with = "ser_opt_u32_as_string", deserialize_with = "de_opt_u32_flex")]
     pub track_number: Option<u32>,
     #[serde(default)]
     pub is_video: bool,
@@ -166,27 +175,30 @@ struct LanSessionData {
     last_client: Option<String>,
 }
 
+#[derive(Default)]
+struct LanManagerState {
+    generation: u64,
+    session: Option<LanSessionData>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+}
+
 #[derive(Clone)]
 pub struct LanSyncManager {
-    session: Arc<RwLock<Option<LanSessionData>>>,
-    shutdown_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
+    state: Arc<std::sync::Mutex<LanManagerState>>,
     op_lock: Arc<tokio::sync::Mutex<()>>,
-    generation: Arc<AtomicU64>,
 }
 
 impl LanSyncManager {
     pub fn new() -> Self {
         Self {
-            session: Arc::new(RwLock::new(None)),
-            shutdown_tx: Arc::new(RwLock::new(None)),
+            state: Arc::new(std::sync::Mutex::new(LanManagerState::default())),
             op_lock: Arc::new(tokio::sync::Mutex::new(())),
-            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn snapshot(&self) -> LanSyncStateSnapshot {
-        let guard = self.session.read().ok();
-        match guard.as_deref().and_then(|o| o.as_ref()) {
+        let guard = self.state.lock().ok();
+        match guard.as_deref().and_then(|st| st.session.as_ref()) {
             Some(s) => LanSyncStateSnapshot {
                 active: true,
                 primary_ip: s.primary_ip.clone(),
@@ -216,12 +228,12 @@ impl LanSyncManager {
     ) -> Result<LanSyncStateSnapshot, String> {
         let _op = self.op_lock.lock().await;
         self.stop();
-        let start_gen = self.generation.load(Ordering::SeqCst);
+        let start_gen = self.state.lock().map(|st| st.generation).unwrap_or(0);
 
         let listener = TcpListener::bind("0.0.0.0:0")
             .await
             .map_err(|e| format!("Не удалось открыть LAN-порт: {e}"))?;
-        if self.generation.load(Ordering::SeqCst) != start_gen {
+        if self.state.lock().map(|st| st.generation != start_gen).unwrap_or(true) {
             return Err("LAN-передача была остановлена.".into());
         }
         let port = listener
@@ -276,7 +288,7 @@ impl LanSyncManager {
             .await
             .map_err(|e| format!("Ошибка подготовки LAN-передачи: {e}"))?;
 
-        if self.generation.load(Ordering::SeqCst) != start_gen {
+        if self.state.lock().map(|st| st.generation != start_gen).unwrap_or(true) {
             return Err("LAN-передача была остановлена.".into());
         }
 
@@ -343,18 +355,20 @@ impl LanSyncManager {
             last_client: None,
         };
 
-        if self.generation.load(Ordering::SeqCst) != start_gen {
-            return Err("LAN-передача была остановлена.".into());
-        }
-        if let Ok(mut g) = self.session.write() {
-            *g = Some(data);
-        }
-
         let (tx, mut rx) = watch::channel(false);
-        if let Ok(mut sg) = self.shutdown_tx.write() {
-            if let Some(prev) = sg.replace(tx) {
-                let _ = prev.send(true);
+        let prev_tx = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| "Внутренняя ошибка состояния LAN.".to_string())?;
+            if st.generation != start_gen {
+                return Err("LAN-передача была остановлена.".into());
             }
+            st.session = Some(data);
+            st.shutdown_tx.replace(tx)
+        };
+        if let Some(prev) = prev_tx {
+            let _ = prev.send(true);
         }
 
         let mgr = self.clone();
@@ -385,9 +399,10 @@ impl LanSyncManager {
                                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                                     continue;
                                 }
-                                if mgr.generation.load(Ordering::SeqCst) == start_gen {
-                                    if let Ok(mut g) = mgr.session.write() {
-                                        *g = None;
+                                if let Ok(mut st) = mgr.state.lock() {
+                                    if st.generation == start_gen {
+                                        st.session = None;
+                                        st.shutdown_tx = None;
                                     }
                                 }
                                 break;
@@ -402,14 +417,15 @@ impl LanSyncManager {
     }
 
     pub fn stop(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut sg) = self.shutdown_tx.write() {
-            if let Some(tx) = sg.take() {
-                let _ = tx.send(true);
-            }
-        }
-        if let Ok(mut g) = self.session.write() {
-            *g = None;
+        let prev_tx = if let Ok(mut st) = self.state.lock() {
+            st.generation = st.generation.wrapping_add(1);
+            st.session = None;
+            st.shutdown_tx.take()
+        } else {
+            None
+        };
+        if let Some(tx) = prev_tx {
+            let _ = tx.send(true);
         }
     }
 }
@@ -617,7 +633,7 @@ async fn handle_lan_connection(
     }
 
     let provided_token = extract_query_param(raw_target, "token").or(header_token);
-    let session_opt = mgr.session.read().ok().and_then(|g| g.clone());
+    let session_opt = mgr.state.lock().ok().and_then(|st| st.session.clone());
     let Some(sess) = session_opt else {
         let _ = write_json_or_bytes(&mut stream, "503 Service Unavailable", "text/plain", b"Sync stopped").await;
         return Ok(());
@@ -643,8 +659,8 @@ async fn handle_lan_connection(
     }
 
     if path == "/api/manifest" {
-        if let Ok(mut g) = mgr.session.write() {
-            if let Some(ref mut s) = *g {
+        if let Ok(mut st) = mgr.state.lock() {
+            if let Some(ref mut s) = st.session {
                 s.last_client = Some(peer_ip.clone());
             }
         }
@@ -712,8 +728,8 @@ async fn handle_lan_connection(
                 }
                 remaining -= read_n as u64;
             }
-            if let Ok(mut g) = mgr.session.write() {
-                if let Some(ref mut s) = *g {
+            if let Ok(mut st) = mgr.state.lock() {
+                if let Some(ref mut s) = st.session {
                     s.transferred_tracks += 1;
                     s.last_client = Some(peer_ip);
                 }
@@ -1100,11 +1116,11 @@ pub async fn pull_tracks_from_phone_lan_selective(
     let mut imported_paths = Vec::new();
     let mut seen_music_names: HashSet<String> = existing_filenames
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.to_lowercase())
         .collect();
     let mut seen_video_names: HashSet<String> = existing_video_filenames
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.to_lowercase())
         .collect();
 
     for item in &manifest.tracks {
@@ -1139,11 +1155,22 @@ pub async fn pull_tracks_from_phone_lan_selective(
         };
         std::fs::create_dir_all(&target_folder).map_err(|e| format!("Ошибка папки назначения: {e}"))?;
         let mut dest = target_folder.join(&final_filename);
-        let lower_fname = final_filename.to_ascii_lowercase();
-        let dedup_key = if item.artist.trim().is_empty() {
+        let lower_fname = final_filename.to_lowercase();
+        let artist_low = item.artist.trim().to_lowercase();
+        let dedup_key = if artist_low.is_empty() {
             lower_fname.clone()
         } else {
-            format!("{}::{}", item.artist.trim().to_ascii_lowercase(), lower_fname)
+            format!("{artist_low}::{lower_fname}")
+        };
+        let alt_artist_name = if !artist_low.is_empty() {
+            let safe_artist = sanitize_folder_segment(item.artist.trim(), "");
+            if !safe_artist.is_empty() {
+                Some(format!("{safe_artist} - {safe_name}.{ext}"))
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let seen_names = if is_vid {
             &mut seen_video_names
@@ -1164,21 +1191,44 @@ pub async fn pull_tracks_from_phone_lan_selective(
             };
         }
 
-        let exists_by_key = if is_vid || !smart_folders {
-            if dest.is_file() {
-                is_same_existing
-            } else {
-                seen_names.contains(&dedup_key)
-                    || (item.artist.trim().is_empty() && seen_names.contains(&lower_fname))
-            }
+        let mut existing_match_dest: Option<PathBuf> = if is_same_existing {
+            Some(dest.clone())
         } else {
-            seen_names.contains(&dedup_key) || (seen_names.contains(&lower_fname) && dest.is_file())
+            None
+        };
+        if existing_match_dest.is_none() {
+            if let Some(ref cand_name) = alt_artist_name {
+                let cand_path = target_folder.join(cand_name);
+                if cand_path.is_file() {
+                    let cand_chk = cand_path.clone();
+                    let item_chk = item.clone();
+                    let matched = tokio::task::spawn_blocking(move || {
+                        existing_file_matches_manifest_item(&cand_chk, &item_chk)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if matched {
+                        existing_match_dest = Some(cand_path);
+                    }
+                }
+            }
+        }
+
+        let exists_by_key = if is_vid || !smart_folders {
+            existing_match_dest.is_some()
+                || seen_names.contains(&dedup_key)
+                || (artist_low.is_empty() && seen_names.contains(&lower_fname))
+        } else {
+            existing_match_dest.is_some()
+                || seen_names.contains(&dedup_key)
+                || (seen_names.contains(&lower_fname) && dest.is_file())
         };
 
         if exists_by_key {
             skipped_existing += 1;
-            if dest.is_file() && !is_vid {
-                let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &dest).await;
+            let backfill_dest = existing_match_dest.unwrap_or_else(|| dest.clone());
+            if backfill_dest.is_file() && !is_vid {
+                let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &backfill_dest).await;
                 lyrics_downloaded += li;
                 covers_imported += ci;
             }
@@ -1672,5 +1722,103 @@ mod tests {
         assert!(authority_has_explicit_port("http://[::1]:8080/api"));
         assert!(!authority_has_explicit_port("http://[::1]/api"));
         assert!(!authority_has_explicit_port("http://192.168.1.10/api/ping"));
+    }
+
+    #[test]
+    fn manifest_serializes_track_number_as_string() {
+        let item = LanTrackManifestItem {
+            index: 0,
+            id: "t1".into(),
+            filename: "Song.mp3".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            format: "MP3".into(),
+            duration_seconds: 120,
+            size_bytes: 1000,
+            has_lrc: false,
+            has_cover: false,
+            download_path: "/api/track/0".into(),
+            lrc_path: None,
+            cover_path: None,
+            genre: String::new(),
+            year: String::new(),
+            track_number: Some(3),
+            is_video: false,
+        };
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["track_number"], serde_json::json!("3"));
+    }
+
+    #[tokio::test]
+    async fn phone_pull_dedups_prefixed_artist_filename_and_cyrillic() {
+        let src_dir = std::env::temp_dir().join(format!("ytdl_landup_src_{}", uuid::Uuid::new_v4()));
+        let dst_dir = std::env::temp_dir().join(format!("ytdl_landup_dst_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let mp3 = src_dir.join("Интро.mp3");
+        std::fs::write(&mp3, b"CYRILLIC_MP3_BYTES_123456").unwrap();
+
+        let track = MediaLibraryTrack {
+            id: "cyr_1".into(),
+            path: mp3.to_string_lossy().to_string(),
+            filename: "Интро.mp3".into(),
+            title: "Интро".into(),
+            artist: "Артист".into(),
+            album: "Альбом".into(),
+            format: "MP3".into(),
+            duration_seconds: 60,
+            duration_label: "1:00".into(),
+            size_bytes: 25,
+            modified_epoch: 100,
+            stream_url: String::new(),
+            cover_url: None,
+            is_video: false,
+            subtitle_paths: vec![],
+            has_lrc: false,
+            lrc_path: None,
+            ..Default::default()
+        };
+
+        let mgr = LanSyncManager::new();
+        let snap = mgr.start(&[track], &[], &[], ProfileBackup::default()).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", snap.port);
+        let (_, _, manifest) = fetch_phone_lan_manifest(&base, Some(&snap.token)).await.unwrap();
+
+        let existing: HashSet<String> = HashSet::new();
+        let first = pull_tracks_from_phone_lan_selective(
+            &base,
+            &snap.token,
+            &manifest,
+            &dst_dir,
+            &dst_dir,
+            false,
+            &existing,
+            &HashSet::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.downloaded_tracks, 1);
+
+        let second = pull_tracks_from_phone_lan_selective(
+            &base,
+            &snap.token,
+            &manifest,
+            &dst_dir,
+            &dst_dir,
+            false,
+            &existing,
+            &HashSet::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.downloaded_tracks, 0, "repeat pull must skip identical artist-prefixed Cyrillic file");
+        assert_eq!(second.skipped_existing, 1);
+
+        mgr.stop();
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
     }
 }

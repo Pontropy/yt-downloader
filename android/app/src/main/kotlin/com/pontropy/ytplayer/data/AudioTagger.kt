@@ -38,6 +38,7 @@ object AudioTagger {
         val uniq = UUID.randomUUID().toString().take(8)
         val tmpOut = File(audioFile.parentFile, ".tag_tmp_${System.currentTimeMillis()}_$uniq.$ext")
         var downloadedTempCover: File? = null
+        var proc: Process? = null
 
         return try {
             val coverSourceFile: File? = if (supportsAttachedCover) {
@@ -103,11 +104,12 @@ object AudioTagger {
                 if (prevLd.isNotBlank()) add(prevLd)
             }.distinct()
             env["LD_LIBRARY_PATH"] = ldEntries.joinToString(":")
-            val proc = pb.start()
-            runCatching { proc.outputStream.close() }
+            val started = pb.start()
+            proc = started
+            runCatching { started.outputStream.close() }
             val drainThread = Thread {
                 runCatching {
-                    proc.inputStream.use { input ->
+                    started.inputStream.use { input ->
                         val sink = ByteArray(4096)
                         while (input.read(sink) != -1) {
                             // discard output
@@ -119,18 +121,18 @@ object AudioTagger {
                 start()
             }
             val finished = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                proc.waitFor(20, TimeUnit.SECONDS)
+                started.waitFor(20, TimeUnit.SECONDS)
             } else {
-                proc.waitFor()
+                started.waitFor()
                 true
             }
             if (!finished) {
-                proc.destroyForcibly()
+                started.destroyForcibly()
                 drainThread.join(300)
                 return false
             }
             drainThread.join(1_000)
-            if (proc.exitValue() == 0 && tmpOut.isFile && tmpOut.length() > 1024L) {
+            if (started.exitValue() == 0 && tmpOut.isFile && tmpOut.length() > 1024L) {
                 val backup = File(audioFile.parentFile, ".tag_bak_${System.currentTimeMillis()}_$uniq.$ext")
                 if (audioFile.renameTo(backup)) {
                     val replaced = tmpOut.renameTo(audioFile) || runCatching {
@@ -156,6 +158,9 @@ object AudioTagger {
         } catch (_: Throwable) {
             false
         } finally {
+            runCatching {
+                if (proc?.isAlive == true) proc?.destroyForcibly()
+            }
             tmpOut.delete()
             downloadedTempCover?.delete()
         }
@@ -176,7 +181,19 @@ object AudioTagger {
             if (ctype.isNotBlank() && !ctype.startsWith("image/")) return null
             if (conn.contentLengthLong > 8_388_608L) return null
             conn.inputStream.use { input ->
-                dest.outputStream().use { out -> input.copyTo(out) }
+                dest.outputStream().use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > 8_388_608L) {
+                            return null
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
             }
             if (dest.length() in 256L..8_388_608L) dest else {
                 dest.delete()

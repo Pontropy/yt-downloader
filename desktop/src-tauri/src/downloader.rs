@@ -506,11 +506,53 @@ pub fn parse_metadata_json(raw_json: &str, url: &str) -> Result<VideoMetadata, S
     })
 }
 
+pub fn format_po_token_arg(raw: &str) -> String {
+    let pot = raw.trim();
+    if pot.contains(':') {
+        return pot.to_string();
+    }
+    if let Some((prefix, rest)) = pot.split_once('+') {
+        if !prefix.is_empty()
+            && !rest.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.'))
+            && (prefix.contains('.')
+                || matches!(
+                    prefix,
+                    "web"
+                        | "mweb"
+                        | "tv"
+                        | "android"
+                        | "ios"
+                        | "tv_simply"
+                        | "web_embedded"
+                        | "web_music"
+                        | "web_safari"
+                        | "web_creator"
+                ))
+        {
+            return pot.to_string();
+        }
+    }
+    format!("web.gvs+{pot}")
+}
+
 pub async fn fetch_metadata(
     url: &str,
     proxy_setting: &str,
     cookies_browser: &str,
     cookies_file: Option<&str>,
+) -> Result<VideoMetadata, String> {
+    fetch_metadata_with_po_token(url, proxy_setting, cookies_browser, cookies_file, None).await
+}
+
+pub async fn fetch_metadata_with_po_token(
+    url: &str,
+    proxy_setting: &str,
+    cookies_browser: &str,
+    cookies_file: Option<&str>,
+    po_token: Option<&str>,
 ) -> Result<VideoMetadata, String> {
     let trimmed_url = url.trim();
     if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://")) {
@@ -524,6 +566,12 @@ pub async fn fetch_metadata(
         "--no-check-certificates".to_string(),
     ];
     append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
+    if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend([
+            "--extractor-args".into(),
+            format!("youtube:po_token={}", format_po_token_arg(pot)),
+        ]);
+    }
     args.push("--".to_string());
     args.push(trimmed_url.to_string());
 
@@ -552,6 +600,16 @@ pub async fn fetch_playlist_entries(
     cookies_browser: &str,
     cookies_file: Option<&str>,
 ) -> Result<Vec<PlaylistEntry>, String> {
+    fetch_playlist_entries_with_po_token(url, proxy_setting, cookies_browser, cookies_file, None).await
+}
+
+pub async fn fetch_playlist_entries_with_po_token(
+    url: &str,
+    proxy_setting: &str,
+    cookies_browser: &str,
+    cookies_file: Option<&str>,
+    po_token: Option<&str>,
+) -> Result<Vec<PlaylistEntry>, String> {
     let trimmed_url = url.trim();
     if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://")) {
         return Err("Некорректная ссылка плейлиста.".into());
@@ -564,6 +622,12 @@ pub async fn fetch_playlist_entries(
         "--no-check-certificates".to_string(),
     ];
     append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
+    if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend([
+            "--extractor-args".into(),
+            format!("youtube:po_token={}", format_po_token_arg(pot)),
+        ]);
+    }
     args.push("--".to_string());
     args.push(trimmed_url.to_string());
 
@@ -895,6 +959,7 @@ async fn run_subtitle_ytdlp_pass(
     proxy_setting: &str,
     cookies_browser: &str,
     cookies_file: Option<&str>,
+    po_token: Option<&str>,
     cancel_notify: &Arc<Notify>,
     is_cancelled_flag: &Arc<std::sync::atomic::AtomicBool>,
 ) -> (Vec<String>, bool) {
@@ -908,6 +973,12 @@ async fn run_subtitle_ytdlp_pass(
         template.to_string(),
     ];
     append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
+    if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend([
+            "--extractor-args".into(),
+            format!("youtube:po_token={}", format_po_token_arg(pot)),
+        ]);
+    }
     args.extend(sub_args.iter().cloned());
     args.push("--".into());
     args.push(url.to_string());
@@ -984,6 +1055,7 @@ async fn download_subtitles_best_effort<F>(
     proxy_setting: &str,
     cookies_browser: &str,
     cookies_file: Option<&str>,
+    po_token: Option<&str>,
     cancel_notify: &Arc<Notify>,
     is_cancelled_flag: &Arc<std::sync::atomic::AtomicBool>,
     emit: &mut F,
@@ -1013,6 +1085,7 @@ async fn download_subtitles_best_effort<F>(
         proxy_setting,
         cookies_browser,
         cookies_file,
+        po_token,
         cancel_notify,
         is_cancelled_flag,
     )
@@ -1039,6 +1112,7 @@ async fn download_subtitles_best_effort<F>(
             proxy_setting,
             cookies_browser,
             cookies_file,
+            po_token,
             cancel_notify,
             is_cancelled_flag,
         )
@@ -1158,11 +1232,7 @@ pub async fn run_download_task<F>(
     ];
     append_net_and_runtime_args(&mut args, &proxy_setting, &cookies_browser, cookies_file.as_deref());
     if let Some(pot) = item.po_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let formatted_pot = if pot.contains(':') || pot.contains('+') {
-            pot.to_string()
-        } else {
-            format!("web.gvs+{pot}")
-        };
+        let formatted_pot = format_po_token_arg(pot);
         args.extend(["--extractor-args".into(), format!("youtube:po_token={formatted_pot}")]);
     }
     let has_split_chapters = preset_args.iter().any(|a| a == "--split-chapters");
@@ -1507,6 +1577,7 @@ pub async fn run_download_task<F>(
                             &proxy_setting,
                             &cookies_browser,
                             cookies_file.as_deref(),
+                            item.po_token.as_deref(),
                             &cancel_notify,
                             &is_cancelled_flag,
                             &mut emit,
@@ -1658,6 +1729,7 @@ mod tests {
             "auto",
             "firefox",
             None,
+            None,
             &cancel_notify,
             &cancel_flag,
             &mut emit,
@@ -1783,5 +1855,21 @@ mod tests {
         );
         assert_eq!(playlist_multi, vec![ch1, ch2]);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_po_token_arg_preserves_base64_plus_and_client_prefix() {
+        assert_eq!(
+            format_po_token_arg("abc+def/ghi=="),
+            "web.gvs+abc+def/ghi=="
+        );
+        assert_eq!(
+            format_po_token_arg("mweb.gvs+xyz+123=="),
+            "mweb.gvs+xyz+123=="
+        );
+        assert_eq!(
+            format_po_token_arg("android:token123"),
+            "android:token123"
+        );
     }
 }

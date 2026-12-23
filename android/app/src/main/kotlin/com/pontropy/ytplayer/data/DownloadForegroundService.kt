@@ -28,6 +28,8 @@ class DownloadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
+    @Volatile
+    private var lastStartId: Int = -1
 
     override fun onCreate() {
         super.onCreate()
@@ -35,11 +37,12 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
+        isForegroundActive = true
         val app = application as YTPlayerApplication
         if (intent?.action == actionCancel(this)) {
             app.downloadController.cancelAllActive()
-            stopForegroundCompat()
-            stopSelf()
+            stopForegroundAndNotification(startId)
             return START_NOT_STICKY
         }
 
@@ -65,7 +68,7 @@ class DownloadForegroundService : Service() {
         val immediateProgress = app.downloadController.progress.value
         if (intent?.action == actionStopIfIdle(this) || (!immediateProgress.isActive && immediateActiveOrPending == 0)) {
             if (immediateActiveOrPending == 0 && !immediateProgress.isActive) {
-                stopForegroundAndNotification()
+                stopForegroundAndNotification(startId)
                 return START_NOT_STICKY
             }
         }
@@ -84,7 +87,7 @@ class DownloadForegroundService : Service() {
                             it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING
                         }
                         if (!progress.isActive && activeOrPending == 0) {
-                            stopForegroundAndNotification()
+                            stopForegroundAndNotification(lastStartId)
                             return@collect
                         }
 
@@ -118,22 +121,34 @@ class DownloadForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun stopForegroundAndNotification() {
+    private fun stopForegroundAndNotification(startId: Int) {
+        isForegroundActive = false
         stopForegroundCompat()
         runCatching {
             val nm = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager
             nm?.cancel(NOTIFICATION_ID)
         }
-        stopSelf()
+        if (startId > 0) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun stopForegroundCompat() {
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        val app = application as? YTPlayerApplication
+        app?.downloadController?.cancelAllActive()
+        stopForegroundAndNotification(startId)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        isForegroundActive = false
         observerJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
@@ -201,6 +216,8 @@ class DownloadForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "yt_player_downloads"
         private const val NOTIFICATION_ID = 4102
+        @Volatile
+        private var isForegroundActive: Boolean = false
 
         private fun actionCancel(context: Context): String =
             "${context.packageName}.ACTION_CANCEL_DOWNLOADS"
@@ -209,6 +226,7 @@ class DownloadForegroundService : Service() {
             "${context.packageName}.ACTION_STOP_IF_IDLE"
 
         fun ensureStarted(context: Context) {
+            isForegroundActive = true
             runCatching {
                 val intent = Intent(context, DownloadForegroundService::class.java)
                 ContextCompat.startForegroundService(context, intent)
@@ -223,12 +241,18 @@ class DownloadForegroundService : Service() {
                 } || ctrl.progress.value.isActive
                 if (hasActive) return
             }
-            runCatching {
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                nm?.cancel(NOTIFICATION_ID)
-            }
-            runCatching {
-                context.stopService(Intent(context, DownloadForegroundService::class.java))
+            if (isForegroundActive) {
+                runCatching {
+                    val stopIntent = Intent(context, DownloadForegroundService::class.java).apply {
+                        action = actionStopIfIdle(context)
+                    }
+                    ContextCompat.startForegroundService(context, stopIntent)
+                }
+            } else {
+                runCatching {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(NOTIFICATION_ID)
+                }
             }
         }
     }

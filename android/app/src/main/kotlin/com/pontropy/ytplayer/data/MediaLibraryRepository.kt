@@ -254,13 +254,22 @@ data class UserPlaylist(
     val createdAtMillis: Long,
 )
 
-class MediaLibraryRepository(
+internal data class ReorganizeReport(
+    val moved: Int,
+    val total: Int,
+    val errors: List<String> = emptyList(),
+)
+
+class MediaLibraryRepository internal constructor(
     private val context: Context?,
     storageDirOverride: File? = null,
     publicExporterOverride: PublicFileExporter? = null,
+    private val moveStagedFileOverride: ((src: File, dst: File) -> Unit)? = null,
+    private val copyFileOverride: ((src: File, dst: File) -> Unit)? = null,
+    private val deleteFileOverride: ((file: File) -> Boolean)? = null,
 ) {
-    constructor(context: Context) : this(context, null, null)
-    constructor(storageDir: File, publicExporter: PublicFileExporter) : this(null, storageDir, publicExporter)
+    constructor(context: Context) : this(context, null, null, null, null, null)
+    constructor(storageDir: File, publicExporter: PublicFileExporter) : this(null, storageDir, publicExporter, null, null, null)
 
     private val rootDir: File = storageDirOverride ?: requireNotNull(context).filesDir
     private val publicExporter: PublicFileExporter =
@@ -273,6 +282,7 @@ class MediaLibraryRepository(
 
     private val mutex = Mutex()
     private val fileOpMutex = Mutex()
+    private val reservedPaths = HashSet<String>()
 
     val mediaDir: File = File(rootDir, "media").apply { mkdirs() }
     val coversDir: File = File(rootDir, "covers").apply { mkdirs() }
@@ -374,6 +384,12 @@ class MediaLibraryRepository(
     }
 
     companion object {
+        internal val AUDIO_EXTENSIONS = setOf("mp3", "flac", "m4a", "opus", "aac", "ogg", "wav")
+
+        internal fun reservationKey(file: File): String =
+            runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+                .lowercase(java.util.Locale.ROOT)
+
         fun sanitizeFolderSegment(raw: String, fallback: String): String {
             val cleaned = raw.trim()
                 .replace(Regex("""[<>:"/\\|?*\u0000-\u001F]"""), "_")
@@ -447,6 +463,101 @@ class MediaLibraryRepository(
         trackNumber = trackNumber,
     ).entry
 
+    private fun isMediaPairAvailableLocked(
+        parentDir: File,
+        candidateBase: String,
+        ext: String,
+        isAudioEntry: Boolean,
+    ): Boolean {
+        val audioCand = File(parentDir, "$candidateBase.$ext")
+        if (audioCand.exists() || reservationKey(audioCand) in reservedPaths) {
+            return false
+        }
+        if (isAudioEntry) {
+            val lrcCand = LyricsClient.lrcSidecarForAudio(audioCand)
+            if (lrcCand.exists() || reservationKey(lrcCand) in reservedPaths) {
+                return false
+            }
+            for (sibExt in AUDIO_EXTENSIONS) {
+                val sib = File(parentDir, "$candidateBase.$sibExt")
+                if (sib.exists() || reservationKey(sib) in reservedPaths) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private fun pickAvailableMediaFileLocked(
+        parentDir: File,
+        baseName: String,
+        ext: String,
+        isAudioEntry: Boolean,
+        spaceParenSuffix: Boolean,
+    ): File {
+        var idx = if (spaceParenSuffix) 2 else 1
+        var candidateBase = baseName
+        while (!isMediaPairAvailableLocked(parentDir, candidateBase, ext, isAudioEntry)) {
+            candidateBase = if (spaceParenSuffix) "$baseName ($idx)" else "${baseName}_$idx"
+            idx++
+        }
+        return File(parentDir, "$candidateBase.$ext")
+    }
+
+    private fun moveFileReplacingReserved(src: File, dst: File) {
+        val override = moveStagedFileOverride
+        if (override != null) {
+            override(src, dst)
+            return
+        }
+        val expectedLen = src.length()
+        dst.parentFile?.mkdirs()
+        val movedAtomically = runCatching {
+            java.nio.file.Files.move(
+                src.toPath(),
+                dst.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            )
+        }.isSuccess || runCatching {
+            java.nio.file.Files.move(
+                src.toPath(),
+                dst.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+        }.isSuccess
+        if (!movedAtomically) {
+            src.copyTo(dst, overwrite = true)
+            if (expectedLen > 0L && dst.length() != expectedLen) {
+                throw IOException("Неполное копирование файла: ${dst.length()} из $expectedLen байт")
+            }
+            src.delete()
+        } else if (expectedLen > 0L && dst.length() != expectedLen) {
+            throw IOException("Неполное перемещение файла: ${dst.length()} из $expectedLen байт")
+        }
+    }
+
+    private fun copyFileChecked(src: File, dst: File) {
+        val override = copyFileOverride
+        if (override != null) {
+            override(src, dst)
+            return
+        }
+        dst.parentFile?.mkdirs()
+        src.copyTo(dst, overwrite = false)
+        if (!dst.isFile || dst.length() != src.length()) {
+            throw IOException("Неполное копирование файла: ${dst.length()} из ${src.length()} байт")
+        }
+    }
+
+    private fun deleteFileChecked(file: File): Boolean {
+        val override = deleteFileOverride
+        if (override != null) {
+            return override(file)
+        }
+        return file.delete()
+    }
+
     suspend fun importDownloadedFileWithExportStatus(
         stagedFile: File,
         subtitleFile: File? = null,
@@ -468,7 +579,8 @@ class MediaLibraryRepository(
         year: String = "",
         trackNumber: String = "",
     ): ImportedMediaResult = withContext(Dispatchers.IO) {
-        val (entry, targetFile, ext, isAudioTarget) = mutex.withLock {
+        val reservedKeysForThisImport = mutableListOf<String>()
+        val importPlan = mutex.withLock {
             mediaDir.mkdirs()
             subsDir.mkdirs()
             val id = UUID.randomUUID().toString()
@@ -491,25 +603,27 @@ class MediaLibraryRepository(
                 }
             }
 
-            val isAudioEntry = preset.isAudioOnly || resolvedExt in setOf("mp3", "flac", "m4a", "opus", "aac", "ogg", "wav")
+            val isAudioEntry = preset.isAudioOnly || resolvedExt in AUDIO_EXTENSIONS
             val destParentDir = if (smartFolders && isAudioEntry) {
                 smartMusicTargetDir(mediaDir, artist, album).apply { mkdirs() }
             } else {
                 mediaDir
             }
 
-            var destFile = File(destParentDir, "$safeBase.$resolvedExt")
-            var counter = 1
-            while (destFile.exists()) {
-                destFile = File(destParentDir, "${safeBase}_$counter.$resolvedExt")
-                counter++
-            }
+            val destFile = pickAvailableMediaFileLocked(
+                parentDir = destParentDir,
+                baseName = safeBase,
+                ext = resolvedExt,
+                isAudioEntry = isAudioEntry,
+                spaceParenSuffix = false,
+            )
+            val audioReserveKey = reservationKey(destFile)
+            reservedPaths.add(audioReserveKey)
+            reservedKeysForThisImport.add(audioReserveKey)
+            // Keep placeholder on disk until replaced atomically; never delete it before moving.
+            destFile.createNewFile()
 
-            stagedFile.copyTo(destFile, overwrite = true)
-            stagedFile.delete()
-
-            var importedSubPath: String? = null
-            if (subtitleFile != null && subtitleFile.exists()) {
+            val subDest: Pair<File, File>? = if (subtitleFile != null && subtitleFile.exists()) {
                 val subExt = subtitleFile.extension.lowercase().takeIf { it in setOf("srt", "vtt") } ?: "srt"
                 val langTag = subtitleFile.nameWithoutExtension
                     .substringAfterLast('.', "")
@@ -517,26 +631,23 @@ class MediaLibraryRepository(
                     .lowercase(java.util.Locale.ROOT)
                     .takeIf { it.length in 2..8 && it.all { c -> c.isLetterOrDigit() || c == '-' || c == '_' } }
                 val subFileName = if (langTag != null) "$id.$langTag.$subExt" else "$id.$subExt"
-                val targetSub = File(subsDir, subFileName)
-                runCatching {
-                    subtitleFile.copyTo(targetSub, overwrite = true)
-                    subtitleFile.delete()
-                    importedSubPath = targetSub.absolutePath
-                }
-            }
+                subtitleFile to File(subsDir, subFileName)
+            } else null
 
-            var importedLyricsPath: String? = null
-            if (lyricsFile != null && lyricsFile.exists()) {
+            val lrcDest: Pair<File, File>? = if (lyricsFile != null && lyricsFile.exists()) {
                 val targetLrc = LyricsClient.lrcSidecarForAudio(destFile)
-                runCatching {
-                    lyricsFile.copyTo(targetLrc, overwrite = true)
-                    lyricsFile.delete()
-                    importedLyricsPath = targetLrc.absolutePath
-                }
-            } else {
-                val existingSidecar = LyricsClient.lrcSidecarForAudio(destFile)
-                if (existingSidecar.isFile) importedLyricsPath = existingSidecar.absolutePath
-            }
+                val lrcReserveKey = reservationKey(targetLrc)
+                reservedPaths.add(lrcReserveKey)
+                reservedKeysForThisImport.add(lrcReserveKey)
+                targetLrc.createNewFile()
+                lyricsFile to targetLrc
+            } else null
+
+            val existingSidecar = if (lrcDest == null && isAudioEntry) {
+                LyricsClient.lrcSidecarForAudio(destFile)
+                    .takeIf { it.isFile && it.length() > 0L && reservationKey(it) !in reservedPaths }
+                    ?.absolutePath
+            } else null
 
             val created = MediaEntry(
                 id = id,
@@ -552,22 +663,74 @@ class MediaLibraryRepository(
                 qualityLabel = preset.shortLabel,
                 audioLabel = AudioLanguages.shortLabel(audioCode),
                 isAudioOnly = isAudioEntry,
-                fileSizeBytes = destFile.length(),
+                fileSizeBytes = stagedFile.length(),
                 createdAtMillis = System.currentTimeMillis(),
-                subtitlePath = importedSubPath,
-                lyricsPath = importedLyricsPath,
+                subtitlePath = subDest?.second?.absolutePath,
+                lyricsPath = lrcDest?.second?.absolutePath ?: existingSidecar,
                 presetId = preset.id,
                 genre = genre,
                 year = year,
                 trackNumber = trackNumber,
             )
 
-            val updated = listOf(created) + _entries.value.filter { it.filePath != created.filePath }
-            _entries.value = updated
-            saveToDisk(updated)
-            QuadExport(created, destFile, resolvedExt, isAudioEntry)
+            QuadExport(created, destFile, resolvedExt, isAudioEntry, stagedFile, subDest, lrcDest)
         }
 
+        val (entry, targetFile, ext, isAudioTarget, pendingStaged, pendingSub, pendingLrc) = importPlan
+        var finalEntry: MediaEntry? = null
+        try {
+            // Perform heavy file move/copy outside repository mutex without deleting reserved placeholders first.
+            val movedSize = try {
+                moveFileReplacingReserved(pendingStaged, targetFile)
+                targetFile.length()
+            } catch (t: Throwable) {
+                runCatching { targetFile.delete() }
+                pendingLrc?.second?.let { reservedLrc -> runCatching { reservedLrc.delete() } }
+                throw t
+            }
+
+            var actualSubPath: String? = null
+            if (pendingSub != null) {
+                val (srcSub, dstSub) = pendingSub
+                runCatching {
+                    moveFileReplacingReserved(srcSub, dstSub)
+                    actualSubPath = dstSub.absolutePath
+                }.onFailure {
+                    runCatching { dstSub.delete() }
+                }
+            }
+
+            var actualLrcPath: String? = entry.lyricsPath
+            if (pendingLrc != null) {
+                val (srcLrc, dstLrc) = pendingLrc
+                runCatching {
+                    moveFileReplacingReserved(srcLrc, dstLrc)
+                    actualLrcPath = dstLrc.absolutePath
+                }.onFailure {
+                    runCatching { dstLrc.delete() }
+                    actualLrcPath = null
+                }
+            }
+
+            val committed = entry.copy(
+                fileSizeBytes = movedSize,
+                subtitlePath = actualSubPath,
+                lyricsPath = actualLrcPath,
+            )
+
+            mutex.withLock {
+                val updated = listOf(committed) + _entries.value.filter { it.filePath != committed.filePath }
+                _entries.value = updated
+                saveToDisk(updated)
+                finalEntry = committed
+            }
+        } finally {
+            mutex.withLock {
+                reservedPaths.removeAll(reservedKeysForThisImport.toSet())
+            }
+        }
+
+        val savedEntry = checkNotNull(finalEntry)
         // Export outside the repository mutex. Never mask custom SAF folder failure with MediaStore.
         val exportResult = exportEntryFile(
             file = targetFile,
@@ -576,7 +739,7 @@ class MediaLibraryRepository(
             exportPublic = exportPublic,
             customTreeUri = customTreeUri,
         )
-        ImportedMediaResult(entry = entry, exportResult = exportResult)
+        ImportedMediaResult(entry = savedEntry, exportResult = exportResult)
     }
 
     suspend fun retryExportEntry(
@@ -642,6 +805,9 @@ class MediaLibraryRepository(
         val file: File,
         val ext: String,
         val isAudio: Boolean,
+        val stagedFile: File,
+        val subtitlePair: Pair<File, File>?,
+        val lyricsPair: Pair<File, File>?,
     )
 
     suspend fun updateEntryMetadata(
@@ -806,16 +972,23 @@ class MediaLibraryRepository(
 
     suspend fun reorganizeMusicLibrary(
         onMovedPaths: suspend (Map<String, String>) -> Unit = {},
-    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+    ): Pair<Int, Int> {
+        val report = reorganizeMusicLibraryDetailed(onMovedPaths)
+        return report.moved to report.total
+    }
+
+    internal suspend fun reorganizeMusicLibraryDetailed(
+        onMovedPaths: suspend (Map<String, String>) -> Unit = {},
+    ): ReorganizeReport = withContext(Dispatchers.IO) {
         val movedMap = LinkedHashMap<String, String>()
-        val result = fileOpMutex.withLock {
-            mutex.withLock {
+        val errors = mutableListOf<String>()
+        val report = fileOpMutex.withLock {
             mediaDir.mkdirs()
-            val list = _entries.value.toMutableList()
+            val snapshot = mutex.withLock { _entries.value.toList() }
+            val updatedById = LinkedHashMap<String, MediaEntry>()
             var moved = 0
             var total = 0
-            for (i in list.indices) {
-                val item = list[i]
+            for (item in snapshot) {
                 if (!item.isAudioOnly || item.isRemoteStream) continue
                 val src = File(item.filePath)
                 if (!src.isFile) continue
@@ -823,48 +996,114 @@ class MediaLibraryRepository(
                 val targetDir = smartMusicTargetDir(mediaDir, item.artist, item.album).apply { mkdirs() }
                 if (src.parentFile?.canonicalPath == targetDir.canonicalPath) continue
 
-                var dest = File(targetDir, src.name)
-                var c = 2
-                while (dest.exists()) {
-                    dest = File(targetDir, "${src.nameWithoutExtension} ($c).${src.extension}")
-                    c++
-                }
-                val copied = runCatching {
-                    src.copyTo(dest, overwrite = false)
-                    check(dest.isFile && dest.length() == src.length()) { "Copy size mismatch" }
-                    check(src.delete()) { "Source delete failed" }
-                }.isSuccess
-                if (!copied) {
-                    runCatching { dest.delete() }
-                    continue
-                }
-
-                var newLrcPath = item.lyricsPath
                 val oldLrc = item.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
                     ?: LyricsClient.lrcSidecarForAudio(src).takeIf { it.isFile }
-                if (oldLrc != null) {
-                    val destLrc = LyricsClient.lrcSidecarForAudio(dest)
-                    runCatching {
-                        oldLrc.copyTo(destLrc, overwrite = true)
-                        if (destLrc.isFile) oldLrc.delete()
+
+                val reservedKeys = mutableListOf<String>()
+                val (dest, destLrc) = mutex.withLock {
+                    val chosenAudio = pickAvailableMediaFileLocked(
+                        parentDir = targetDir,
+                        baseName = src.nameWithoutExtension,
+                        ext = src.extension,
+                        isAudioEntry = true,
+                        spaceParenSuffix = true,
+                    )
+                    val audioKey = reservationKey(chosenAudio)
+                    reservedPaths.add(audioKey)
+                    reservedKeys.add(audioKey)
+                    val chosenLrc = if (oldLrc != null) {
+                        LyricsClient.lrcSidecarForAudio(chosenAudio).also { lrc ->
+                            val lrcKey = reservationKey(lrc)
+                            reservedPaths.add(lrcKey)
+                            reservedKeys.add(lrcKey)
+                        }
+                    } else {
+                        null
+                    }
+                    chosenAudio to chosenLrc
+                }
+
+                try {
+                    // Phase 1: copy audio WITHOUT deleting source yet.
+                    val audioCopied = runCatching {
+                        copyFileChecked(src, dest)
+                    }.onFailure { err ->
+                        runCatching { deleteFileChecked(dest) }
+                        errors.add("Не удалось скопировать «${src.name}»: ${err.message ?: err.javaClass.simpleName}")
+                    }.isSuccess
+                    if (!audioCopied) continue
+
+                    // Phase 2: copy .lrc (without overwrite) BEFORE deleting source audio.
+                    if (oldLrc != null && destLrc != null) {
+                        val lrcCopied = runCatching {
+                            copyFileChecked(oldLrc, destLrc)
+                        }.onFailure { err ->
+                            runCatching { deleteFileChecked(destLrc) }
+                            val rollbackOk = runCatching { deleteFileChecked(dest) && !dest.exists() }.getOrDefault(false)
+                            if (rollbackOk) {
+                                errors.add(
+                                    "Не удалось перенести текст «${oldLrc.name}» (${err.message ?: "ошибка"}); " +
+                                        "аудио оставлено в ${src.absolutePath}, текст — в ${oldLrc.absolutePath}"
+                                )
+                            } else {
+                                errors.add(
+                                    "Не удалось перенести текст «${oldLrc.name}» (${err.message ?: "ошибка"}) и откатить копию аудио: " +
+                                        "исходник ${src.absolutePath}, копия ${dest.absolutePath}, текст ${oldLrc.absolutePath}"
+                                )
+                            }
+                        }.isSuccess
+                        if (!lrcCopied) continue
+                    }
+
+                    // Phase 3: both copies verified — now remove source audio, then source .lrc.
+                    val srcDeleted = runCatching { deleteFileChecked(src) && !src.exists() }.getOrDefault(false)
+                    if (!srcDeleted) {
+                        runCatching { deleteFileChecked(dest) }
+                        destLrc?.let { runCatching { deleteFileChecked(it) } }
+                        errors.add(
+                            "Не удалось удалить исходный файл ${src.absolutePath}; копии отменены, оригинал и текст оставлены на месте"
+                        )
+                        continue
+                    }
+
+                    var newLrcPath = item.lyricsPath
+                    if (oldLrc != null && destLrc != null) {
+                        val oldLrcDeleted = runCatching { deleteFileChecked(oldLrc) && !oldLrc.exists() }.getOrDefault(false)
+                        if (!oldLrcDeleted) {
+                            errors.add(
+                                "Файл перенесён в ${dest.absolutePath} (текст ${destLrc.absolutePath}), " +
+                                    "но старый файл текста остался в ${oldLrc.absolutePath}"
+                            )
+                        }
                         newLrcPath = destLrc.absolutePath
                     }
+
+                    movedMap[item.filePath] = dest.absolutePath
+                    updatedById[item.id] = item.copy(
+                        filePath = dest.absolutePath,
+                        fileName = dest.name,
+                        lyricsPath = newLrcPath,
+                    )
+                    moved++
+                } finally {
+                    mutex.withLock {
+                        reservedPaths.removeAll(reservedKeys.toSet())
+                    }
                 }
-                movedMap[item.filePath] = dest.absolutePath
-                list[i] = item.copy(filePath = dest.absolutePath, fileName = dest.name, lyricsPath = newLrcPath)
-                moved++
             }
-            if (moved > 0) {
-                _entries.value = list
-                saveToDisk(list)
+            if (updatedById.isNotEmpty()) {
+                mutex.withLock {
+                    val updatedList = _entries.value.map { updatedById[it.id] ?: it }
+                    _entries.value = updatedList
+                    saveToDisk(updatedList)
+                }
             }
-            moved to total
-            }
+            ReorganizeReport(moved = moved, total = total, errors = errors)
         }
         if (movedMap.isNotEmpty()) {
             runCatching { onMovedPaths(movedMap) }
         }
-        result
+        report
     }
 
     suspend fun deleteEntry(entryId: String) = withContext(Dispatchers.IO) {
@@ -956,9 +1195,12 @@ class MediaLibraryRepository(
         val byId = _entries.value.associateBy { it.id }
         val sb = StringBuilder("#EXTM3U\n#PLAYLIST:${pl.name}\n")
         pl.entryIds.mapNotNull { byId[it] }.forEach { entry ->
+            val target = entry.filePath.takeIf { it.isNotBlank() && !entry.isRemoteStream }
+                ?: entry.sourceUrl.takeIf { it.isNotBlank() }
+                ?: return@forEach
             val artistPart = entry.artist.ifBlank { "Unknown" }
             sb.append("#EXTINF:${entry.durationSeconds},$artistPart - ${entry.title}\n")
-            sb.append("${entry.filePath}\n")
+            sb.append("$target\n")
         }
         return sb.toString()
     }

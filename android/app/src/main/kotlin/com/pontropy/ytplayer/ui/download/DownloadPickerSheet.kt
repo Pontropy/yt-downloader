@@ -114,8 +114,12 @@ fun DownloadPickerSheet(
             (previewState is PreviewState.Loading || (previewState is PreviewState.Idle && !hasPlaylistUrl && singleValidUrl))
     )
 
-    val availableVideo = remember(loadedPreview, playlistLoaded) {
+    val isPureAudioPlatform = urls.isNotEmpty() && urls.all {
+        UrlValidator.isSpotifyUrl(it) || UrlValidator.isSoundCloudUrl(it)
+    }
+    val availableVideo = remember(loadedPreview, playlistLoaded, isPureAudioPlatform) {
         when {
+            isPureAudioPlatform -> emptyList()
             playlistLoaded != null -> QualityPreset.videoEntries
             loadedPreview != null -> loadedPreview.availableVideoPresets
             else -> QualityPreset.videoEntries
@@ -257,7 +261,8 @@ fun DownloadPickerSheet(
                 )
             }
 
-            val isMusicOnlyTarget = (loadedPreview?.isMusic == true && availableVideo.isEmpty()) ||
+            val isMusicOnlyTarget = isPureAudioPlatform ||
+                (loadedPreview?.isMusic == true && availableVideo.isEmpty()) ||
                 (loadedPreview?.formatsProbed == true && availableVideo.isEmpty()) ||
                 (activeSection == AppSection.MUSIC && urls.any { UrlValidator.isMusicSectionUrl(it) })
 
@@ -470,11 +475,19 @@ fun DownloadPickerSheet(
                     }
 
                     is PlaylistLoadState.Error -> {
-                        Text(
-                            text = "Плейлист: ${playlistState.message}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Плейлист: ${playlistState.message}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            OutlinedButton(
+                                onClick = { onLoadPlaylist(urls.first()) },
+                                shape = MaterialTheme.shapes.small,
+                            ) {
+                                Text("Повторить загрузку списка")
+                            }
+                        }
                     }
 
                     is PlaylistLoadState.Loaded -> {
@@ -625,7 +638,8 @@ fun DownloadPickerSheet(
                                             section = if (preset.isAudioOnly) AppSection.MUSIC else AppSection.VIDEO,
                                             metadataLocked = UrlValidator.isSpotifyUrl(t.url),
                                             downloadSubtitles = downloadSubs && !preset.isAudioOnly,
-                                            sponsorBlock = useSponsorBlock && !preset.isAudioOnly,
+                                            sponsorBlock = (useSponsorBlock && !preset.isAudioOnly) ||
+                                                (preset.isAudioOnly && "music_offtopic" in settings.sponsorBlockCategories),
                                             formatSuffix = if (!preset.isAudioOnly && multiVideo) preset.id else null,
                                         )
                                     )
@@ -635,7 +649,10 @@ fun DownloadPickerSheet(
 
                         onConfirm(specs)
                     },
-                    enabled = !isProbing && chosenPresets.isNotEmpty() && totalTasks > 0,
+                    enabled = !isProbing &&
+                        chosenPresets.isNotEmpty() &&
+                        totalTasks > 0 &&
+                        !(urls.size == 1 && UrlValidator.isPurePlaylistUrl(urls.first()) && playlistLoaded == null),
                     shape = MaterialTheme.shapes.small,
                     modifier = Modifier.weight(1.6f),
                 ) {

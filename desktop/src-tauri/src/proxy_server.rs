@@ -80,11 +80,37 @@ pub struct LocalMediaServer {
     hls_dir: Arc<TempDirGuard>,
 }
 
+fn sweep_stale_hls_temp_dirs() {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(24 * 3600));
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.starts_with("ytdl_hls_") || !path.is_dir() {
+            continue;
+        }
+        let is_stale = path
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .zip(cutoff)
+            .map(|(mtime, cut)| mtime < cut)
+            .unwrap_or(false);
+        if is_stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 impl LocalMediaServer {
     pub async fn start<F>(proxy_getter: F) -> Result<Self, String>
     where
         F: Fn() -> String + Send + Sync + 'static,
     {
+        sweep_stale_hls_temp_dirs();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("Failed binding local media server: {e}"))?;
@@ -132,6 +158,16 @@ impl LocalMediaServer {
             map.insert(token.clone(), RemoteTarget { url, headers });
         }
         format!("{}/stream/{token}", self.base_url())
+    }
+
+    pub fn cleanup_hls_dir(&self) {
+        let _ = std::fs::remove_dir_all(&self.hls_dir.0);
+    }
+
+    pub fn register_file_with_hint(&self, path: PathBuf, hint_filename: &str) -> String {
+        let base = self.register_file(path);
+        let encoded = urlencoding::encode(hint_filename);
+        format!("{base}?name={encoded}")
     }
 
     pub fn register_file(&self, path: PathBuf) -> String {
@@ -758,11 +794,24 @@ async fn get_or_materialize_hls(
         .await;
 
     match res {
-        Ok(path) => Ok(path.clone()),
+        Ok(path) => {
+            let still_cached = {
+                let cache = srv.hls_cache.lock().await;
+                cache.get(tok).map(|c| Arc::ptr_eq(c, &cell)).unwrap_or(false)
+            };
+            if !still_cached {
+                let _ = std::fs::remove_file(path);
+                return Err("HLS-файл был вытеснен из кэша.".into());
+            }
+            Ok(path.clone())
+        }
         Err(e) => {
             let mut cache = srv.hls_cache.lock().await;
             if cache.get(tok).map(|c| Arc::ptr_eq(c, &cell)).unwrap_or(false) {
                 cache.remove(tok);
+                drop(cache);
+                let mut order = srv.hls_order.lock().await;
+                order.retain(|t| t != tok);
             }
             Err(e)
         }

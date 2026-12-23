@@ -2,17 +2,47 @@ package com.pontropy.ytplayer.data
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+
+object FlexibleTrackNumberSerializer : KSerializer<String> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("FlexibleTrackNumber", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): String {
+        val jsonDecoder = decoder as? JsonDecoder ?: return decoder.decodeString()
+        val elem = jsonDecoder.decodeJsonElement()
+        return when (elem) {
+            is JsonNull -> ""
+            is JsonPrimitive -> elem.content.trim()
+            else -> ""
+        }
+    }
+
+    override fun serialize(encoder: Encoder, value: String) {
+        encoder.encodeString(value)
+    }
+}
 
 @Serializable
 data class LanTrackManifestItem(
@@ -39,6 +69,7 @@ data class LanTrackManifestItem(
     val coverPath: String? = null,
     val genre: String = "",
     val year: String = "",
+    @Serializable(with = FlexibleTrackNumberSerializer::class)
     @SerialName("track_number")
     val trackNumber: String = "",
     @SerialName("is_video")
@@ -88,10 +119,17 @@ object LanSyncClient {
         coerceInputValues = true
     }
 
-    private fun buildTokenUrl(baseUrl: String, relPath: String, token: String): String {
-        val cleanPath = if (relPath.startsWith('/')) relPath else "/$relPath"
-        val sep = if ('?' in cleanPath) '&' else '?'
-        return "$baseUrl$cleanPath${sep}token=${URLEncoder.encode(token, "UTF-8")}"
+    private const val MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+
+    internal fun buildTokenUrl(baseUrl: String, relPath: String, token: String): String {
+        val trimmed = relPath.trim()
+        require(
+            trimmed.startsWith("/") &&
+                !trimmed.startsWith("//") &&
+                trimmed.none { it in setOf('?', '#', '@', '\\', '\r', '\n') }
+        ) { "Небезопасный путь в манифесте LAN Sync: $trimmed" }
+        val cleanBase = baseUrl.trimEnd('/')
+        return "$cleanBase$trimmed?token=${URLEncoder.encode(token, "UTF-8")}"
     }
 
     fun parseTarget(rawInput: String, fallbackPin: String = ""): ParsedLanTarget? {
@@ -101,7 +139,7 @@ object LanSyncClient {
         if (cleaned.startsWith("ytdl-sync://", ignoreCase = true)) {
             val fakeHttp = "http://${cleaned.substring("ytdl-sync://".length)}"
             val uri = runCatching { URI(fakeHttp) }.getOrNull() ?: return null
-            val host = uri.host ?: return null
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
             val port = uri.port.takeIf { it > 0 } ?: return null
             val pairs = (uri.rawQuery ?: "")
                 .split('&')
@@ -115,22 +153,25 @@ object LanSyncClient {
                 }.toMap()
             val token = pairs["token"].orEmpty().ifBlank { fallbackPin.trim() }
             if (token.isBlank()) return null
+            val hostFmt = if (':' in host && !host.startsWith("[")) "[$host]" else host
             return ParsedLanTarget(
-                baseUrl = "http://$host:$port",
+                baseUrl = "http://$hostFmt:$port",
                 token = token,
                 hostLabel = pairs["name"].orEmpty(),
             )
         }
 
-        val withScheme = if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
-            cleaned.trimEnd('/')
+        val withScheme = if (cleaned.startsWith("http://", ignoreCase = true) || cleaned.startsWith("https://", ignoreCase = true)) {
+            cleaned
         } else {
-            "http://${cleaned.trimEnd('/')}"
+            "http://$cleaned"
         }
         val uri = runCatching { URI(withScheme) }.getOrNull() ?: return null
-        val host = uri.host ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)?.takeIf { it == "http" || it == "https" } ?: return null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+        val hostFmt = if (':' in host && !host.startsWith("[")) "[$host]" else host
         val port = uri.port
-        val baseUrl = if (port > 0) "http://$host:$port" else withScheme
+        val baseUrl = if (port > 0) "$scheme://$hostFmt:$port" else "$scheme://$hostFmt"
         val token = fallbackPin.trim()
         if (token.isBlank()) return null
         return ParsedLanTarget(baseUrl = baseUrl, token = token)
@@ -138,8 +179,9 @@ object LanSyncClient {
 
     suspend fun fetchManifest(target: ParsedLanTarget): Result<LanSyncManifest> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = "${target.baseUrl}/api/manifest?token=${URLEncoder.encode(target.token, "UTF-8")}"
+            val url = "${target.baseUrl.trimEnd('/')}/api/manifest?token=${URLEncoder.encode(target.token, "UTF-8")}"
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
                 connectTimeout = 6_000
                 readTimeout = 12_000
                 setRequestProperty("X-Sync-Token", target.token)
@@ -147,12 +189,29 @@ object LanSyncClient {
             try {
                 val code = conn.responseCode
                 if (code == 401) error("Неверный PIN-код подключения")
+                if (code in 300..399) error("Перенаправления запрещены в LAN Sync")
                 if (code !in 200..299) error("ПК вернул ошибку HTTP $code")
-                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val declared = conn.contentLengthLong
+                if (declared > MAX_MANIFEST_BYTES) error("Манифест слишком большой")
+                val body = conn.inputStream.use { input ->
+                    val baos = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_MANIFEST_BYTES) error("Манифест слишком большой")
+                        baos.write(buf, 0, n)
+                    }
+                    baos.toString(Charsets.UTF_8.name())
+                }
                 json.decodeFromString<LanSyncManifest>(body)
             } finally {
                 conn.disconnect()
             }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
     }
 
@@ -430,10 +489,12 @@ object LanSyncClient {
 
     private fun downloadToFile(urlStr: String, dest: File) {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
             connectTimeout = 8_000
             readTimeout = 30_000
         }
         try {
+            if (conn.responseCode in 300..399) error("Перенаправления запрещены в LAN Sync")
             if (conn.responseCode !in 200..299) error("HTTP ${conn.responseCode}")
             conn.inputStream.use { input ->
                 dest.outputStream().use { out ->

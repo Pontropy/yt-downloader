@@ -411,6 +411,7 @@ fun MusicSourcePickerSheet(
                                             section = AppSection.MUSIC,
                                             sourceLabel = chosen.platform.badge,
                                             metadataLocked = useMeta,
+                                            sponsorBlock = "music_offtopic" in settings.sponsorBlockCategories,
                                         )
                                     )
                                 },

@@ -67,7 +67,9 @@ class LanSyncServer(
         encodeDefaults = true
     }
 
+    @Volatile
     private var serverSocket: ServerSocket? = null
+    @Volatile
     private var acceptJob: Job? = null
     @Volatile
     private var currentToken: String = ""
@@ -197,7 +199,7 @@ class LanSyncServer(
                 return@withContext LanServerUiState(active = false)
             }
 
-            acceptJob = serverScope.launch {
+            val launchedAccept = serverScope.launch {
                 while (isActive && !socket.isClosed) {
                     val client = runCatching { socket.accept() }.getOrNull() ?: break
                     launch {
@@ -212,6 +214,12 @@ class LanSyncServer(
                     }
                 }
             }
+            if (myGen != startGeneration.get() || socket.isClosed) {
+                launchedAccept.cancel()
+                runCatching { socket.close() }
+                return@withContext LanServerUiState(active = false)
+            }
+            acceptJob = launchedAccept
 
             LanServerUiState(
                 active = true,
@@ -230,6 +238,7 @@ class LanSyncServer(
         }.getOrElse { err ->
             runCatching { createdSocket?.close() }
             if (serverSocket === createdSocket) serverSocket = null
+            if (err is kotlinx.coroutines.CancellationException) throw err
             LanServerUiState(active = false, error = err.message ?: "Не удалось запустить сервер")
         }
         }
@@ -254,6 +263,7 @@ class LanSyncServer(
         currentToken = ""
         currentTrackFiles = emptyList()
         currentEntries = emptyList()
+        currentManifestJson = "{}"
     }
 
     private fun readBoundedHttpLine(input: BufferedInputStream, maxBytes: Int = 8_192): String? {

@@ -426,6 +426,7 @@ fn spawn_single_instance_listener(
     app_handle: AppHandle,
     exit_requested: Arc<AtomicBool>,
     media_bridge: MediaControlsBridge,
+    on_exit_cleanup: Arc<dyn Fn() + Send + Sync>,
 ) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -453,6 +454,7 @@ fn spawn_single_instance_listener(
                 let req_trim = req.trim();
                 if req_trim == "YT_DOWNLOADER_QUIT" {
                     exit_requested.store(true, Ordering::SeqCst);
+                    on_exit_cleanup();
                     remove_single_instance_port_file();
                     media_bridge.shutdown();
                     let _ = stream.write_all(b"BYE\n");
@@ -480,6 +482,7 @@ pub fn setup_tray_and_close_handler(
     minimize_to_tray: Arc<AtomicBool>,
     exit_requested: Arc<AtomicBool>,
     media_bridge: MediaControlsBridge,
+    on_exit_cleanup: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle();
     let open_item = MenuItem::with_id(handle, "tray_open", "Открыть YT Downloader", true, None::<&str>)?;
@@ -504,6 +507,7 @@ pub fn setup_tray_and_close_handler(
 
     let exit_flag_for_menu = exit_requested.clone();
     let bridge_for_menu = media_bridge.clone();
+    let cleanup_for_menu = on_exit_cleanup.clone();
     builder
         .on_menu_event(move |app_h, event| match event.id().as_ref() {
             "tray_open" => show_main_window(app_h),
@@ -536,6 +540,7 @@ pub fn setup_tray_and_close_handler(
             }
             "tray_quit" => {
                 exit_flag_for_menu.store(true, Ordering::SeqCst);
+                cleanup_for_menu();
                 let _ = std::fs::remove_file(single_instance_port_file());
                 bridge_for_menu.shutdown();
                 app_h.exit(0);
@@ -556,6 +561,8 @@ pub fn setup_tray_and_close_handler(
 
     let exit_flag_for_listener = exit_requested.clone();
     let bridge_for_listener = media_bridge.clone();
+    let cleanup_for_close = on_exit_cleanup.clone();
+    let cleanup_for_listener = on_exit_cleanup;
     if let Some(win) = app.get_webview_window("main") {
         let win_clone = win.clone();
         let min_flag = minimize_to_tray;
@@ -566,6 +573,7 @@ pub fn setup_tray_and_close_handler(
                     api.prevent_close();
                     let _ = win_clone.hide();
                 } else {
+                    cleanup_for_close();
                     remove_single_instance_port_file();
                     media_bridge.shutdown();
                 }
@@ -577,6 +585,7 @@ pub fn setup_tray_and_close_handler(
         app.handle().clone(),
         exit_flag_for_listener,
         bridge_for_listener,
+        cleanup_for_listener,
     );
 
     Ok(())

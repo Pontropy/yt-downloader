@@ -81,8 +81,11 @@ class ChannelSubscriptionWorker(
                 app = app,
                 isBackgroundWorker = true,
                 promoteWorkerForeground = { title ->
-                    runCatching {
+                    try {
                         setForeground(createWorkerForegroundInfo(title))
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
                     }
                 },
             )

@@ -344,7 +344,7 @@ pub async fn resolve_matching_audio_source(
         if cands.is_empty() {
             return None;
         }
-        let target_low = clean_title.to_ascii_lowercase();
+        let target_low = clean_title.to_lowercase();
         cands
             .iter()
             .min_by_key(|c| {
@@ -353,7 +353,7 @@ pub async fn resolve_matching_audio_source(
                 } else {
                     15
                 };
-                let title_bonus: u64 = if c.title.to_ascii_lowercase().contains(&target_low) {
+                let title_bonus: u64 = if c.title.to_lowercase().contains(&target_low) {
                     0
                 } else {
                     40

@@ -224,7 +224,7 @@ object SoundCloudApiClient {
         }
         if (raw.isNullOrBlank()) return nextCid to null
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
-        val url = obj?.optStr("url")?.takeIf { it.startsWith("http") && ".m3u8" !in it }
+        val url = obj?.optStr("url")?.takeIf { it.startsWith("http") }
         return nextCid to url
     }
 

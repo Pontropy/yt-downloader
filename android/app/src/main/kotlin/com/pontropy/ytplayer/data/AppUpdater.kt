@@ -237,6 +237,8 @@ class AppUpdateManager internal constructor(
             val apiResult = fetchViaGitHubApi(currentVersion, repoSlug)
             if (apiResult != null) return@runCatching apiResult
             fetchViaGitHubWeb(currentVersion, repoSlug)
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
     }
 
@@ -523,13 +525,23 @@ class AppUpdateManager internal constructor(
                             require(count > 0 && (total <= 0 || count == total)) { "Incomplete APK" }
                             val actualDigest = sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
                             require(digest == null || actualDigest == digest) { "APK SHA-256 mismatch" }
-                            verifyApk(tmpFile)
+                            try {
+                                verifyApk(tmpFile)
+                            } catch (verifyErr: Exception) {
+                                if (digest != null && actualDigest == digest) {
+                                    throw NonRetryableApkVerificationException(verifyErr.message ?: "APK verification failed", verifyErr)
+                                }
+                                throw verifyErr
+                            }
                             if (outFile.exists() && !outFile.delete()) error("Cannot replace cached update")
                             require(tmpFile.renameTo(outFile)) { "Cannot stage update" }
                             onProgress(100)
                             return@runCatching outFile
                         } finally { conn.disconnect() }
                     } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: NonRetryableApkVerificationException) {
+                        tmpFile.delete()
                         throw e
                     } catch (e: Exception) {
                         tmpFile.delete()
@@ -540,19 +552,50 @@ class AppUpdateManager internal constructor(
             } finally {
                 tmpFile.delete()
             }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
     }
+
+    private class NonRetryableApkVerificationException(message: String, cause: Throwable? = null) :
+        IllegalStateException(message, cause)
 
     @Suppress("DEPRECATION")
     private fun verifyPackageAndSigner(apkFile: File) {
         val ctx = checkNotNull(context) { "Android context required" }
         val pm = ctx.packageManager
-        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
-        val archive = pm.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: error("Invalid APK")
-        val installed = pm.getPackageInfo(ctx.packageName, flags)
+        val flags = if (Build.VERSION.SDK_INT >= 28) {
+            PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val archive = if (Build.VERSION.SDK_INT >= 33) {
+            pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+        } ?: error("Invalid APK")
+        val installed = if (Build.VERSION.SDK_INT >= 33) {
+            pm.getPackageInfo(ctx.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageInfo(ctx.packageName, flags)
+        }
         require(archive.packageName == installed.packageName) { "APK package mismatch" }
-        val archiveSigners = if (Build.VERSION.SDK_INT >= 28) archive.signingInfo?.apkContentsSigners else archive.signatures
-        val installedSigners = if (Build.VERSION.SDK_INT >= 28) installed.signingInfo?.apkContentsSigners else installed.signatures
+        val archiveSigners = if (Build.VERSION.SDK_INT >= 28) {
+            archive.signingInfo?.let { info ->
+                info.signingCertificateHistory?.takeIf { it.isNotEmpty() }
+                    ?: info.apkContentsSigners?.takeIf { it.isNotEmpty() }
+            } ?: archive.signatures
+        } else {
+            archive.signatures
+        }
+        val installedSigners = if (Build.VERSION.SDK_INT >= 28) {
+            installed.signingInfo?.let { info ->
+                info.signingCertificateHistory?.takeIf { it.isNotEmpty() }
+                    ?: info.apkContentsSigners?.takeIf { it.isNotEmpty() }
+            } ?: installed.signatures
+        } else {
+            installed.signatures
+        }
         require(!archiveSigners.isNullOrEmpty() && !installedSigners.isNullOrEmpty() &&
             archiveSigners.toSet() == installedSigners.toSet()) { "APK signing certificate mismatch" }
     }

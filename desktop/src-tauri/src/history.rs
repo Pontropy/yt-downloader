@@ -6,7 +6,7 @@ use url::Url;
 
 pub const MAX_HISTORY_ENTRIES: usize = 2000;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DownloadHistoryEntry {
     pub id: String,
     pub media_key: String,
@@ -207,6 +207,13 @@ pub fn record_completed_download(
     entry
 }
 
+pub fn is_allowed_history_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("spotify-match://")
+}
+
 pub fn merge_history_entries(existing: &mut Vec<DownloadHistoryEntry>, incoming: &[DownloadHistoryEntry]) -> usize {
     let mut added = 0usize;
     for inc in incoming {
@@ -215,7 +222,7 @@ pub fn merge_history_entries(existing: &mut Vec<DownloadHistoryEntry>, incoming:
                 && e.section == inc.section
                 && same_history_variant(e, &inc.quality, &inc.audio)
         });
-        if !already && !inc.media_key.is_empty() && !inc.url.is_empty() {
+        if !already && !inc.media_key.is_empty() && is_allowed_history_url(&inc.url) {
             existing.push(inc.clone());
             added += 1;
         }
@@ -391,5 +398,51 @@ mod tests {
         assert_eq!(loaded[0].file_size_bytes, 8);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_history_entries_rejects_disallowed_schemes() {
+        let mut hist = Vec::new();
+        let incoming = vec![
+            DownloadHistoryEntry {
+                id: "bad_file".into(),
+                media_key: "file:secret".into(),
+                url: "file:///C:/Windows/win.ini".into(),
+                title: "Bad".into(),
+                section: "video".into(),
+                quality: "720p".into(),
+                ..Default::default()
+            },
+            DownloadHistoryEntry {
+                id: "bad_js".into(),
+                media_key: "js:1".into(),
+                url: "javascript:alert(1)".into(),
+                title: "BadJs".into(),
+                section: "video".into(),
+                quality: "720p".into(),
+                ..Default::default()
+            },
+            DownloadHistoryEntry {
+                id: "good_http".into(),
+                media_key: "yt:dQw4w9WgXcQ".into(),
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                title: "Good".into(),
+                section: "video".into(),
+                quality: "720p".into(),
+                ..Default::default()
+            },
+            DownloadHistoryEntry {
+                id: "good_sp".into(),
+                media_key: "sp:track:1".into(),
+                url: "spotify-match://Artist%20-%20Track".into(),
+                title: "Match".into(),
+                section: "music".into(),
+                quality: "audio_mp3".into(),
+                ..Default::default()
+            },
+        ];
+        let added = merge_history_entries(&mut hist, &incoming);
+        assert_eq!(added, 2);
+        assert!(hist.iter().all(|h| is_allowed_history_url(&h.url)));
     }
 }

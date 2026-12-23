@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -85,6 +86,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -164,6 +166,19 @@ class MainActivity : ComponentActivity() {
     private var pendingCoverEntryId: String? = null
     private var pickedCoverResult by mutableStateOf<Pair<String, String>?>(null)
     private var pendingExportM3uPlaylistId: String? = null
+    private var pendingUnknownSourcesInstall: Pair<File, com.pontropy.ytplayer.data.ReleaseUpdateInfo>? = null
+
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pending = pendingUnknownSourcesInstall
+        pendingUnknownSourcesInstall = null
+        if (pending != null &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())
+        ) {
+            installApkSafely(application as YTPlayerApplication, pending.first, pending.second, isBackgroundCallback = false)
+        }
+    }
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -442,6 +457,7 @@ class MainActivity : ComponentActivity() {
             val playerState by app.playerController.state.collectAsStateWithLifecycle()
             val playerInstance by app.playerController.playerInstance.collectAsStateWithLifecycle()
             val updateState by app.updateState.collectAsStateWithLifecycle()
+            val pendingUpdateInstall by app.pendingUpdateInstall.collectAsStateWithLifecycle()
 
             var currentTab by rememberSaveable { mutableStateOf(AppTab.DOWNLOAD) }
             var urlInput by rememberSaveable { mutableStateOf("") }
@@ -522,12 +538,20 @@ class MainActivity : ComponentActivity() {
                     isFullPlayerOpen = false
                 }
             }
+            LaunchedEffect(pendingUpdateInstall) {
+                if (pendingUpdateInstall != null) {
+                    val consumed = app.consumePendingUpdateInstall() ?: return@LaunchedEffect
+                    installApkSafely(app, consumed.first, consumed.second, isBackgroundCallback = true)
+                }
+            }
             LaunchedEffect(pendingOpenPotokPlayer, playerState.waveLoading, playerState.currentEntry?.id, playerState.playerError) {
                 if (pendingOpenPotokPlayer && !playerState.waveLoading) {
                     if (playerState.playerError != null) {
                         pendingOpenPotokPlayer = false
                     } else if (playerState.currentEntry != null) {
                         isFullPlayerOpen = true
+                        pendingOpenPotokPlayer = false
+                    } else {
                         pendingOpenPotokPlayer = false
                     }
                 }
@@ -578,10 +602,12 @@ class MainActivity : ComponentActivity() {
                 queue.count { it.section == AppSection.MUSIC && (it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING) }
             }
 
-            activeVideoInFullPlayer = isFullPlayerOpen &&
-                playerState.currentEntry != null &&
-                !playerState.currentEntry!!.isAudioOnly &&
-                playerState.isPlaying
+            SideEffect {
+                activeVideoInFullPlayer = isFullPlayerOpen &&
+                    playerState.currentEntry != null &&
+                    !playerState.currentEntry!!.isAudioOnly &&
+                    playerState.isPlaying
+            }
 
             LaunchedEffect(activeVideoInFullPlayer, playerState.isPlaying) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode) {
@@ -779,6 +805,7 @@ class MainActivity : ComponentActivity() {
                                             onNext = { app.playerController.skipNext() },
                                             onOpenEqualizer = { isEqDialogOpen = true },
                                             onClose = {
+                                                pendingOpenPotokPlayer = false
                                                 isFullPlayerOpen = false
                                                 app.playerController.stopAndClear()
                                             },
@@ -800,7 +827,8 @@ class MainActivity : ComponentActivity() {
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(innerPadding),
+                                    .padding(innerPadding)
+                                    .imePadding(),
                             ) {
                                 StreamResolveBanner(
                                     streamResolveState = streamResolveState,
@@ -980,6 +1008,7 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onDownloadAllCollection = { tracks ->
                                                     val preset = settings.defaultMusicPreset
+                                                    val useAudioSponsorBlock = "music_offtopic" in settings.sponsorBlockCategories
                                                     val specs = tracks.map { entry ->
                                                         PendingDownloadSpec(
                                                             url = entry.url,
@@ -993,6 +1022,7 @@ class MainActivity : ComponentActivity() {
                                                             section = AppSection.MUSIC,
                                                             sourceLabel = entry.source.badge,
                                                             metadataLocked = entry.source == MediaPlatform.SPOTIFY,
+                                                            sponsorBlock = useAudioSponsorBlock,
                                                         )
                                                     }
                                                     val enqueuedCount = app.downloadController.enqueueSpecs(specs) { app.ensureEngineReady() }
@@ -1165,6 +1195,9 @@ class MainActivity : ComponentActivity() {
                                                 onEditEntryTags = { entry, title, artist, album ->
                                                     scope.launch {
                                                         val ok = app.libraryRepository.updateEntryMetadata(entry.id, title, artist, album)
+                                                        app.libraryRepository.entries.value.firstOrNull { it.id == entry.id }?.let { updated ->
+                                                            app.playerController.refreshEntryMetadata(updated)
+                                                        }
                                                         snackbarHostState.showSnackbar(
                                                             if (ok) "Теги обновлены" else "Каталог обновлён, но ffmpeg не пересобрал файл",
                                                         )
@@ -1183,6 +1216,9 @@ class MainActivity : ComponentActivity() {
                                                             coverUrl = null,
                                                             coverLocalPath = coverLocal,
                                                         )
+                                                        app.libraryRepository.entries.value.firstOrNull { it.id == entry.id }?.let { updated ->
+                                                            app.playerController.refreshEntryMetadata(updated)
+                                                        }
                                                         snackbarHostState.showSnackbar(
                                                             if (ok) "Теги и обложка обновлены" else "Каталог обновлён, но ffmpeg не пересобрал файл",
                                                         )
@@ -1215,8 +1251,8 @@ class MainActivity : ComponentActivity() {
                                                 onDeleteEntry = { entry ->
                                                     if (playerState.currentEntry?.id == entry.id) {
                                                         isFullPlayerOpen = false
-                                                        app.playerController.stopAndClear()
                                                     }
+                                                    app.playerController.removeEntryById(entry.id)
                                                     scope.launch {
                                                         app.libraryRepository.deleteEntry(entry.id)
                                                     }
@@ -1299,9 +1335,7 @@ class MainActivity : ComponentActivity() {
                                                 isCheckingSubscriptions = isCheckingSubscriptions,
                                                 onCheckAppUpdate = { app.checkForAppUpdates() },
                                                 onDownloadAppUpdate = { rel ->
-                                                    app.downloadAppUpdate(rel) { apkFile, readyRel ->
-                                                        installApkSafely(app, apkFile, readyRel, isBackgroundCallback = true)
-                                                    }
+                                                    app.downloadAppUpdate(rel)
                                                 },
                                                 onInstallAppUpdate = { apkFile, readyRel ->
                                                     installApkSafely(app, apkFile, readyRel, isBackgroundCallback = false)
@@ -1526,11 +1560,17 @@ class MainActivity : ComponentActivity() {
                             onCookiesCaptured = { netscapeText ->
                                 isYouTubeLoginOpen = false
                                 scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        File(filesDir, "cookies.txt").writeText(netscapeText, Charsets.UTF_8)
+                                    val saved = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            File(filesDir, "cookies.txt").writeText(netscapeText, Charsets.UTF_8)
+                                        }
                                     }
-                                    app.settingsRepository.setHasCookiesFile(true)
-                                    snackbarHostState.showSnackbar("YouTube cookies сохранены")
+                                    if (saved.isSuccess) {
+                                        app.settingsRepository.setHasCookiesFile(true)
+                                        snackbarHostState.showSnackbar("YouTube cookies сохранены")
+                                    } else {
+                                        snackbarHostState.showSnackbar("Не удалось сохранить cookies: ${saved.exceptionOrNull()?.message ?: "ошибка"}")
+                                    }
                                 }
                             },
                             onDismiss = { isYouTubeLoginOpen = false },
@@ -1604,7 +1644,8 @@ class MainActivity : ComponentActivity() {
                     }
 
                     // Startup / Auto-detected App Update Dialog
-                    val shouldShowAutoUpdatePopup = !isInPipState &&
+                    val shouldShowAutoUpdatePopup = !BuildConfig.IS_DEMO &&
+                        !isInPipState &&
                         !isFullPlayerOpen &&
                         !autoUpdateDialogDismissed &&
                         settings.autoCheckAppUpdates &&
@@ -1646,9 +1687,7 @@ class MainActivity : ComponentActivity() {
                                         Button(
                                             onClick = {
                                                 autoUpdateInDialog = true
-                                                app.downloadAppUpdate(rel) { apkFile, readyRel ->
-                                                    installApkSafely(app, apkFile, readyRel, isBackgroundCallback = true)
-                                                }
+                                                app.downloadAppUpdate(rel)
                                             },
                                             enabled = !rel.apkUrl.isNullOrBlank(),
                                         ) {
@@ -1690,7 +1729,11 @@ class MainActivity : ComponentActivity() {
                                     },
                                     confirmButton = {},
                                     dismissButton = {
-                                        TextButton(onClick = { autoUpdateDialogDismissed = true }) {
+                                        TextButton(onClick = {
+                                            autoUpdateDialogDismissed = true
+                                            autoUpdateInDialog = false
+                                            currentTab = AppTab.SETTINGS
+                                        }) {
                                             Text("Свернуть в Настройки")
                                         }
                                     },
@@ -1790,9 +1833,10 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingUnknownSourcesInstall = apkFile to release
             pendingSnackbarMessage = System.currentTimeMillis() to "Разрешите установку из этого источника в настройках"
             runCatching {
-                startActivity(
+                unknownSourcesLauncher.launch(
                     Intent(
                         Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:$packageName"),
@@ -1914,7 +1958,9 @@ class MainActivity : ComponentActivity() {
                 else if (extracted.size > 1) pendingSharedMultipleUrls = extracted
             }
             Intent.ACTION_SEND_MULTIPLE -> {
-                val listTexts = intent.getStringArrayListExtra(Intent.EXTRA_TEXT).orEmpty()
+                val listTexts = intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)
+                    ?.map { it.toString() }
+                    ?: intent.getStringArrayListExtra(Intent.EXTRA_TEXT).orEmpty()
                 val urls = listTexts.flatMap { UrlValidator.parseUrls(it) }.distinct()
                 if (urls.size == 1) pendingSharedUrl = urls.first()
                 else if (urls.size > 1) pendingSharedMultipleUrls = urls
@@ -1962,7 +2008,7 @@ class MainActivity : ComponentActivity() {
                                 createdAtMillis = System.currentTimeMillis(),
                             )
                             withContext(Dispatchers.Main) {
-                                app.playerController.playPlaylist(listOf(entry), 0)
+                                app.playerController.awaitPlayPlaylist(listOf(entry), 0)
                                 openFullPlayerNonce++
                             }
                         } else {
@@ -1993,14 +2039,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shareMediaEntry(app: YTPlayerApplication, entry: MediaEntry) {
-        val uri = app.libraryRepository.getShareUri(entry)
-        val mime = if (entry.isAudioOnly) "audio/*" else "video/*"
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = mime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (entry.isRemoteStream || entry.filePath.isBlank() || !File(entry.filePath).isFile) {
+            pendingSnackbarMessage = System.currentTimeMillis() to "Файл недоступен для отправки"
+            return
         }
-        startActivity(Intent.createChooser(shareIntent, entry.title))
+        runCatching {
+            val uri = app.libraryRepository.getShareUri(entry)
+            val mime = if (entry.isAudioOnly) "audio/*" else "video/*"
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, entry.title))
+        }.onFailure { err ->
+            pendingSnackbarMessage = System.currentTimeMillis() to "Не удалось поделиться файлом: ${err.message ?: "ошибка"}"
+        }
     }
 
     private fun requestNotificationsIfNeeded() {

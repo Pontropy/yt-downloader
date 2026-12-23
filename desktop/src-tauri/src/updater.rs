@@ -493,20 +493,37 @@ where
     Ok(dest_path)
 }
 
-fn escape_ps_single(s: &str) -> String {
-    s.replace('\'', "''")
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn ps_utf8_literal(s: &str) -> String {
+    let b64 = base64_encode(s.as_bytes());
+    format!("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))")
 }
 
 pub fn build_windows_swap_script(target_exe: &Path, staged_exe: &Path, current_pid: u32) -> String {
-    let target_lit = escape_ps_single(&target_exe.to_string_lossy());
-    let staged_lit = escape_ps_single(&staged_exe.to_string_lossy());
-    let backup_lit = escape_ps_single(&format!("{}.old", target_exe.to_string_lossy()));
+    let target_expr = ps_utf8_literal(&target_exe.to_string_lossy());
+    let staged_expr = ps_utf8_literal(&staged_exe.to_string_lossy());
+    let backup_expr = ps_utf8_literal(&format!("{}.old", target_exe.to_string_lossy()));
 
     format!(
         r#"$ErrorActionPreference = 'SilentlyContinue'
-$target = '{target_lit}'
-$staged = '{staged_lit}'
-$backup = '{backup_lit}'
+$target = {target_expr}
+$staged = {staged_expr}
+$backup = {backup_expr}
 $targetPid = {current_pid}
 $scriptPath = $MyInvocation.MyCommand.Path
 
@@ -670,12 +687,15 @@ mod tests {
 
     #[test]
     fn windows_swap_script_escapes_spaces_and_quotes() {
-        let target = Path::new(r"C:\Users\Имя Фамилия\O'Hara\YT.Downloader.exe");
+        let target = Path::new(r"C:\Users\Имя Фамилия\O'Hara\D’Angelo\YT.Downloader.exe");
         let staged = Path::new(r"C:\Users\Имя Фамилия\AppData\Local\YT Downloader\updates\YT.Downloader-v1.0.4.exe");
         let script = build_windows_swap_script(target, staged, 4242);
         assert!(script.contains("$targetPid = 4242"));
-        assert!(script.contains("O''Hara\\YT.Downloader.exe"));
-        assert!(script.contains("YT.Downloader-v1.0.4.exe"));
+        assert!(script.contains("FromBase64String('"));
+        assert!(!script.contains("O'Hara"), "raw apostrophe must not appear in PS script");
+        assert!(!script.contains("D’Angelo"), "raw Unicode apostrophe must not appear in PS script");
+        assert!(script.contains(&base64_encode(target.to_string_lossy().as_bytes())));
+        assert!(script.contains(&base64_encode(staged.to_string_lossy().as_bytes())));
         assert!(script.contains("Start-Process -FilePath $target"));
     }
 

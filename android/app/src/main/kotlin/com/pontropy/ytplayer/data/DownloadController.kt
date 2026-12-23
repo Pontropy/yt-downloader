@@ -1711,6 +1711,7 @@ class DownloadController(
     private var dispatcherJob: Job? = null
     private val queueLock = Any()
     private val activeProcessIds = ConcurrentHashMap.newKeySet<String>()
+    private val activeSubJobs = ConcurrentHashMap<String, Job>()
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
     private val cachedChannelProfiles = ConcurrentHashMap<String, ChannelProfile>()
     private val cachedMusicArtists = ConcurrentHashMap<String, MusicArtistProfile>()
@@ -1856,22 +1857,20 @@ class DownloadController(
         sourceProbeJob = appScope.launch {
             _musicSourceProbeState.value = MusicSourceProbeState.Loading(anchor)
             val probed = withContext(Dispatchers.IO) {
-                runCatching { MusicDiscoveryClient.probeTrackSources(anchor) }
-                    .getOrElse {
-                        MusicSourceProbeState.Loaded(
-                            anchor = anchor,
-                            candidates = if (anchor.source != MediaPlatform.SPOTIFY) {
-                                listOf(
-                                    VerifiedTrackSource(
-                                        platform = anchor.source,
-                                        entry = anchor,
-                                        qualityBadge = anchor.source.badge,
-                                        matchScore = 100,
-                                    )
+                runCancellableCatching { MusicDiscoveryClient.probeTrackSources(anchor) }
+                    ?: MusicSourceProbeState.Loaded(
+                        anchor = anchor,
+                        candidates = if (anchor.source != MediaPlatform.SPOTIFY) {
+                            listOf(
+                                VerifiedTrackSource(
+                                    platform = anchor.source,
+                                    entry = anchor,
+                                    qualityBadge = anchor.source.badge,
+                                    matchScore = 100,
                                 )
-                            } else emptyList(),
-                        )
-                    }
+                            )
+                        } else emptyList(),
+                    )
             }
             _musicSourceProbeState.value = probed
         }
@@ -2078,6 +2077,8 @@ class DownloadController(
                     app = app,
                     isBackgroundWorker = false,
                 )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
             }
         } finally {
             _isCheckingSubscriptions.value = false
@@ -2319,8 +2320,7 @@ class DownloadController(
         }
         picked.map { item ->
             async(Dispatchers.IO) {
-                runCatching { resolveSearchEntryToMediaEntry(item, ensureReady) }
-                    .getOrNull()
+                runCancellableCatching { resolveSearchEntryToMediaEntry(item, ensureReady) }
                     ?.copy(qualityLabel = "Поток (Beta)")
             }
         }.mapNotNull { it.await() }
@@ -2374,15 +2374,18 @@ class DownloadController(
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     // Direct Spotify URL pasted in music search
-                    val spTarget = if (source.section == AppSection.MUSIC) SpotifyApiClient.parseSpotifyTarget(query) else null
+                    val maybeSpotifyResolved = if (source.section == AppSection.MUSIC && UrlValidator.isSpotifyUrl(query)) {
+                        SpotifyApiClient.resolveShortSpotifyUrl(query)
+                    } else query
+                    val spTarget = if (source.section == AppSection.MUSIC) SpotifyApiClient.parseSpotifyTarget(maybeSpotifyResolved) else null
                     if (spTarget != null) {
                         if (spTarget.kind == "artist") {
-                            val spArtistPage = MusicDiscoveryClient.searchArtistFromSpotifyUrl(query)
+                            val spArtistPage = MusicDiscoveryClient.searchArtistFromSpotifyUrl(maybeSpotifyResolved)
                             musicArtists = spArtistPage.artists
                             musicAlbums = spArtistPage.albums
                             return@runCatching YoutubeSearchPage(videos = spArtistPage.tracks, channels = emptyList())
                         }
-                        val col = SpotifyApiClient.fetchCollection(query)
+                        val col = SpotifyApiClient.fetchCollection(maybeSpotifyResolved)
                         spCollection = col
                         return@runCatching YoutubeSearchPage(videos = col.tracks, channels = emptyList())
                     }
@@ -2537,10 +2540,11 @@ class DownloadController(
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     // Direct Spotify URL or catalog match resolution without yt-dlp
-                    if (UrlValidator.isSpotifyUrl(cleaned)) {
-                        if (cleaned.startsWith("spotify-match://", ignoreCase = true)) {
+                    if (UrlValidator.isSpotifyUrl(cleaned) || SpotifyApiClient.parseSpotifyTarget(cleaned) != null) {
+                        val resolvedSp = SpotifyApiClient.resolveShortSpotifyUrl(cleaned)
+                        if (resolvedSp.startsWith("spotify-match://", ignoreCase = true)) {
                             val rawPair = runCatching {
-                                java.net.URLDecoder.decode(cleaned.removePrefix("spotify-match://"), "UTF-8")
+                                java.net.URLDecoder.decode(resolvedSp.removePrefix("spotify-match://"), "UTF-8")
                             }.getOrDefault("")
                             val parts = rawPair.split(" - ", limit = 2)
                             val artistPart = if (parts.size == 2) parts[0].trim() else "Spotify"
@@ -2562,7 +2566,7 @@ class DownloadController(
                                 formatsProbed = true,
                             )
                         }
-                        val col = SpotifyApiClient.fetchCollection(cleaned)
+                        val col = SpotifyApiClient.fetchCollection(resolvedSp)
                         if (col.kind != "track" || col.tracks.size > 1) {
                             val plEntries = col.tracks.map { t ->
                                 PlaylistTrackEntry(
@@ -2727,8 +2731,11 @@ class DownloadController(
             _playlistState.value = PlaylistLoadState.Loading(cleaned)
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    if (SpotifyApiClient.parseSpotifyTarget(cleaned) != null) {
-                        val col = SpotifyApiClient.fetchCollection(cleaned)
+                    val resolvedSp = if (UrlValidator.isSpotifyUrl(cleaned)) {
+                        SpotifyApiClient.resolveShortSpotifyUrl(cleaned)
+                    } else cleaned
+                    if (SpotifyApiClient.parseSpotifyTarget(resolvedSp) != null) {
+                        val col = SpotifyApiClient.fetchCollection(resolvedSp)
                         val plEntries = col.tracks.map { t ->
                             PlaylistTrackEntry(
                                 id = t.id,
@@ -3102,19 +3109,26 @@ class DownloadController(
 
     fun cancelAllActive() {
         val activeSnapshot: List<String>
+        val subJobsSnapshot: List<Job>
         synchronized(queueLock) {
             _queue.update { list ->
                 list.map {
                     if (it.status == QueueItemStatus.PENDING) {
+                        cancelledIds.add(it.id)
                         it.copy(status = QueueItemStatus.CANCELLED)
                     } else {
+                        if (it.status == QueueItemStatus.DOWNLOADING) {
+                            cancelledIds.add(it.id)
+                        }
                         it
                     }
                 }
             }
             activeSnapshot = activeProcessIds.toList()
             cancelledIds.addAll(activeSnapshot)
+            subJobsSnapshot = activeSubJobs.values.toList()
         }
+        subJobsSnapshot.forEach { it.cancel() }
         if (activeSnapshot.isEmpty()) return
         appScope.launch(Dispatchers.IO) {
             activeSnapshot.forEach { pid ->
@@ -3126,15 +3140,17 @@ class DownloadController(
 
     suspend fun updateYtDlp(): Result<String> = withContext(Dispatchers.IO) {
         val ctx = requireNotNull(context) { "Context is required for updateYtDlp" }
-        val libResult = runCatching {
-            val status = YoutubeDL.getInstance().updateYoutubeDL(
-                ctx,
-                YoutubeDL.UpdateChannel.STABLE,
-            )
-            when (status) {
-                YoutubeDL.UpdateStatus.DONE -> "yt-dlp успешно обновлён до последней версии"
-                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Установлена актуальная версия yt-dlp"
-                null -> "Обновление завершено"
+        val libResult = synchronized(com.pontropy.ytplayer.YTPlayerApplication.engineProcessLock) {
+            runCatching {
+                val status = YoutubeDL.getInstance().updateYoutubeDL(
+                    ctx,
+                    YoutubeDL.UpdateChannel.STABLE,
+                )
+                when (status) {
+                    YoutubeDL.UpdateStatus.DONE -> "yt-dlp успешно обновлён до последней версии"
+                    YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Установлена актуальная версия yt-dlp"
+                    null -> "Обновление завершено"
+                }
             }
         }
         if (libResult.isSuccess) return@withContext libResult
@@ -3174,12 +3190,13 @@ class DownloadController(
                 if (tmp.length() < 500_000L || !header.startsWith("#!")) {
                     error("Получен повреждённый файл yt-dlp")
                 }
-                val target = File(ytdlpDir, "yt-dlp")
-                if (target.exists()) target.delete()
-                if (!tmp.renameTo(target)) {
-                    error("Не удалось заменить бинарник yt-dlp")
+                synchronized(com.pontropy.ytplayer.YTPlayerApplication.engineProcessLock) {
+                    val target = File(ytdlpDir, "yt-dlp")
+                    tmp.setExecutable(true, false)
+                    if (!tmp.renameTo(target)) {
+                        error("Не удалось заменить бинарник yt-dlp")
+                    }
                 }
-                target.setExecutable(true, false)
                 "yt-dlp успешно обновлён напрямую с GitHub"
             } finally {
                 tmp.delete()
@@ -3190,7 +3207,8 @@ class DownloadController(
 
     private suspend fun runQueuePool(ensureReady: suspend () -> Boolean) {
         val myJob = kotlin.coroutines.coroutineContext[Job]
-        var hadFatalLaunchError = false
+        var fatalLaunchErrorReason: String? = null
+        var fatalIncludeDownloading = false
         lastEnsureReady = ensureReady
         _isDispatcherActive.value = true
         try {
@@ -3199,15 +3217,15 @@ class DownloadController(
                 if (err is CancellationException) throw err
                 val reason = buildLaunchFailureReason(err.message ?: engineErrorReasonProvider())
                 appendLog("Ошибка запуска: $reason")
-                hadFatalLaunchError = true
-                failAffectedTasksOnLaunchError(reason, includeDownloading = true)
+                fatalLaunchErrorReason = reason
+                fatalIncludeDownloading = true
                 return
             }
             if (!isReady) {
                 val reason = buildLaunchFailureReason(engineErrorReasonProvider())
                 appendLog("Ошибка запуска: $reason")
-                hadFatalLaunchError = true
-                failAffectedTasksOnLaunchError(reason, includeDownloading = true)
+                fatalLaunchErrorReason = reason
+                fatalIncludeDownloading = true
                 return
             }
 
@@ -3237,8 +3255,8 @@ class DownloadController(
 
                 val pendingLaunchError = fatalLaunchError.get()
                 if (pendingLaunchError != null) {
-                    hadFatalLaunchError = true
-                    failAffectedTasksOnLaunchError(pendingLaunchError, includeDownloading = false)
+                    fatalLaunchErrorReason = pendingLaunchError
+                    fatalIncludeDownloading = false
                     break
                 }
             }
@@ -3246,15 +3264,21 @@ class DownloadController(
             if (t is CancellationException) throw t
             val reason = buildLaunchFailureReason(t.message)
             appendLog("Ошибка запуска очереди: $reason")
-            hadFatalLaunchError = true
-            failAffectedTasksOnLaunchError(reason, includeDownloading = true)
+            fatalLaunchErrorReason = reason
+            fatalIncludeDownloading = true
         } finally {
             var shouldStopNotification = false
+            var launchErrToDisplay: String? = null
             synchronized(queueLock) {
+                val fErr = fatalLaunchErrorReason
+                if (fErr != null) {
+                    failAffectedTasksOnLaunchErrorLocked(fErr, includeDownloading = fatalIncludeDownloading)
+                    launchErrToDisplay = fErr
+                }
                 val hasActiveOrPending = _queue.value.any {
                     it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING
                 }
-                if (hasActiveOrPending && !hadFatalLaunchError) {
+                if (hasActiveOrPending && fErr == null) {
                     if (dispatcherJob === myJob || dispatcherJob?.isActive != true) {
                         _isDispatcherActive.value = true
                         dispatcherJob = appScope.launch {
@@ -3281,6 +3305,9 @@ class DownloadController(
                     }
                 }
             }
+            if (launchErrToDisplay != null) {
+                refreshAggregateProgress("Ошибка запуска: $launchErrToDisplay", -1L)
+            }
             if (shouldStopNotification) {
                 val stillIdle = synchronized(queueLock) {
                     _queue.value.none {
@@ -3294,25 +3321,22 @@ class DownloadController(
         }
     }
 
-    private fun failAffectedTasksOnLaunchError(reason: String, includeDownloading: Boolean) {
-        synchronized(queueLock) {
-            _queue.update { list ->
-                list.map { item ->
-                    val affected = item.status == QueueItemStatus.PENDING ||
-                        (includeDownloading && item.status == QueueItemStatus.DOWNLOADING && item.id !in activeProcessIds)
-                    if (affected) {
-                        item.copy(
-                            status = QueueItemStatus.ERROR,
-                            errorMessage = reason,
-                            stageLabel = "Ошибка запуска",
-                        )
-                    } else {
-                        item
-                    }
+    private fun failAffectedTasksOnLaunchErrorLocked(reason: String, includeDownloading: Boolean) {
+        _queue.update { list ->
+            list.map { item ->
+                val affected = item.status == QueueItemStatus.PENDING ||
+                    (includeDownloading && item.status == QueueItemStatus.DOWNLOADING && item.id !in activeProcessIds)
+                if (affected) {
+                    item.copy(
+                        status = QueueItemStatus.ERROR,
+                        errorMessage = reason,
+                        stageLabel = "Ошибка запуска",
+                    )
+                } else {
+                    item
                 }
             }
         }
-        refreshAggregateProgress("Ошибка запуска: $reason", -1L)
     }
 
     private fun buildLaunchFailureReason(raw: String?): String {
@@ -3497,39 +3521,44 @@ class DownloadController(
 
             withContext(Dispatchers.IO) {
                 coroutineScope {
-                    val subJob = if (next.downloadSubtitles && !next.quality.isAudioOnly) {
+                    val subJob = if (next.downloadSubtitles && !next.quality.isAudioOnly && next.id !in cancelledIds) {
                         activeProcessIds.add(subPid)
                         async(Dispatchers.IO) {
-                            runCatching {
-                                val normAudio = AudioLanguages.normalizeCode(next.audioCode)
-                                val subLangs = if (normAudio != AudioLanguages.ORIGINAL && normAudio != AudioLanguages.RUSSIAN) {
-                                    "$normAudio,ru,en"
-                                } else {
-                                    "ru,en"
+                            try {
+                                if (next.id in cancelledIds || subPid in cancelledIds) return@async
+                                runCatching {
+                                    val normAudio = AudioLanguages.normalizeCode(next.audioCode)
+                                    val subLangs = if (normAudio != AudioLanguages.ORIGINAL && normAudio != AudioLanguages.RUSSIAN) {
+                                        "$normAudio,ru,en"
+                                    } else {
+                                        "ru,en"
+                                    }
+                                    val subReq = YoutubeDLRequest(effectiveDownloadUrl).apply {
+                                        addOption("--skip-download")
+                                        addOption("--ignore-errors")
+                                        addOption("--retries", "1")
+                                        addOption("--extractor-retries", "1")
+                                        addOption("--no-playlist")
+                                        addOption("--no-warnings")
+                                        addOption("--write-subs")
+                                        addOption("--write-auto-subs")
+                                        addOption("--sub-langs", subLangs)
+                                        addOption("--convert-subs", "srt")
+                                        applyCookiesIfPresent(this)
+                                        addOption("-P", subStagingDir.absolutePath)
+                                        addOption("-o", "%(title)s [%(id)s].%(ext)s")
+                                    }
+                                    executeCancellable(subReq, subPid)
+                                }.onFailure { err ->
+                                    if (err is CancellationException) throw err
+                                    if (next.id !in cancelledIds && subPid !in cancelledIds) {
+                                        appendLog("[${next.quality.shortLabel}] Субтитры недоступны — продолжаю без .srt")
+                                    }
                                 }
-                                val subReq = YoutubeDLRequest(effectiveDownloadUrl).apply {
-                                    addOption("--skip-download")
-                                    addOption("--ignore-errors")
-                                    addOption("--retries", "1")
-                                    addOption("--extractor-retries", "1")
-                                    addOption("--no-playlist")
-                                    addOption("--no-warnings")
-                                    addOption("--write-subs")
-                                    addOption("--write-auto-subs")
-                                    addOption("--sub-langs", subLangs)
-                                    addOption("--convert-subs", "srt")
-                                    applyCookiesIfPresent(this)
-                                    addOption("-P", subStagingDir.absolutePath)
-                                    addOption("-o", "%(title)s [%(id)s].%(ext)s")
-                                }
-                                executeCancellable(subReq, subPid)
-                            }.onFailure { err ->
-                                if (err is CancellationException) throw err
-                                if (next.id !in cancelledIds && subPid !in cancelledIds) {
-                                    appendLog("[${next.quality.shortLabel}] Субтитры недоступны — продолжаю без .srt")
-                                }
+                            } finally {
+                                activeSubJobs.remove(subPid)
                             }
-                        }
+                        }.also { activeSubJobs[subPid] = it }
                     } else {
                         null
                     }
@@ -3731,6 +3760,20 @@ class DownloadController(
                             File(p).takeIf { it.isFile }?.let { lrcFile = it }
                         }
                     }
+                }
+
+                if (next.id in cancelledIds || subPid in cancelledIds) {
+                    synchronized(queueLock) {
+                        cancelledIds.remove(next.id)
+                        cancelledIds.remove(subPid)
+                        activeProcessIds.remove(next.id)
+                        activeProcessIds.remove(subPid)
+                    }
+                    cleanedUp = true
+                    updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
+                    refreshAggregateProgress("Загрузка отменена", -1L)
+                    appendLog("Отменено: ${next.displayTitle}")
+                    return null
                 }
 
                 val importRes = libraryRepository.importDownloadedFileWithExportStatus(
@@ -4111,6 +4154,9 @@ class DownloadController(
         callback: ((Float, Long, String) -> Unit)? = null,
     ): ProcessExecResult = withContext(Dispatchers.IO) {
         coroutineContext.ensureActive()
+        if (processId in cancelledIds) {
+            throw CancellationException("Cancelled before launch: $processId")
+        }
         val reg = coroutineContext[Job]?.invokeOnCompletion { cause ->
             if (cause is CancellationException) {
                 appScope.launch(Dispatchers.IO) {
