@@ -981,6 +981,16 @@ private fun CustomSearchPresetsDialog(
     var editingIndex by remember { mutableStateOf<Int?>(null) }
     var editingValue by remember { mutableStateOf("") }
 
+    fun commitInlineEdit() {
+        val idx = editingIndex ?: return
+        val cleaned = editingValue.trim()
+        if (idx in editable.indices && cleaned.isNotBlank()) {
+            editable[idx] = cleaned
+        }
+        editingIndex = null
+        editingValue = ""
+    }
+
     fun addNew() {
         val cleaned = newPresetInput.trim()
         if (cleaned.isNotBlank() && editable.none { it.equals(cleaned, ignoreCase = true) }) {
@@ -1090,6 +1100,7 @@ private fun CustomSearchPresetsDialog(
                                         if (index > 0) {
                                             IconButton(
                                                 onClick = {
+                                                    commitInlineEdit()
                                                     val tmp = editable[index - 1]
                                                     editable[index - 1] = editable[index]
                                                     editable[index] = tmp
@@ -1106,6 +1117,7 @@ private fun CustomSearchPresetsDialog(
                                         if (index < editable.lastIndex) {
                                             IconButton(
                                                 onClick = {
+                                                    commitInlineEdit()
                                                     val tmp = editable[index + 1]
                                                     editable[index + 1] = editable[index]
                                                     editable[index] = tmp
@@ -1133,7 +1145,10 @@ private fun CustomSearchPresetsDialog(
                                             )
                                         }
                                         IconButton(
-                                            onClick = { editable.removeAt(index) },
+                                            onClick = {
+                                                commitInlineEdit()
+                                                editable.removeAt(index)
+                                            },
                                             modifier = Modifier.size(30.dp),
                                         ) {
                                             Icon(
@@ -1158,7 +1173,10 @@ private fun CustomSearchPresetsDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(editable.toList()) },
+                onClick = {
+                    commitInlineEdit()
+                    onSave(editable.toList())
+                },
                 shape = MaterialTheme.shapes.small,
             ) {
                 Text("Сохранить")

@@ -1459,7 +1459,7 @@ pub async fn fetch_artist_profile(
             return Vec::new();
         };
         match post_ytmusic_innertube("browse", json!({ "browseId": pid }), proxy).await {
-            Ok(pl_raw) => parse_album_or_playlist_tracks_json(&pl_raw, &artist_name, "YouTube Music", None),
+            Ok(pl_raw) => parse_album_or_playlist_tracks_json(&pl_raw, &artist_name, "", None),
             Err(_) => Vec::new(),
         }
     };

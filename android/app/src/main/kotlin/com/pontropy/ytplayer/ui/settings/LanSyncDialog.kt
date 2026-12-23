@@ -92,14 +92,6 @@ fun LanSyncDialog(
     var serverState by remember { mutableStateOf(LanServerUiState()) }
     var serverStarting by remember { mutableStateOf(false) }
     var sendIncludeVideos by rememberSaveable { mutableStateOf(false) }
-    var selectedSendIds by remember {
-        mutableStateOf(
-            libraryRepository.entries.value
-                .filter { !it.isRemoteStream && it.isAudioOnly }
-                .map { it.id }
-                .toSet(),
-        )
-    }
 
     var addressInput by rememberSaveable { mutableStateOf("") }
     var pinInput by rememberSaveable { mutableStateOf("") }
@@ -129,7 +121,7 @@ fun LanSyncDialog(
             try {
                 serverState = srv.start(
                     scope = scope,
-                    selectedIds = selectedSendIds,
+                    selectedIds = null,
                     includeVideos = includeVideos,
                 ) { movedCount ->
                     scope.launch(kotlinx.coroutines.Dispatchers.Main) {
@@ -287,10 +279,6 @@ fun LanSyncDialog(
                                     checked = sendIncludeVideos,
                                     onCheckedChange = { include ->
                                         sendIncludeVideos = include
-                                        selectedSendIds = libraryRepository.entries.value
-                                            .filter { !it.isRemoteStream && (it.isAudioOnly || include) }
-                                            .map { it.id }
-                                            .toSet()
                                         restartSendServer(include)
                                     },
                                 )

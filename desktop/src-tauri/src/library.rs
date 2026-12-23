@@ -386,7 +386,41 @@ pub fn sanitize_folder_segment(raw: &str, fallback: &str) -> String {
     let truncated: String = compact.chars().take(80).collect();
     let trimmed = truncated.trim_matches(|c: char| c == '.' || c == ' ');
     if trimmed.is_empty() {
-        fallback.to_string()
+        return fallback.to_string();
+    }
+    let stem_upper = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let is_reserved_win = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved_win {
+        format!("{trimmed}_")
     } else {
         trimmed.to_string()
     }
@@ -398,9 +432,23 @@ pub fn smart_music_target_dir(music_root: &Path, artist: &str, album: &str) -> P
     music_root.join(artist_dir).join(album_dir)
 }
 
-fn find_unique_move_target(target_dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+fn move_target_is_free(audio_candidate: &Path, require_free_lrc: bool) -> bool {
+    if audio_candidate.exists() {
+        return false;
+    }
+    if require_free_lrc && lrc_sidecar_path(audio_candidate).exists() {
+        return false;
+    }
+    true
+}
+
+fn find_unique_move_target(
+    target_dir: &Path,
+    file_name: &std::ffi::OsStr,
+    require_free_lrc: bool,
+) -> PathBuf {
     let candidate = target_dir.join(file_name);
-    if !candidate.exists() {
+    if move_target_is_free(&candidate, require_free_lrc) {
         return candidate;
     }
     let stem = Path::new(file_name)
@@ -414,44 +462,128 @@ fn find_unique_move_target(target_dir: &Path, file_name: &std::ffi::OsStr) -> Pa
             _ => format!("{stem} ({idx})"),
         };
         let alt = target_dir.join(next_name);
-        if !alt.exists() {
+        if move_target_is_free(&alt, require_free_lrc) {
             return alt;
         }
     }
-    target_dir.join(format!("{stem}_{}", &uuid::Uuid::new_v4().to_string()[..6]))
+    loop {
+        let suffix = &uuid::Uuid::new_v4().to_string()[..6];
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}_{suffix}.{e}"),
+            _ => format!("{stem}_{suffix}"),
+        };
+        let alt = target_dir.join(next_name);
+        if move_target_is_free(&alt, require_free_lrc) {
+            return alt;
+        }
+    }
 }
 
-pub fn move_track_with_lrc(src: &Path, target_dir: &Path) -> Result<PathBuf, String> {
-    if !src.is_file() {
-        return Err("Исходный трек не найден".into());
+fn move_single_file(from: &Path, to: &Path) -> Result<(), String> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
     }
-    fs::create_dir_all(target_dir).map_err(|e| format!("Ошибка создания папки: {e}"))?;
+    if let Err(e) = fs::copy(from, to) {
+        let _ = fs::remove_file(to);
+        return Err(format!("не удалось скопировать файл ({e})"));
+    }
+    if let Err(e) = fs::remove_file(from) {
+        let _ = fs::remove_file(to);
+        return Err(format!("исходный файл занят и не может быть удалён ({e})"));
+    }
+    Ok(())
+}
+
+/// Moves an audio track and its sidecar `.lrc` atomically as a pair: selects a stem
+/// free for both files and rolls back the audio move if moving `.lrc` fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveTrackError {
+    pub message: String,
+    pub relocated_audio: Option<PathBuf>,
+}
+
+fn move_track_with_lrc_using_detailed<FA, FL>(
+    src: &Path,
+    target_dir: &Path,
+    mut move_audio: FA,
+    mut move_lrc: FL,
+) -> Result<PathBuf, MoveTrackError>
+where
+    FA: FnMut(&Path, &Path) -> Result<(), String>,
+    FL: FnMut(&Path, &Path) -> Result<(), String>,
+{
+    if !src.is_file() {
+        return Err(MoveTrackError {
+            message: "Исходный трек не найден".into(),
+            relocated_audio: None,
+        });
+    }
+    fs::create_dir_all(target_dir).map_err(|e| MoveTrackError {
+        message: format!("Ошибка создания папки: {e}"),
+        relocated_audio: None,
+    })?;
     let canon_src_parent = src.parent().and_then(|p| p.canonicalize().ok());
     let canon_target = target_dir.canonicalize().ok();
     if canon_src_parent.is_some() && canon_src_parent == canon_target {
         return Ok(src.to_path_buf());
     }
-    let fname = src
-        .file_name()
-        .ok_or_else(|| "Некорректное имя файла трека".to_string())?;
-    let dest = find_unique_move_target(target_dir, fname);
-    if fs::rename(src, &dest).is_err() {
-        fs::copy(src, &dest).map_err(|e| format!("Не удалось переместить трек: {e}"))?;
-        if let Err(e) = fs::remove_file(src) {
-            let _ = fs::remove_file(&dest);
-            return Err(format!("Исходный файл занят и не может быть перемещён: {e}"));
-        }
-    }
+    let fname = src.file_name().ok_or_else(|| MoveTrackError {
+        message: "Некорректное имя файла трека".to_string(),
+        relocated_audio: None,
+    })?;
     let src_lrc = lrc_sidecar_path(src);
-    if src_lrc.is_file() {
+    let has_lrc = src_lrc.is_file();
+    let dest = find_unique_move_target(target_dir, fname, has_lrc);
+    move_audio(src, &dest).map_err(|e| MoveTrackError {
+        message: format!("Не удалось переместить трек {}: {e}", src.display()),
+        relocated_audio: None,
+    })?;
+    if has_lrc {
         let dest_lrc = lrc_sidecar_path(&dest);
-        if !dest_lrc.exists() && fs::rename(&src_lrc, &dest_lrc).is_err() {
-            if fs::copy(&src_lrc, &dest_lrc).is_ok() && fs::remove_file(&src_lrc).is_err() {
-                let _ = fs::remove_file(&dest_lrc);
-            }
+        if let Err(lrc_err) = move_lrc(&src_lrc, &dest_lrc) {
+            return match move_audio(&dest, src) {
+                Ok(()) => Err(MoveTrackError {
+                    message: format!(
+                        "Не удалось переместить текст песни ({lrc_err}). Аудио возвращено в {}",
+                        src.display()
+                    ),
+                    relocated_audio: None,
+                }),
+                Err(rb_err) => Err(MoveTrackError {
+                    message: format!(
+                        "Не удалось переместить текст песни ({lrc_err}), и откат аудио не удался ({rb_err}). Аудио осталось в: {}; текст (.lrc) остался в: {}",
+                        dest.display(),
+                        src_lrc.display()
+                    ),
+                    relocated_audio: Some(dest),
+                }),
+            };
         }
     }
     Ok(dest)
+}
+
+#[cfg(test)]
+fn move_track_with_lrc_using<FA, FL>(
+    src: &Path,
+    target_dir: &Path,
+    move_audio: FA,
+    move_lrc: FL,
+) -> Result<PathBuf, String>
+where
+    FA: FnMut(&Path, &Path) -> Result<(), String>,
+    FL: FnMut(&Path, &Path) -> Result<(), String>,
+{
+    move_track_with_lrc_using_detailed(src, target_dir, move_audio, move_lrc)
+        .map_err(|e| e.message)
+}
+
+pub fn move_track_with_lrc_detailed(src: &Path, target_dir: &Path) -> Result<PathBuf, MoveTrackError> {
+    move_track_with_lrc_using_detailed(src, target_dir, move_single_file, move_single_file)
+}
+
+pub fn move_track_with_lrc(src: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    move_track_with_lrc_detailed(src, target_dir).map_err(|e| e.message)
 }
 
 pub fn apply_moved_path_map(
@@ -488,9 +620,10 @@ pub fn apply_moved_path_map(
     }
 }
 
-pub fn reorganize_music_library_mapped(
+/// Reorganizes the music library into Artist/Album folders, returning moved mappings and per-track errors.
+pub fn reorganize_music_library_with_errors(
     music_root: &Path,
-) -> Result<(usize, usize, HashMap<String, String>), String> {
+) -> (usize, usize, HashMap<String, String>, Vec<String>) {
     let mut files = Vec::new();
     collect_files_recursive(
         music_root,
@@ -500,6 +633,7 @@ pub fn reorganize_music_library_mapped(
     let mut moved = 0usize;
     let total = files.len();
     let mut moved_map = HashMap::new();
+    let mut errors = Vec::new();
 
     for path in files {
         let mut artist = String::new();
@@ -522,14 +656,35 @@ pub fn reorganize_music_library_mapped(
         }
         let target_dir = smart_music_target_dir(music_root, &artist, &album);
         let old_str = path.to_string_lossy().to_string();
-        if let Ok(new_path) = move_track_with_lrc(&path, &target_dir) {
-            if new_path != path {
-                moved += 1;
-                moved_map.insert(old_str, new_path.to_string_lossy().to_string());
+        match move_track_with_lrc_detailed(&path, &target_dir) {
+            Ok(new_path) => {
+                if new_path != path {
+                    moved += 1;
+                    moved_map.insert(old_str, new_path.to_string_lossy().to_string());
+                }
+            }
+            Err(e) => {
+                if let Some(reloc) = e.relocated_audio {
+                    if reloc != path {
+                        moved += 1;
+                        moved_map.insert(old_str, reloc.to_string_lossy().to_string());
+                    }
+                }
+                errors.push(e.message);
             }
         }
     }
 
+    (moved, total, moved_map, errors)
+}
+
+pub fn reorganize_music_library_mapped(
+    music_root: &Path,
+) -> Result<(usize, usize, HashMap<String, String>), String> {
+    let (moved, total, moved_map, errors) = reorganize_music_library_with_errors(music_root);
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
     Ok((moved, total, moved_map))
 }
 
@@ -694,6 +849,7 @@ mod tests {
             album: "".into(),
             section: "music".into(),
             quality: "audio_mp3".into(),
+            audio: "original".into(),
             file_path: old_str.clone(),
             file_size_bytes: 12,
             downloaded_epoch: 1,
@@ -759,5 +915,124 @@ mod tests {
         }];
         apply_moved_path_map(&map, &mut pls, &mut favs, &mut hist, &mut stats);
         assert_eq!(stats[0].key, "C:\\Music\\Artist\\song.mp3");
+    }
+
+    #[test]
+    fn move_track_with_lrc_avoids_lrc_only_collision_and_keeps_pair_suffix() {
+        let dir = std::env::temp_dir().join(format!("ytdl_lrc_coll_{}", uuid::Uuid::new_v4()));
+        let target_dir = dir.join("Artist").join("Album");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let src_mp3 = dir.join("Track.mp3");
+        let src_lrc = dir.join("Track.lrc");
+        fs::write(&src_mp3, b"new-audio-bytes").unwrap();
+        fs::write(&src_lrc, b"[00:01.00]New lyrics\n").unwrap();
+
+        // Target already has a foreign Track.lrc without Track.mp3
+        let foreign_lrc = target_dir.join("Track.lrc");
+        fs::write(&foreign_lrc, b"[00:00.00]Foreign lyrics\n").unwrap();
+
+        let moved = move_track_with_lrc(&src_mp3, &target_dir).expect("pair move must succeed with suffix");
+        let moved_lrc = lrc_sidecar_path(&moved);
+
+        assert_eq!(moved, target_dir.join("Track (2).mp3"));
+        assert_eq!(moved_lrc, target_dir.join("Track (2).lrc"));
+        assert!(moved.is_file());
+        assert!(moved_lrc.is_file());
+        assert!(!src_mp3.exists());
+        assert!(!src_lrc.exists());
+        // Foreign .lrc stays completely untouched
+        assert_eq!(fs::read_to_string(&foreign_lrc).unwrap(), "[00:00.00]Foreign lyrics\n");
+        assert_eq!(fs::read_to_string(&moved_lrc).unwrap(), "[00:01.00]New lyrics\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_track_with_lrc_rolls_back_audio_or_reports_both_paths_on_double_failure() {
+        let dir = std::env::temp_dir().join(format!("ytdl_lrc_rb_{}", uuid::Uuid::new_v4()));
+        let target_dir = dir.join("Target");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let src_mp3 = dir.join("Song.mp3");
+        let src_lrc = dir.join("Song.lrc");
+        fs::write(&src_mp3, b"audio-1").unwrap();
+        fs::write(&src_lrc, b"[00:01.00]Lyrics\n").unwrap();
+
+        // Case 1: LRC move fails, audio rollback succeeds -> audio returns to src_mp3
+        let err_rb_ok = move_track_with_lrc_using(
+            &src_mp3,
+            &target_dir,
+            move_single_file,
+            |_from, _to| Err("denied lrc".into()),
+        )
+        .expect_err("must fail when .lrc move fails");
+        assert!(err_rb_ok.contains("Аудио возвращено"), "err: {err_rb_ok}");
+        assert!(src_mp3.is_file(), "audio must be rolled back to source");
+        assert!(src_lrc.is_file(), ".lrc must still exist at source");
+        assert!(!target_dir.join("Song.mp3").exists());
+
+        // Case 2: LRC move fails AND rollback also fails -> error reports where BOTH files remained
+        let mut audio_attempts = 0usize;
+        let err_double = move_track_with_lrc_using(
+            &src_mp3,
+            &target_dir,
+            |from, to| {
+                audio_attempts += 1;
+                if audio_attempts == 1 {
+                    move_single_file(from, to)
+                } else {
+                    Err("rollback locked".into())
+                }
+            },
+            |_from, _to| Err("denied lrc".into()),
+        )
+        .expect_err("must fail when both .lrc move and rollback fail");
+        let expected_dest = target_dir.join("Song.mp3");
+        assert!(err_double.contains(&expected_dest.to_string_lossy().to_string()), "err: {err_double}");
+        assert!(err_double.contains(&src_lrc.to_string_lossy().to_string()), "err: {err_double}");
+        assert!(expected_dest.is_file());
+        assert!(src_lrc.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_folder_segment_escapes_windows_reserved_device_names() {
+        assert_eq!(sanitize_folder_segment("CON", "fallback"), "CON_");
+        assert_eq!(sanitize_folder_segment("aux", "fallback"), "aux_");
+        assert_eq!(sanitize_folder_segment("NUL.txt", "fallback"), "NUL.txt_");
+        assert_eq!(sanitize_folder_segment("COM1", "fallback"), "COM1_");
+        assert_eq!(sanitize_folder_segment("LPT9", "fallback"), "LPT9_");
+        assert_eq!(sanitize_folder_segment("Artist", "fallback"), "Artist");
+    }
+
+    #[test]
+    fn move_track_with_lrc_detailed_preserves_relocated_audio_on_double_failure() {
+        let dir = std::env::temp_dir().join(format!("yt_lrc_detail_{}", uuid::Uuid::new_v4()));
+        let target_dir = dir.join("Target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let src_mp3 = dir.join("Track.mp3");
+        let src_lrc = dir.join("Track.lrc");
+        fs::write(&src_mp3, b"mp3-bytes").unwrap();
+        fs::write(&src_lrc, b"[00:01.00]Line\n").unwrap();
+
+        let mut attempts = 0usize;
+        let err = move_track_with_lrc_using_detailed(
+            &src_mp3,
+            &target_dir,
+            |from, to| {
+                attempts += 1;
+                if attempts == 1 {
+                    move_single_file(from, to)
+                } else {
+                    Err("rollback denied".into())
+                }
+            },
+            |_from, _to| Err("lrc denied".into()),
+        )
+        .expect_err("expected MoveTrackError");
+        assert_eq!(err.relocated_audio, Some(target_dir.join("Track.mp3")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

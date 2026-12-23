@@ -512,6 +512,10 @@ pub async fn fetch_metadata(
     cookies_browser: &str,
     cookies_file: Option<&str>,
 ) -> Result<VideoMetadata, String> {
+    let trimmed_url = url.trim();
+    if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://")) {
+        return Err("Некорректная ссылка.".into());
+    }
     let bin = find_ytdlp_bin();
     let mut args = vec![
         "-J".to_string(),
@@ -520,7 +524,8 @@ pub async fn fetch_metadata(
         "--no-check-certificates".to_string(),
     ];
     append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
-    args.push(url.to_string());
+    args.push("--".to_string());
+    args.push(trimmed_url.to_string());
 
     let mut cmd = tokio::process::Command::new(&bin);
     configure_hidden_tokio_command(&mut cmd);
@@ -547,6 +552,10 @@ pub async fn fetch_playlist_entries(
     cookies_browser: &str,
     cookies_file: Option<&str>,
 ) -> Result<Vec<PlaylistEntry>, String> {
+    let trimmed_url = url.trim();
+    if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://")) {
+        return Err("Некорректная ссылка плейлиста.".into());
+    }
     let bin = find_ytdlp_bin();
     let mut args = vec![
         "--flat-playlist".to_string(),
@@ -555,7 +564,8 @@ pub async fn fetch_playlist_entries(
         "--no-check-certificates".to_string(),
     ];
     append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
-    args.push(url.to_string());
+    args.push("--".to_string());
+    args.push(trimmed_url.to_string());
 
     let mut cmd = tokio::process::Command::new(&bin);
     configure_hidden_tokio_command(&mut cmd);
@@ -1222,7 +1232,7 @@ pub async fn run_download_task<F>(
     }
     drop(tx);
 
-    let mut final_stage_file: Option<PathBuf> = None;
+    let mut final_stage_files: Vec<PathBuf> = Vec::new();
     let mut err_lines = Vec::new();
     let mut max_pct: f32 = 0.0;
 
@@ -1299,7 +1309,10 @@ pub async fn run_download_task<F>(
                         if let Some(fpath) = line.strip_prefix(FILE_PREFIX) {
                             let trimmed = fpath.trim();
                             if !trimmed.is_empty() {
-                                final_stage_file = Some(PathBuf::from(trimmed));
+                                let pb = PathBuf::from(trimmed);
+                                if !final_stage_files.contains(&pb) {
+                                    final_stage_files.push(pb);
+                                }
                             }
                             continue;
                         }
@@ -1382,7 +1395,7 @@ pub async fn run_download_task<F>(
         .collect();
     stage_media_files.sort();
     let files_to_move = pick_stage_files_to_move(
-        final_stage_file.clone(),
+        final_stage_files,
         stage_media_files,
         has_split_chapters,
     );
@@ -1390,14 +1403,90 @@ pub async fn run_download_task<F>(
     let mut subs_fetched = false;
     for src_main in files_to_move {
         if src_main.is_file() {
-            let mut dest = find_unique_target(&target_dir, &src_main);
+            if is_audio_quality(&item.quality) {
+                if let Some(ref overrides) = item.metadata_overrides {
+                    let _ = apply_audio_tags_and_cover(&src_main, overrides, &proxy_setting).await;
+                }
+                let (mut l_title, mut l_artist, mut l_album, mut l_dur) = (
+                    item.title.clone().unwrap_or_default(),
+                    item.metadata_overrides
+                        .as_ref()
+                        .and_then(|o| o.artist.clone())
+                        .or_else(|| item.artist.clone())
+                        .unwrap_or_default(),
+                    item.metadata_overrides
+                        .as_ref()
+                        .and_then(|o| o.album.clone())
+                        .unwrap_or_default(),
+                    0u64,
+                );
+                if let Ok(probe) = Probe::open(&src_main) {
+                    if let Ok(tagged) = probe.read() {
+                        l_dur = tagged.properties().duration().as_secs();
+                        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                            if let Some(t) = tag.title().filter(|s| !s.trim().is_empty()) {
+                                l_title = t.trim().to_string();
+                            }
+                            if let Some(a) = tag.artist().filter(|s| !s.trim().is_empty()) {
+                                l_artist = a.trim().to_string();
+                            }
+                            if let Some(al) = tag.album().filter(|s| !s.trim().is_empty()) {
+                                l_album = al.trim().to_string();
+                            }
+                        }
+                    }
+                }
+                if item.auto_fetch_lyrics
+                    && !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed)
+                    && !lrc_sidecar_path(&src_main).is_file()
+                    && !l_title.trim().is_empty()
+                {
+                    emit(DownloadProgressEvent::Progress {
+                        percent: Some(99.0),
+                        speed: String::new(),
+                        eta: String::new(),
+                        stage_label: "Текст песни (.lrc)...".into(),
+                    });
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(6),
+                        resolve_lyrics_for_track(
+                            &l_title,
+                            &l_artist,
+                            &l_album,
+                            l_dur,
+                            Some(&src_main),
+                            true,
+                            false,
+                            &proxy_setting,
+                        ),
+                    )
+                    .await;
+                }
+                let final_dir = if item.smart_folders {
+                    crate::library::smart_music_target_dir(&target_dir, &l_artist, &l_album)
+                } else {
+                    target_dir.clone()
+                };
+                match crate::library::move_track_with_lrc(&src_main, &final_dir) {
+                    Ok(dest) => {
+                        if moved_main.is_none() {
+                            moved_main = Some(dest);
+                        }
+                    }
+                    Err(e) => emit(DownloadProgressEvent::Log {
+                        text: format!("Не удалось перенести аудио с текстом: {e}"),
+                        level: "warn".into(),
+                    }),
+                }
+                continue;
+            }
+            let dest = find_unique_target(&target_dir, &src_main);
             if fs::rename(&src_main, &dest).or_else(|_| fs::copy(&src_main, &dest).map(|_| ())).is_ok() {
                 let src_stem = src_main.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 if let Some(dest_stem) = dest.file_stem().and_then(|s| s.to_str()) {
                     let _ = move_srt_files_from_stage(&stage_dir, src_stem, &target_dir, dest_stem);
                     if !subs_fetched
                         && item.download_subtitles
-                        && !is_audio_quality(&item.quality)
                         && !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed)
                     {
                         subs_fetched = true;
@@ -1423,92 +1512,6 @@ pub async fn run_download_task<F>(
                             &mut emit,
                         )
                         .await;
-                    }
-                }
-                if is_audio_quality(&item.quality) {
-                    if let Some(ref overrides) = item.metadata_overrides {
-                        let _ = apply_audio_tags_and_cover(&dest, overrides, &proxy_setting).await;
-                    }
-                    if item.auto_fetch_lyrics
-                        && !is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed)
-                        && !lrc_sidecar_path(&dest).is_file()
-                    {
-                        emit(DownloadProgressEvent::Progress {
-                            percent: Some(99.0),
-                            speed: String::new(),
-                            eta: String::new(),
-                            stage_label: "Текст песни (.lrc)...".into(),
-                        });
-                        let (mut l_title, mut l_artist, mut l_album, mut l_dur) = (
-                            item.title.clone().unwrap_or_default(),
-                            item.artist.clone().unwrap_or_default(),
-                            item.metadata_overrides
-                                .as_ref()
-                                .and_then(|o| o.album.clone())
-                                .unwrap_or_default(),
-                            0u64,
-                        );
-                        if let Ok(probe) = Probe::open(&dest) {
-                            if let Ok(tagged) = probe.read() {
-                                l_dur = tagged.properties().duration().as_secs();
-                                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                                    if let Some(t) = tag.title().filter(|s| !s.trim().is_empty()) {
-                                        l_title = t.trim().to_string();
-                                    }
-                                    if let Some(a) = tag.artist().filter(|s| !s.trim().is_empty()) {
-                                        l_artist = a.trim().to_string();
-                                    }
-                                    if let Some(al) = tag.album().filter(|s| !s.trim().is_empty()) {
-                                        l_album = al.trim().to_string();
-                                    }
-                                }
-                            }
-                        }
-                        if !l_title.trim().is_empty() {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(6),
-                                resolve_lyrics_for_track(
-                                    &l_title,
-                                    &l_artist,
-                                    &l_album,
-                                    l_dur,
-                                    Some(&dest),
-                                    true,
-                                    false,
-                                    &proxy_setting,
-                                ),
-                            )
-                            .await;
-                        }
-                    }
-                }
-                if is_audio_quality(&item.quality) && item.smart_folders {
-                    let mut sf_artist = item
-                        .metadata_overrides
-                        .as_ref()
-                        .and_then(|o| o.artist.clone())
-                        .or_else(|| item.artist.clone())
-                        .unwrap_or_default();
-                    let mut sf_album = item
-                        .metadata_overrides
-                        .as_ref()
-                        .and_then(|o| o.album.clone())
-                        .unwrap_or_default();
-                    if let Ok(probe) = Probe::open(&dest) {
-                        if let Ok(tagged) = probe.read() {
-                            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                                if let Some(a) = tag.artist().filter(|s| !s.trim().is_empty()) {
-                                    sf_artist = a.trim().to_string();
-                                }
-                                if let Some(al) = tag.album().filter(|s| !s.trim().is_empty()) {
-                                    sf_album = al.trim().to_string();
-                                }
-                            }
-                        }
-                    }
-                    let smart_dir = crate::library::smart_music_target_dir(&target_dir, &sf_artist, &sf_album);
-                    if let Ok(relocated) = crate::library::move_track_with_lrc(&dest, &smart_dir) {
-                        dest = relocated;
                     }
                 }
                 if moved_main.is_none() {
@@ -1537,17 +1540,23 @@ pub async fn run_download_task<F>(
 }
 
 fn pick_stage_files_to_move(
-    final_stage_file: Option<PathBuf>,
+    final_stage_files: Vec<PathBuf>,
     stage_media_files: Vec<PathBuf>,
     has_split_chapters: bool,
 ) -> Vec<PathBuf> {
     if has_split_chapters && stage_media_files.len() > 1 {
         return stage_media_files;
     }
-    let chosen_stage_main = final_stage_file
-        .filter(|p| p.is_file())
-        .or_else(|| stage_media_files.into_iter().next());
-    chosen_stage_main.into_iter().collect()
+    let mut existing: Vec<PathBuf> = Vec::new();
+    for p in final_stage_files {
+        if p.is_file() && !existing.contains(&p) {
+            existing.push(p);
+        }
+    }
+    if !existing.is_empty() {
+        return existing;
+    }
+    stage_media_files
 }
 
 #[cfg(test)]
@@ -1750,7 +1759,7 @@ mod tests {
         let ghost_mojibake = base.join("\u{FFFD}_missing.mp4");
 
         let single = pick_stage_files_to_move(
-            Some(ghost_mojibake),
+            vec![ghost_mojibake],
             vec![real_file.clone()],
             false,
         );
@@ -1761,11 +1770,18 @@ mod tests {
         fs::write(&ch1, b"1").unwrap();
         fs::write(&ch2, b"2").unwrap();
         let multi = pick_stage_files_to_move(
-            Some(ch1.clone()),
+            vec![ch1.clone()],
             vec![ch1.clone(), ch2.clone()],
             true,
         );
-        assert_eq!(multi, vec![ch1, ch2]);
+        assert_eq!(multi, vec![ch1.clone(), ch2.clone()]);
+
+        let playlist_multi = pick_stage_files_to_move(
+            vec![ch1.clone(), ch2.clone(), ch1.clone()],
+            vec![ch1.clone(), ch2.clone()],
+            false,
+        );
+        assert_eq!(playlist_multi, vec![ch1, ch2]);
         let _ = fs::remove_dir_all(&base);
     }
 }

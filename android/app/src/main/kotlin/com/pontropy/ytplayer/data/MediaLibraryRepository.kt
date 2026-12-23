@@ -18,7 +18,194 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 import java.util.UUID
+
+enum class PublicExportState {
+    INTERNAL_ONLY,
+    EXPORTED,
+    FAILED,
+}
+
+data class PublicExportResult(
+    val state: PublicExportState,
+    val errorMessage: String? = null,
+    val destinationLabel: String? = null,
+)
+
+data class ImportedMediaResult(
+    val entry: MediaEntry,
+    val exportResult: PublicExportResult,
+)
+
+interface PublicFileExporter {
+    fun exportToSafFolder(file: File, ext: String, treeUriString: String): PublicExportResult
+    fun exportToMediaStore(file: File, ext: String, isAudio: Boolean): PublicExportResult
+}
+
+internal fun copyVerifiedBytes(source: File, out: OutputStream, expectedBytes: Long): Long {
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+    var total = 0L
+    source.inputStream().use { input ->
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read > 0) {
+                out.write(buffer, 0, read)
+                total += read
+            }
+        }
+    }
+    out.flush()
+    if (expectedBytes > 0L && total != expectedBytes) {
+        throw IOException("Неполная запись при экспорте: $total из $expectedBytes байт")
+    }
+    return total
+}
+
+internal fun friendlyExportErrorMessage(err: Throwable, hasPersistedWrite: Boolean? = null): String {
+    if (hasPersistedWrite == false || err is SecurityException) {
+        return "Доступ к выбранной папке отозван — выберите папку заново или повторите экспорт"
+    }
+    val low = err.message.orEmpty().lowercase(java.util.Locale.ROOT)
+    return when {
+        "permission" in low || "security" in low ->
+            "Доступ к выбранной папке отозван — выберите папку заново"
+        "enospc" in low || "no space" in low ->
+            "Недостаточно свободного места для экспорта"
+        "неполная запись" in low || "incomplete" in low ->
+            err.message.orEmpty()
+        else -> err.message?.takeIf { it.isNotBlank() } ?: "Не удалось записать файл при экспорте"
+    }
+}
+
+private class AndroidPublicFileExporter(private val context: Context?) : PublicFileExporter {
+
+    private fun deleteSafOrphan(uri: Uri) {
+        val ctx = context ?: return
+        runCatching {
+            if (!DocumentsContract.deleteDocument(ctx.contentResolver, uri)) {
+                ctx.contentResolver.delete(uri, null, null)
+            }
+        }.onFailure {
+            runCatching { ctx.contentResolver.delete(uri, null, null) }
+        }
+    }
+
+    override fun exportToSafFolder(file: File, ext: String, treeUriString: String): PublicExportResult {
+        val ctx = context ?: return PublicExportResult(
+            state = PublicExportState.FAILED,
+            errorMessage = "Контекст недоступен для экспорта SAF",
+        )
+        var newDocUri: Uri? = null
+        var hasTreeWrite: Boolean? = null
+        return try {
+            val expectedBytes = file.length()
+            val treeUri = Uri.parse(treeUriString)
+            if (treeUri.scheme.equals("content", ignoreCase = true)) {
+                hasTreeWrite = ctx.contentResolver.persistedUriPermissions.any { perm ->
+                    perm.uri == treeUri && perm.isWritePermission
+                }
+                if (hasTreeWrite == false) {
+                    return PublicExportResult(
+                        state = PublicExportState.FAILED,
+                        errorMessage = "Доступ к выбранной папке отозван — выберите папку заново",
+                    )
+                }
+            }
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            val createdUri = DocumentsContract.createDocument(
+                ctx.contentResolver,
+                parentDocUri,
+                MediaLibraryRepository.mimeTypeForExtension(ext),
+                file.name,
+            ) ?: return PublicExportResult(
+                state = PublicExportState.FAILED,
+                errorMessage = "Не удалось создать файл в выбранной папке",
+            )
+            newDocUri = createdUri
+            val stream = runCatching { ctx.contentResolver.openOutputStream(createdUri, "wt") }.getOrNull()
+                ?: ctx.contentResolver.openOutputStream(createdUri)
+                ?: throw IOException("Не удалось открыть поток записи для выбранной папки")
+            stream.use { out ->
+                copyVerifiedBytes(file, out, expectedBytes)
+            }
+            PublicExportResult(
+                state = PublicExportState.EXPORTED,
+                destinationLabel = "Выбранная папка",
+            )
+        } catch (t: Throwable) {
+            newDocUri?.let { orphan -> deleteSafOrphan(orphan) }
+            PublicExportResult(
+                state = PublicExportState.FAILED,
+                errorMessage = friendlyExportErrorMessage(t, hasTreeWrite),
+            )
+        }
+    }
+
+    override fun exportToMediaStore(file: File, ext: String, isAudio: Boolean): PublicExportResult {
+        val ctx = context ?: return PublicExportResult(
+            state = PublicExportState.FAILED,
+            errorMessage = "Контекст недоступен для экспорта MediaStore",
+        )
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return PublicExportResult(
+                state = PublicExportState.INTERNAL_ONLY,
+                destinationLabel = "Внутренняя медиатека",
+            )
+        }
+        val expectedBytes = file.length()
+        val mimeType = MediaLibraryRepository.mimeTypeForExtension(ext)
+        val collection = if (isAudio) {
+            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        }
+        val relativeDir = if (isAudio) {
+            "${Environment.DIRECTORY_MUSIC}/YT Downloader"
+        } else {
+            "${Environment.DIRECTORY_MOVIES}/YT Downloader"
+        }
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+
+        var itemUri: Uri? = null
+        return try {
+            val resolver = ctx.contentResolver
+            itemUri = resolver.insert(collection, values)
+                ?: return PublicExportResult(
+                    state = PublicExportState.FAILED,
+                    errorMessage = "Не удалось создать файл в публичной папке",
+                )
+            val targetUri = itemUri
+            resolver.openOutputStream(targetUri)?.use { out ->
+                copyVerifiedBytes(file, out, expectedBytes)
+            } ?: throw IOException("Поток записи MediaStore недоступен")
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(targetUri, values, null, null)
+            PublicExportResult(
+                state = PublicExportState.EXPORTED,
+                destinationLabel = relativeDir,
+            )
+        } catch (t: Throwable) {
+            itemUri?.let { orphan ->
+                runCatching { ctx.contentResolver.delete(orphan, null, null) }
+            }
+            PublicExportResult(
+                state = PublicExportState.FAILED,
+                errorMessage = friendlyExportErrorMessage(t),
+            )
+        }
+    }
+}
 
 @Serializable
 data class MediaEntry(
@@ -67,7 +254,17 @@ data class UserPlaylist(
     val createdAtMillis: Long,
 )
 
-class MediaLibraryRepository(private val context: Context) {
+class MediaLibraryRepository(
+    private val context: Context?,
+    storageDirOverride: File? = null,
+    publicExporterOverride: PublicFileExporter? = null,
+) {
+    constructor(context: Context) : this(context, null, null)
+    constructor(storageDir: File, publicExporter: PublicFileExporter) : this(null, storageDir, publicExporter)
+
+    private val rootDir: File = storageDirOverride ?: requireNotNull(context).filesDir
+    private val publicExporter: PublicFileExporter =
+        publicExporterOverride ?: AndroidPublicFileExporter(context)
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -77,11 +274,11 @@ class MediaLibraryRepository(private val context: Context) {
     private val mutex = Mutex()
     private val fileOpMutex = Mutex()
 
-    val mediaDir: File = File(context.filesDir, "media").apply { mkdirs() }
-    val coversDir: File = File(context.filesDir, "covers").apply { mkdirs() }
+    val mediaDir: File = File(rootDir, "media").apply { mkdirs() }
+    val coversDir: File = File(rootDir, "covers").apply { mkdirs() }
     private val subsDir: File = File(mediaDir, "subs").apply { mkdirs() }
-    private val indexFile: File = File(context.filesDir, "library.json")
-    private val playlistsFile: File = File(context.filesDir, "playlists.json")
+    private val indexFile: File = File(rootDir, "library.json")
+    private val playlistsFile: File = File(rootDir, "playlists.json")
 
     private val _entries = MutableStateFlow<List<MediaEntry>>(emptyList())
     val entries: StateFlow<List<MediaEntry>> = _entries.asStateFlow()
@@ -155,9 +352,10 @@ class MediaLibraryRepository(private val context: Context) {
     }
 
     fun persistCoverUri(uri: Uri, key: String): File? {
+        val ctx = context ?: return null
         coversDir.mkdirs()
         val safeKey = key.replace(Regex("""[^A-Za-z0-9_-]"""), "_").take(64).ifBlank { "cover_${System.currentTimeMillis()}" }
-        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase(java.util.Locale.ROOT)
+        val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase(java.util.Locale.ROOT)
         val ext = when {
             "png" in mime -> "png"
             "webp" in mime -> "webp"
@@ -165,7 +363,7 @@ class MediaLibraryRepository(private val context: Context) {
         }
         val dest = File(coversDir, "${safeKey}_${System.currentTimeMillis()}.$ext")
         return runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
                 dest.outputStream().use { out -> input.copyTo(out) }
             }
             if (dest.isFile && dest.length() > 256L) dest else {
@@ -227,7 +425,49 @@ class MediaLibraryRepository(private val context: Context) {
         genre: String = "",
         year: String = "",
         trackNumber: String = "",
-    ): MediaEntry = withContext(Dispatchers.IO) {
+    ): MediaEntry = importDownloadedFileWithExportStatus(
+        stagedFile = stagedFile,
+        subtitleFile = subtitleFile,
+        lyricsFile = lyricsFile,
+        title = title,
+        artist = artist,
+        album = album,
+        sourcePlatform = sourcePlatform,
+        sourceUrl = sourceUrl,
+        thumbnailUrl = thumbnailUrl,
+        durationSeconds = durationSeconds,
+        preset = preset,
+        audioCode = audioCode,
+        exportPublic = exportPublic,
+        customTreeUri = customTreeUri,
+        formatSuffix = formatSuffix,
+        smartFolders = smartFolders,
+        genre = genre,
+        year = year,
+        trackNumber = trackNumber,
+    ).entry
+
+    suspend fun importDownloadedFileWithExportStatus(
+        stagedFile: File,
+        subtitleFile: File? = null,
+        lyricsFile: File? = null,
+        title: String,
+        artist: String,
+        album: String = "",
+        sourcePlatform: String = "youtube",
+        sourceUrl: String,
+        thumbnailUrl: String?,
+        durationSeconds: Int,
+        preset: QualityPreset,
+        audioCode: String,
+        exportPublic: Boolean,
+        customTreeUri: String? = null,
+        formatSuffix: String? = null,
+        smartFolders: Boolean = false,
+        genre: String = "",
+        year: String = "",
+        trackNumber: String = "",
+    ): ImportedMediaResult = withContext(Dispatchers.IO) {
         val (entry, targetFile, ext, isAudioTarget) = mutex.withLock {
             mediaDir.mkdirs()
             subsDir.mkdirs()
@@ -328,16 +568,73 @@ class MediaLibraryRepository(private val context: Context) {
             QuadExport(created, destFile, resolvedExt, isAudioEntry)
         }
 
-        // Export to user SAF folder or public MediaStore outside the repository mutex.
-        val exportedCustom = if (!customTreeUri.isNullOrBlank()) {
-            exportToSafFolder(targetFile, ext, customTreeUri)
-        } else {
-            false
+        // Export outside the repository mutex. Never mask custom SAF folder failure with MediaStore.
+        val exportResult = exportEntryFile(
+            file = targetFile,
+            ext = ext,
+            isAudio = isAudioTarget,
+            exportPublic = exportPublic,
+            customTreeUri = customTreeUri,
+        )
+        ImportedMediaResult(entry = entry, exportResult = exportResult)
+    }
+
+    suspend fun retryExportEntry(
+        entry: MediaEntry,
+        exportPublic: Boolean,
+        customTreeUri: String? = null,
+    ): PublicExportResult {
+        val file = File(entry.filePath)
+        val ext = file.extension.lowercase(java.util.Locale.ROOT).ifBlank {
+            if (entry.isAudioOnly) "mp3" else "mp4"
         }
-        if (!exportedCustom && exportPublic) {
-            exportToMediaStore(targetFile, ext, isAudioTarget)
+        return exportEntryFile(
+            file = file,
+            ext = ext,
+            isAudio = entry.isAudioOnly,
+            exportPublic = exportPublic,
+            customTreeUri = customTreeUri,
+            requireExplicitTarget = true,
+        )
+    }
+
+    private suspend fun exportEntryFile(
+        file: File,
+        ext: String,
+        isAudio: Boolean,
+        exportPublic: Boolean,
+        customTreeUri: String?,
+        requireExplicitTarget: Boolean = false,
+    ): PublicExportResult = withContext(Dispatchers.IO) {
+        if (!file.isFile || file.length() <= 0L) {
+            return@withContext PublicExportResult(
+                state = PublicExportState.FAILED,
+                errorMessage = "Внутренний файл медиатеки не найден",
+            )
         }
-        entry
+        if (!customTreeUri.isNullOrBlank()) {
+            return@withContext publicExporter.exportToSafFolder(file, ext, customTreeUri)
+        }
+        if (exportPublic) {
+            val res = publicExporter.exportToMediaStore(file, ext, isAudio)
+            if (requireExplicitTarget && res.state == PublicExportState.INTERNAL_ONLY) {
+                return@withContext PublicExportResult(
+                    state = PublicExportState.FAILED,
+                    errorMessage = "На Android 8–9 выберите папку для сохранения в Настройках",
+                )
+            }
+            return@withContext res
+        }
+        if (requireExplicitTarget) {
+            return@withContext PublicExportResult(
+                state = PublicExportState.FAILED,
+                errorMessage = "Выберите папку или включите экспорт в Галерею / Музыку в Настройках",
+            )
+        }
+        PublicExportResult(
+            state = PublicExportState.INTERNAL_ONLY,
+            destinationLabel = "Внутренняя медиатека",
+        )
     }
 
     private data class QuadExport(
@@ -388,19 +685,21 @@ class MediaLibraryRepository(private val context: Context) {
                 next
             }
             if (updatedEntry.isAudioOnly) {
-                val retagged = AudioTagger.retagAudioFile(
-                    context = context,
-                    audioFile = File(updatedEntry.filePath),
-                    title = updatedEntry.title,
-                    artist = updatedEntry.artist,
-                    album = updatedEntry.album,
-                    coverUrl = nextThumb ?: updatedEntry.thumbnailUrl,
-                    genre = updatedEntry.genre,
-                    year = updatedEntry.year,
-                    trackNumber = updatedEntry.trackNumber,
-                    coverLocalPath = persistedCoverFile?.absolutePath,
-                    clearEmptyOptional = true,
-                )
+                val retagged = context?.let { ctx ->
+                    AudioTagger.retagAudioFile(
+                        context = ctx,
+                        audioFile = File(updatedEntry.filePath),
+                        title = updatedEntry.title,
+                        artist = updatedEntry.artist,
+                        album = updatedEntry.album,
+                        coverUrl = nextThumb ?: updatedEntry.thumbnailUrl,
+                        genre = updatedEntry.genre,
+                        year = updatedEntry.year,
+                        trackNumber = updatedEntry.trackNumber,
+                        coverLocalPath = persistedCoverFile?.absolutePath,
+                        clearEmptyOptional = true,
+                    )
+                } ?: false
                 if (retagged) {
                     val newSize = File(updatedEntry.filePath).length()
                     if (newSize > 0L) {
@@ -440,18 +739,20 @@ class MediaLibraryRepository(private val context: Context) {
                 existing.copy(thumbnailUrl = thumbUri)
             }
             if (retagAudio && target.isAudioOnly) {
-                val retagged = AudioTagger.retagAudioFile(
-                    context = context,
-                    audioFile = File(target.filePath),
-                    title = target.title,
-                    artist = target.artist,
-                    album = target.album,
-                    coverUrl = thumbUri,
-                    genre = target.genre,
-                    year = target.year,
-                    trackNumber = target.trackNumber,
-                    coverLocalPath = persisted.absolutePath,
-                )
+                val retagged = context?.let { ctx ->
+                    AudioTagger.retagAudioFile(
+                        context = ctx,
+                        audioFile = File(target.filePath),
+                        title = target.title,
+                        artist = target.artist,
+                        album = target.album,
+                        coverUrl = thumbUri,
+                        genre = target.genre,
+                        year = target.year,
+                        trackNumber = target.trackNumber,
+                        coverLocalPath = persisted.absolutePath,
+                    )
+                } ?: false
                 if (retagged) {
                     val newSize = File(target.filePath).length()
                     if (newSize > 0L) {
@@ -737,79 +1038,13 @@ class MediaLibraryRepository(private val context: Context) {
     }
 
     fun getShareUri(entry: MediaEntry): Uri {
+        val ctx = requireNotNull(context) { "Context is required to build share FileProvider Uri" }
         return FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
+            ctx,
+            "${ctx.packageName}.fileprovider",
             File(entry.filePath),
         )
     }
 
     private fun mimeTypeFor(ext: String): String = mimeTypeForExtension(ext)
-
-    private fun exportToSafFolder(file: File, ext: String, treeUriString: String): Boolean {
-        var newDocUri: Uri? = null
-        return try {
-            val treeUri = Uri.parse(treeUriString)
-            val docId = DocumentsContract.getTreeDocumentId(treeUri)
-            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-            val createdUri = DocumentsContract.createDocument(
-                context.contentResolver,
-                parentDocUri,
-                mimeTypeFor(ext),
-                file.name,
-            ) ?: return false
-            newDocUri = createdUri
-            context.contentResolver.openOutputStream(createdUri)?.use { out ->
-                file.inputStream().use { input -> input.copyTo(out) }
-            } ?: error("SAF output stream is null")
-            true
-        } catch (_: Exception) {
-            newDocUri?.let { orphan ->
-                runCatching { DocumentsContract.deleteDocument(context.contentResolver, orphan) }
-            }
-            false
-        }
-    }
-
-    private fun exportToMediaStore(file: File, ext: String, isAudio: Boolean) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        val mimeType = mimeTypeFor(ext)
-        val collection = if (isAudio) {
-            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        } else {
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        }
-        val relativeDir = if (isAudio) {
-            "${Environment.DIRECTORY_MUSIC}/YT Downloader"
-        } else {
-            "${Environment.DIRECTORY_MOVIES}/YT Downloader"
-        }
-
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-
-        var itemUri: Uri? = null
-        try {
-            val resolver = context.contentResolver
-            itemUri = resolver.insert(collection, values) ?: return
-            val targetUri = itemUri
-            resolver.openOutputStream(targetUri)?.use { out ->
-                file.inputStream().use { input ->
-                    input.copyTo(out)
-                }
-            } ?: error("MediaStore output stream is null")
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(targetUri, values, null, null)
-        } catch (_: Exception) {
-            // Remove orphan IS_PENDING=1 MediaStore row on failure.
-            itemUri?.let { orphan ->
-                runCatching { context.contentResolver.delete(orphan, null, null) }
-            }
-        }
-    }
 }

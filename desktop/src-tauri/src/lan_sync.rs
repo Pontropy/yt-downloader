@@ -374,7 +374,24 @@ impl LanSyncManager {
                                     let _ = handle_lan_connection(mgr2, stream, addr.ip().to_string()).await;
                                 });
                             }
-                            Err(_) => break,
+                            Err(e) => {
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::ConnectionAborted
+                                        | std::io::ErrorKind::Interrupted
+                                        | std::io::ErrorKind::WouldBlock
+                                ) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    continue;
+                                }
+                                if mgr.generation.load(Ordering::SeqCst) == start_gen {
+                                    if let Ok(mut g) = mgr.session.write() {
+                                        *g = None;
+                                    }
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -745,6 +762,8 @@ pub struct PhonePullResult {
     pub host_name: String,
     pub total_remote_tracks: usize,
     pub downloaded_tracks: usize,
+    #[serde(default)]
+    pub downloaded_videos: usize,
     pub skipped_existing: usize,
     pub lyrics_downloaded: usize,
     #[serde(default)]
@@ -1016,16 +1035,47 @@ pub async fn pull_tracks_from_phone_lan(
     smart_folders: bool,
     existing_filenames: &HashSet<String>,
 ) -> Result<PhonePullResult, String> {
+    let empty_videos = HashSet::new();
     pull_tracks_from_phone_lan_selective(
         base_url,
         token,
         manifest,
         music_dir,
+        music_dir,
         smart_folders,
         existing_filenames,
+        &empty_videos,
         None,
     )
     .await
+}
+
+fn find_unique_lan_dest(
+    target_folder: &std::path::Path,
+    safe_name: &str,
+    artist: &str,
+    ext: &str,
+) -> (String, std::path::PathBuf) {
+    let clean_artist = artist.trim();
+    if !clean_artist.is_empty() {
+        let safe_artist = sanitize_folder_segment(clean_artist, "");
+        if !safe_artist.is_empty() {
+            let cand_name = format!("{safe_artist} - {safe_name}.{ext}");
+            let cand_path = target_folder.join(&cand_name);
+            if !cand_path.exists() {
+                return (cand_name, cand_path);
+            }
+        }
+    }
+    let mut n = 2usize;
+    loop {
+        let cand_name = format!("{safe_name} ({n}).{ext}");
+        let cand_path = target_folder.join(&cand_name);
+        if !cand_path.exists() {
+            return (cand_name, cand_path);
+        }
+        n += 1;
+    }
 }
 
 pub async fn pull_tracks_from_phone_lan_selective(
@@ -1033,19 +1083,26 @@ pub async fn pull_tracks_from_phone_lan_selective(
     token: &str,
     manifest: &LanSyncManifest,
     music_dir: &std::path::Path,
+    video_dir: &std::path::Path,
     smart_folders: bool,
     existing_filenames: &HashSet<String>,
+    existing_video_filenames: &HashSet<String>,
     selected_indices: Option<&HashSet<usize>>,
 ) -> Result<PhonePullResult, String> {
     std::fs::create_dir_all(music_dir).map_err(|e| format!("Ошибка создания папки музыки: {e}"))?;
     let client = build_lan_http_client(20)?;
     let stream_client = build_lan_http_client(0)?;
     let mut downloaded_tracks = 0usize;
+    let mut downloaded_videos = 0usize;
     let mut skipped_existing = 0usize;
     let mut lyrics_downloaded = 0usize;
     let mut covers_imported = 0usize;
     let mut imported_paths = Vec::new();
-    let mut seen_names: HashSet<String> = existing_filenames
+    let mut seen_music_names: HashSet<String> = existing_filenames
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let mut seen_video_names: HashSet<String> = existing_video_filenames
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
@@ -1069,41 +1126,70 @@ pub async fn pull_tracks_from_phone_lan_selective(
             .and_then(|s| s.to_str())
             .unwrap_or("mp3");
         let ext = allowlisted_media_ext(raw_ext);
-        let final_filename = format!("{safe_name}.{ext}");
+        let is_vid = item.is_video || matches!(ext, "mp4" | "mkv" | "webm" | "mov");
+        let mut final_filename = format!("{safe_name}.{ext}");
 
-        let target_folder = if smart_folders {
+        let target_folder = if is_vid {
+            std::fs::create_dir_all(video_dir).map_err(|e| format!("Ошибка создания папки видео: {e}"))?;
+            video_dir.to_path_buf()
+        } else if smart_folders {
             smart_music_target_dir(music_dir, &item.artist, &item.album)
         } else {
             music_dir.to_path_buf()
         };
         std::fs::create_dir_all(&target_folder).map_err(|e| format!("Ошибка папки назначения: {e}"))?;
-        let dest = target_folder.join(&final_filename);
+        let mut dest = target_folder.join(&final_filename);
+        let lower_fname = final_filename.to_ascii_lowercase();
         let dedup_key = if item.artist.trim().is_empty() {
-            final_filename.to_ascii_lowercase()
+            lower_fname.clone()
         } else {
-            format!("{}::{}", item.artist.trim().to_ascii_lowercase(), final_filename.to_ascii_lowercase())
+            format!("{}::{}", item.artist.trim().to_ascii_lowercase(), lower_fname)
+        };
+        let seen_names = if is_vid {
+            &mut seen_video_names
+        } else {
+            &mut seen_music_names
         };
 
-        let exists_by_legacy = seen_names.contains(&final_filename.to_ascii_lowercase()) && (!smart_folders || dest.is_file());
-        if exists_by_legacy || seen_names.contains(&dedup_key) || dest.is_file() {
-            skipped_existing += 1;
+        let mut is_same_existing = false;
+        if dest.is_file() {
+            is_same_existing = if smart_folders && !is_vid {
+                true
+            } else {
+                let dest_chk = dest.clone();
+                let item_chk = item.clone();
+                tokio::task::spawn_blocking(move || existing_file_matches_manifest_item(&dest_chk, &item_chk))
+                    .await
+                    .unwrap_or(false)
+            };
+        }
+
+        let exists_by_key = if is_vid || !smart_folders {
             if dest.is_file() {
-                let can_backfill = if smart_folders {
-                    true
-                } else {
-                    let dest_chk = dest.clone();
-                    let item_chk = item.clone();
-                    tokio::task::spawn_blocking(move || existing_file_matches_manifest_item(&dest_chk, &item_chk))
-                        .await
-                        .unwrap_or(false)
-                };
-                if can_backfill {
-                    let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &dest).await;
-                    lyrics_downloaded += li;
-                    covers_imported += ci;
-                }
+                is_same_existing
+            } else {
+                seen_names.contains(&dedup_key)
+                    || (item.artist.trim().is_empty() && seen_names.contains(&lower_fname))
+            }
+        } else {
+            seen_names.contains(&dedup_key) || (seen_names.contains(&lower_fname) && dest.is_file())
+        };
+
+        if exists_by_key {
+            skipped_existing += 1;
+            if dest.is_file() && !is_vid {
+                let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &dest).await;
+                lyrics_downloaded += li;
+                covers_imported += ci;
             }
             continue;
+        }
+
+        if dest.is_file() {
+            let (unique_name, unique_dest) =
+                find_unique_lan_dest(&target_folder, &safe_name, &item.artist, ext);
+            final_filename = unique_name;
+            dest = unique_dest;
         }
 
         let dl_rel = if is_safe_lan_rel_path(&item.download_path) {
@@ -1166,18 +1252,25 @@ pub async fn pull_tracks_from_phone_lan_selective(
 
         seen_names.insert(final_filename.to_ascii_lowercase());
         seen_names.insert(dedup_key);
-        downloaded_tracks += 1;
+        if is_vid {
+            downloaded_videos += 1;
+        } else {
+            downloaded_tracks += 1;
+        }
         imported_paths.push(dest.to_string_lossy().to_string());
 
-        let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &dest).await;
-        lyrics_downloaded += li;
-        covers_imported += ci;
+        if !is_vid {
+            let (li, ci) = backfill_pulled_extras(&client, base_url, token, item, &dest).await;
+            lyrics_downloaded += li;
+            covers_imported += ci;
+        }
     }
 
     Ok(PhonePullResult {
         host_name: manifest.host_name.clone(),
         total_remote_tracks: manifest.tracks.len(),
         downloaded_tracks,
+        downloaded_videos,
         skipped_existing,
         lyrics_downloaded,
         covers_imported,
@@ -1531,7 +1624,9 @@ mod tests {
             &snap.token,
             &manifest,
             &dst_dir,
+            &dst_dir,
             false,
+            &HashSet::new(),
             &HashSet::new(),
             Some(&sel_b),
         )
@@ -1550,8 +1645,10 @@ mod tests {
             &snap.token,
             &manifest,
             &dst_dir,
+            &dst_dir,
             false,
             &existing_names,
+            &HashSet::new(),
             Some(&sel_a),
         )
         .await

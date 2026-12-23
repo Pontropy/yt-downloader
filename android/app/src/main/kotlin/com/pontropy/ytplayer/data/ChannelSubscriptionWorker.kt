@@ -221,22 +221,31 @@ class ChannelSubscriptionWorker(
                         specs = specs,
                         startForegroundService = !isBackgroundWorker,
                     ) { app.ensureEngineReady() }
-                    if (isBackgroundWorker) {
-                        app.downloadController.awaitIdleQueue()
-                        val unresolvedUrls = app.downloadController.queue.value
-                            .filter { it.url in enqueuedUrls && it.status != QueueItemStatus.DONE }
+                    val computeUnresolved: () -> Set<String> = {
+                        val queueSnapshot = app.downloadController.queue.value
+                        val resolvedByHistory = enqueuedUrls.filter { url ->
+                            val mkey = MediaKeyNormalizer.extractCanonicalMediaKey(url)
+                            app.historyRepository.entries.value.any {
+                                it.mediaKey == mkey && it.filePath.isNotBlank() && java.io.File(it.filePath).isFile
+                            }
+                        }.toSet()
+                        val resolvedByQueue = queueSnapshot
+                            .filter {
+                                it.url in enqueuedUrls &&
+                                    (it.status == QueueItemStatus.DONE || it.status == QueueItemStatus.EXPORT_FAILED)
+                            }
                             .map { it.url }
                             .toSet()
-                        persistLastSeenSnapshots(unresolvedUrls)
+                        enqueuedUrls - resolvedByQueue - resolvedByHistory
+                    }
+                    if (isBackgroundWorker) {
+                        app.downloadController.awaitIdleQueue()
+                        persistLastSeenSnapshots(computeUnresolved())
                     } else {
                         persistLastSeenSnapshots(enqueuedUrls)
                         app.appScope.launch(Dispatchers.IO) {
                             app.downloadController.awaitIdleQueue()
-                            val unresolvedUrls = app.downloadController.queue.value
-                                .filter { it.url in enqueuedUrls && it.status != QueueItemStatus.DONE }
-                                .map { it.url }
-                                .toSet()
-                            persistLastSeenSnapshots(unresolvedUrls)
+                            persistLastSeenSnapshots(computeUnresolved())
                         }
                     }
                 } else {

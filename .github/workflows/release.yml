@@ -40,19 +40,29 @@ jobs:
           ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           mkdir -p release_out
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
-            ./gradlew assembleRelease
-            cp app/build/outputs/apk/release/app-release.apk release_out/YT-Downloader.apk
-          else
-            ./gradlew assembleDebug
-            cp app/build/outputs/apk/debug/app-debug.apk release_out/YT-Downloader.apk
-          fi
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEY_ALIAS ANDROID_STORE_PASSWORD ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required signing secret: $name"
+              exit 1
+            fi
+          done
+          umask 077
+          trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+          ./gradlew assembleRelease
+          apk="app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          "$apksigner" verify "$apk"
+          cp "$apk" release_out/YT-Downloader.apk
       - uses: actions/upload-artifact@v4
         with:
           name: release-android
           path: android/release_out/YT-Downloader.apk
+          if-no-files-found: error
 
   build-desktop:
     runs-on: windows-latest
@@ -84,11 +94,28 @@ jobs:
         with:
           name: release-desktop
           path: desktop/release_out/YT.Downloader.exe
+          if-no-files-found: error
 
   publish:
     needs: [build-android, build-desktop]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Read and validate platform versions
+        id: versions
+        run: |
+          python3 - <<'PY'
+          import json, os, re, tomllib
+          from pathlib import Path
+
+          desktop = tomllib.loads(Path("desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+          tauri = json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          android = re.search(r'versionName\s*=\s*"([^"]+)"', Path("android/app/build.gradle.kts").read_text(encoding="utf-8")).group(1)
+          assert desktop == tauri, "Desktop manifest version mismatch"
+          assert all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", v) for v in (desktop, android)), "Invalid version"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"desktop={desktop}\nandroid={android}\n")
+          PY
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -96,11 +123,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
-          name: "YT Downloader ${{ inputs.tag }}"
+          name: "YT Downloader ${{ inputs.tag }} | Desktop v${{ steps.versions.outputs.desktop }} | Android v${{ steps.versions.outputs.android }}"
+          fail_on_unmatched_files: true
           files: |
             artifacts/release-android/YT-Downloader.apk
             artifacts/release-desktop/YT.Downloader.exe
           body: |
             ### Unified Release (`${{ inputs.tag }}`)
-            - **Windows (`YT.Downloader.exe`)** — Standalone Rust + Tauri v2 studio with bundled `yt-dlp`, `ffmpeg`, `ffprobe`, and `QuickJS`.
-            - **Android (`YT-Downloader.apk`)** — Universal APK (`arm64-v8a` / `armeabi-v7a` / `x86_64`) for Android 8.0+.
+            - **Desktop v${{ steps.versions.outputs.desktop }} (Windows; `YT.Downloader.exe`)** — Standalone Rust + Tauri v2 studio with bundled `yt-dlp`, `ffmpeg`, `ffprobe`, and `QuickJS`.
+            - **Android v${{ steps.versions.outputs.android }} (`YT-Downloader.apk`)** — Universal APK (`arm64-v8a` / `armeabi-v7a` / `x86_64`) for Android 8.0+.

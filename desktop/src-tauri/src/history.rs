@@ -21,6 +21,8 @@ pub struct DownloadHistoryEntry {
     #[serde(default)]
     pub quality: String,
     #[serde(default)]
+    pub audio: String,
+    #[serde(default)]
     pub file_path: String,
     #[serde(default)]
     pub file_size_bytes: u64,
@@ -116,10 +118,33 @@ pub fn extract_canonical_media_key(url: &str, title: Option<&str>, artist: Optio
     format!("raw:{}", trimmed.to_ascii_lowercase())
 }
 
+/// Normalizes quality identifiers for history variant matching.
+pub fn normalize_history_quality(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+/// Normalizes audio language/track codes, mapping legacy empty values to `original`.
+pub fn normalize_history_audio(raw: &str) -> String {
+    let cleaned = raw.trim().to_ascii_lowercase();
+    if cleaned.is_empty() || cleaned == "orig" {
+        crate::presets::AUDIO_ORIGINAL.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Returns true if an existing history entry represents the same quality and audio format variant.
+pub fn same_history_variant(entry: &DownloadHistoryEntry, quality: &str, audio: &str) -> bool {
+    normalize_history_quality(&entry.quality) == normalize_history_quality(quality)
+        && normalize_history_audio(&entry.audio) == normalize_history_audio(audio)
+}
+
 pub fn find_existing_duplicate<'a>(
     history: &'a [DownloadHistoryEntry],
     media_key: &str,
     section: &str,
+    quality: &str,
+    audio: &str,
 ) -> Option<&'a DownloadHistoryEntry> {
     if media_key.is_empty() {
         return None;
@@ -127,6 +152,7 @@ pub fn find_existing_duplicate<'a>(
     history.iter().find(|entry| {
         entry.media_key == media_key
             && entry.section == section
+            && same_history_variant(entry, quality, audio)
             && !entry.file_path.trim().is_empty()
             && Path::new(&entry.file_path).is_file()
     })
@@ -140,9 +166,11 @@ pub fn record_completed_download(
     album: &str,
     section: &str,
     quality: &str,
+    audio: &str,
     file_path: &Path,
 ) -> DownloadHistoryEntry {
     let media_key = extract_canonical_media_key(url, Some(title), Some(artist));
+    let norm_audio = normalize_history_audio(audio);
     let file_size_bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
     let now_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -159,14 +187,19 @@ pub fn record_completed_download(
         album: album.trim().to_string(),
         section: section.to_string(),
         quality: quality.to_string(),
+        audio: norm_audio,
         file_path: file_path.to_string_lossy().to_string(),
         file_size_bytes,
         downloaded_epoch: now_epoch,
         downloaded_label: now_label,
     };
 
-    // Keep the freshest completed record per (media_key, section) while preserving distinct formats/tracks
-    history.retain(|old| !(old.media_key == media_key && old.section == section));
+    // Replace only the matching (media_key, section, quality, audio) variant while keeping other qualities intact
+    history.retain(|old| {
+        !(old.media_key == media_key
+            && old.section == section
+            && same_history_variant(old, quality, audio))
+    });
     history.insert(0, entry.clone());
     if history.len() > MAX_HISTORY_ENTRIES {
         history.truncate(MAX_HISTORY_ENTRIES);
@@ -177,9 +210,11 @@ pub fn record_completed_download(
 pub fn merge_history_entries(existing: &mut Vec<DownloadHistoryEntry>, incoming: &[DownloadHistoryEntry]) -> usize {
     let mut added = 0usize;
     for inc in incoming {
-        let already = existing
-            .iter()
-            .any(|e| e.media_key == inc.media_key && e.section == inc.section);
+        let already = existing.iter().any(|e| {
+            e.media_key == inc.media_key
+                && e.section == inc.section
+                && same_history_variant(e, &inc.quality, &inc.audio)
+        });
         if !already && !inc.media_key.is_empty() && !inc.url.is_empty() {
             existing.push(inc.clone());
             added += 1;
@@ -282,16 +317,48 @@ mod tests {
             "",
             "music",
             "audio_mp3",
+            "original",
             &saved,
         );
 
-        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "music").is_some());
+        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "music", "audio_mp3", "original").is_some());
+        // Different format/quality in the same section is NOT blocked
+        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "music", "audio_flac", "original").is_none());
         // Same video in "video" section is NOT blocked by music download
-        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "video").is_none());
+        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "video", "audio_mp3", "original").is_none());
 
         // Removing the local file allows clean re-download
         fs::remove_file(&saved).unwrap();
-        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "music").is_none());
+        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "music", "audio_mp3", "original").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_check_and_history_preserve_multiple_qualities_per_video() {
+        let dir = std::env::temp_dir().join(format!("ytdl_hist_qual_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file_720 = dir.join("clip_720p.mp4");
+        let file_1080 = dir.join("clip_1080p.mp4");
+        fs::write(&file_720, b"720bytes").unwrap();
+        fs::write(&file_1080, b"1080bytes").unwrap();
+
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let mut hist = Vec::new();
+        record_completed_download(&mut hist, url, "Clip", "Author", "", "video", "720p", "original", &file_720);
+        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "video", "1080p", "original").is_none());
+
+        record_completed_download(&mut hist, url, "Clip", "Author", "", "video", "1080p", "original", &file_1080);
+        assert_eq!(hist.len(), 2, "both 720p and 1080p history records must remain");
+        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "video", "720p", "original").is_some());
+        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "video", "1080p", "original").is_some());
+        assert!(find_existing_duplicate(&hist, "yt:dQw4w9WgXcQ", "video", "1080p", "ru").is_none());
+
+        // Legacy JSON without audio field deserializes and matches original variant
+        let legacy_json = r#"[{"id":"h_old","media_key":"yt:dQw4w9WgXcQ","url":"https://youtu.be/dQw4w9WgXcQ","title":"Clip","section":"video","quality":"720p","file_path":""}]"#;
+        let legacy_entries: Vec<DownloadHistoryEntry> = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_entries.len(), 1);
+        assert!(same_history_variant(&legacy_entries[0], "720p", "original"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -313,6 +380,7 @@ mod tests {
             "",
             "video",
             "1080p",
+            "original",
             &file,
         );
         save_history(&hist, Some(&hpath)).unwrap();

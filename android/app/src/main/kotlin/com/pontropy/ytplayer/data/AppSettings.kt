@@ -10,33 +10,257 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import java.net.URI
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
-@Serializable
+private fun JsonObject.str(vararg keys: String): String? =
+    keys.firstNotNullOfOrNull { k -> (this[k] as? JsonPrimitive)?.contentOrNull }
+
+private fun JsonObject.intVal(vararg keys: String): Int? =
+    keys.firstNotNullOfOrNull { k ->
+        val p = this[k] as? JsonPrimitive ?: return@firstNotNullOfOrNull null
+        p.intOrNull ?: p.doubleOrNull?.roundToInt()
+    }
+
+private fun JsonObject.longVal(vararg keys: String): Long? =
+    keys.firstNotNullOfOrNull { k ->
+        val p = this[k] as? JsonPrimitive ?: return@firstNotNullOfOrNull null
+        p.longOrNull ?: p.doubleOrNull?.toLong()
+    }
+
+private fun JsonObject.boolVal(vararg keys: String): Boolean? =
+    keys.firstNotNullOfOrNull { k -> (this[k] as? JsonPrimitive)?.booleanOrNull }
+
+private fun JsonObject.strList(key: String): List<String> =
+    (this[key] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
+
+private fun normalizeEpochMillis(raw: Long?): Long {
+    val v = raw ?: return System.currentTimeMillis()
+    if (v <= 0L) return System.currentTimeMillis()
+    return if (v < 10_000_000_000L) v * 1000L else v
+}
+
+object FlexibleStringListSerializer : KSerializer<List<String>> {
+    private val delegate = ListSerializer(String.serializer())
+    override val descriptor: SerialDescriptor = delegate.descriptor
+
+    override fun deserialize(decoder: Decoder): List<String> {
+        val jsonDecoder = decoder as? JsonDecoder ?: return delegate.deserialize(decoder)
+        return when (val el = jsonDecoder.decodeJsonElement()) {
+            is JsonArray -> el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+            is JsonPrimitive -> {
+                val raw = el.contentOrNull.orEmpty()
+                raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            }
+            else -> emptyList()
+        }
+    }
+
+    override fun serialize(encoder: Encoder, value: List<String>) {
+        delegate.serialize(encoder, value)
+    }
+}
+
+object CustomEqPresetSerializer : KSerializer<CustomEqPreset> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("CustomEqPreset")
+
+    override fun deserialize(decoder: Decoder): CustomEqPreset {
+        val jsonDecoder = decoder as? JsonDecoder ?: error("JSON decoder required for CustomEqPreset")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: return CustomEqPreset(name = "")
+        val name = obj.str("name").orEmpty().trim()
+        val id = obj.str("id").orEmpty().trim().ifBlank {
+            if (name.isNotEmpty()) "eq_${name.lowercase(Locale.ROOT).hashCode().toUInt()}" else "eq_custom"
+        }
+        val isDesktopBands = obj["bands_db"] == null && obj["bands"] != null
+        val rawBands = (obj["bands_db"] as? JsonArray) ?: (obj["bands"] as? JsonArray)
+        val bandsMb = rawBands?.mapNotNull { el ->
+            val p = el as? JsonPrimitive ?: return@mapNotNull null
+            val d = p.doubleOrNull ?: return@mapNotNull null
+            if (!d.isFinite()) return@mapNotNull 0
+            val mb = if (isDesktopBands && abs(d) <= 24.0) (d * 100.0).roundToInt() else d.roundToInt()
+            mb.coerceIn(-1500, 1500)
+        } ?: emptyList()
+        val loudness = obj.intVal("loudness_gain_mb") ?: 0
+        return CustomEqPreset(id = id, name = name, bandsDb = bandsMb, loudnessGainMb = loudness)
+    }
+
+    override fun serialize(encoder: Encoder, value: CustomEqPreset) {
+        val jsonEncoder = encoder as? JsonEncoder ?: error("JSON encoder required for CustomEqPreset")
+        jsonEncoder.encodeJsonElement(
+            buildJsonObject {
+                put("id", value.id)
+                put("name", value.name)
+                put("bands_db", buildJsonArray { value.bandsDb.forEach { add(JsonPrimitive(it)) } })
+                put("loudness_gain_mb", value.loudnessGainMb)
+            },
+        )
+    }
+}
+
+object OnlineTrackBookmarkSerializer : KSerializer<OnlineTrackBookmark> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("OnlineTrackBookmark")
+
+    override fun deserialize(decoder: Decoder): OnlineTrackBookmark {
+        val jsonDecoder = decoder as? JsonDecoder ?: error("JSON decoder required for OnlineTrackBookmark")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: return OnlineTrackBookmark()
+        val url = obj.str("url").orEmpty().trim()
+        val id = obj.str("id").orEmpty().trim().ifBlank {
+            if (url.isNotEmpty()) "bm_${url.hashCode().toUInt()}" else ""
+        }
+        return OnlineTrackBookmark(
+            id = id,
+            url = url,
+            title = obj.str("title").orEmpty(),
+            artist = obj.str("artist").orEmpty(),
+            album = obj.str("album").orEmpty(),
+            thumbnailUrl = obj.str("thumbnail_url"),
+            durationSeconds = obj.intVal("duration_seconds") ?: 0,
+            platform = obj.str("platform", "source")?.takeIf { it.isNotBlank() } ?: "ytmusic",
+            playlistIds = obj.strList("playlist_ids"),
+            isFavorite = obj.boolVal("is_favorite") ?: false,
+            addedAtMillis = normalizeEpochMillis(obj.longVal("added_at_millis")),
+        )
+    }
+
+    override fun serialize(encoder: Encoder, value: OnlineTrackBookmark) {
+        val jsonEncoder = encoder as? JsonEncoder ?: error("JSON encoder required for OnlineTrackBookmark")
+        jsonEncoder.encodeJsonElement(
+            buildJsonObject {
+                put("id", value.id)
+                put("url", value.url)
+                put("title", value.title)
+                put("artist", value.artist)
+                put("album", value.album)
+                put("thumbnail_url", value.thumbnailUrl?.let(::JsonPrimitive) ?: JsonNull)
+                put("duration_seconds", value.durationSeconds)
+                put("platform", value.platform)
+                put("playlist_ids", buildJsonArray { value.playlistIds.forEach { add(JsonPrimitive(it)) } })
+                put("is_favorite", value.isFavorite)
+                put("added_at_millis", value.addedAtMillis)
+            },
+        )
+    }
+}
+
+object PlayStatEntrySerializer : KSerializer<PlayStatEntry> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("PlayStatEntry")
+
+    override fun deserialize(decoder: Decoder): PlayStatEntry {
+        val jsonDecoder = decoder as? JsonDecoder ?: error("JSON decoder required for PlayStatEntry")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: return PlayStatEntry()
+        return PlayStatEntry(
+            mediaKey = obj.str("media_key", "key").orEmpty(),
+            title = obj.str("title").orEmpty(),
+            artist = obj.str("artist").orEmpty(),
+            thumbnailUrl = obj.str("thumbnail_url"),
+            playCount = obj.intVal("play_count") ?: 0,
+            totalSeconds = obj.longVal("total_seconds") ?: 0L,
+            lastPlayedAtMillis = normalizeEpochMillis(obj.longVal("last_played_at_millis", "last_played_epoch")),
+        )
+    }
+
+    override fun serialize(encoder: Encoder, value: PlayStatEntry) {
+        val jsonEncoder = encoder as? JsonEncoder ?: error("JSON encoder required for PlayStatEntry")
+        jsonEncoder.encodeJsonElement(
+            buildJsonObject {
+                put("media_key", value.mediaKey)
+                put("title", value.title)
+                put("artist", value.artist)
+                put("thumbnail_url", value.thumbnailUrl?.let(::JsonPrimitive) ?: JsonNull)
+                put("play_count", value.playCount)
+                put("total_seconds", value.totalSeconds)
+                put("last_played_at_millis", value.lastPlayedAtMillis)
+            },
+        )
+    }
+}
+
+object SavedLanPeerSerializer : KSerializer<SavedLanPeer> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("SavedLanPeer")
+
+    override fun deserialize(decoder: Decoder): SavedLanPeer {
+        val jsonDecoder = decoder as? JsonDecoder ?: error("JSON decoder required for SavedLanPeer")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject ?: return SavedLanPeer()
+        var ip = obj.str("ip").orEmpty().trim()
+        var port = obj.intVal("port") ?: 0
+        val target = obj.str("target").orEmpty().trim()
+        if ((ip.isEmpty() || port !in 1..65535) && target.isNotEmpty()) {
+            val withScheme = if (target.contains("://")) target else "http://$target"
+            runCatching { URI(withScheme) }.getOrNull()?.let { uri ->
+                if (ip.isEmpty() && !uri.host.isNullOrBlank()) ip = uri.host
+                if (port !in 1..65535 && uri.port in 1..65535) port = uri.port
+            }
+        }
+        return SavedLanPeer(
+            ip = ip,
+            port = port,
+            name = obj.str("name").orEmpty(),
+            lastUsedAtMillis = normalizeEpochMillis(obj.longVal("last_used_at_millis", "last_sync_epoch")),
+        )
+    }
+
+    override fun serialize(encoder: Encoder, value: SavedLanPeer) {
+        val jsonEncoder = encoder as? JsonEncoder ?: error("JSON encoder required for SavedLanPeer")
+        jsonEncoder.encodeJsonElement(
+            buildJsonObject {
+                put("ip", value.ip)
+                put("port", value.port)
+                put("name", value.name)
+                put("last_used_at_millis", value.lastUsedAtMillis)
+            },
+        )
+    }
+}
+
+@Serializable(with = CustomEqPresetSerializer::class)
 data class CustomEqPreset(
-    val id: String,
-    val name: String,
+    val id: String = "",
+    val name: String = "",
     @SerialName("bands_db")
     val bandsDb: List<Int> = emptyList(),
     @SerialName("loudness_gain_mb")
     val loudnessGainMb: Int = 0,
 )
 
-@Serializable
+@Serializable(with = OnlineTrackBookmarkSerializer::class)
 data class OnlineTrackBookmark(
-    val id: String,
-    val url: String,
-    val title: String,
+    val id: String = "",
+    val url: String = "",
+    val title: String = "",
     val artist: String = "",
     val album: String = "",
     @SerialName("thumbnail_url")
     val thumbnailUrl: String? = null,
     @SerialName("duration_seconds")
     val durationSeconds: Int = 0,
-    val platform: String = "youtube_music",
+    val platform: String = "ytmusic",
     @SerialName("playlist_ids")
     val playlistIds: List<String> = emptyList(),
     @SerialName("is_favorite")
@@ -45,11 +269,11 @@ data class OnlineTrackBookmark(
     val addedAtMillis: Long = System.currentTimeMillis(),
 )
 
-@Serializable
+@Serializable(with = PlayStatEntrySerializer::class)
 data class PlayStatEntry(
     @SerialName("media_key")
-    val mediaKey: String,
-    val title: String,
+    val mediaKey: String = "",
+    val title: String = "",
     val artist: String = "",
     @SerialName("thumbnail_url")
     val thumbnailUrl: String? = null,
@@ -61,10 +285,10 @@ data class PlayStatEntry(
     val lastPlayedAtMillis: Long = System.currentTimeMillis(),
 )
 
-@Serializable
+@Serializable(with = SavedLanPeerSerializer::class)
 data class SavedLanPeer(
-    val ip: String,
-    val port: Int,
+    val ip: String = "",
+    val port: Int = 0,
     val name: String = "",
     @SerialName("last_used_at_millis")
     val lastUsedAtMillis: Long = System.currentTimeMillis(),

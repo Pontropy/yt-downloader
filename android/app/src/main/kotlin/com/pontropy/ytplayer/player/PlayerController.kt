@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -406,6 +407,8 @@ class PlayerController(
                         mediaController = null
                         _playerInstance.value = null
                         controllerFuture = null
+                        _state.update { it.copy(isPlaying = false) }
+                        pushWidgetUpdateIfNeeded(0L)
                     }
                 }
             })
@@ -514,12 +517,12 @@ class PlayerController(
                 val rawStart = working[startIndex]
                 if (rawStart.isRemoteStream && rawStart.streamUrl.isNullOrBlank() && rawStart.filePath.isBlank() && streamResolver != null) {
                     val resolved = streamResolver.invoke(rawStart)
+                    if (myGen != playGeneration.get()) return@withLock
                     if (resolved == null) {
                         lastPlayerError = "Не удалось получить аудиопоток «${rawStart.title}»"
                         syncStateFromPlayer(controller)
                         return@withLock
                     }
-                    if (myGen != playGeneration.get()) return@withLock
                     working[startIndex] = resolved
                 }
                 val mediaItems = working.map { buildMediaItem(it) }
@@ -678,10 +681,23 @@ class PlayerController(
                         val curMc = mediaController ?: break
                         if (idx in playlistEntries.indices &&
                             playlistEntries[idx].id == entry.id &&
-                            idx < curMc.mediaItemCount &&
-                            idx != curMc.currentMediaItemIndex
+                            idx < curMc.mediaItemCount
                         ) {
-                            curMc.replaceMediaItem(idx, built)
+                            if (idx != curMc.currentMediaItemIndex) {
+                                curMc.replaceMediaItem(idx, built)
+                            } else {
+                                val wasPlaying = curMc.isPlaying
+                                val curPos = curMc.currentPosition.coerceAtLeast(0L)
+                                val wasEnded = curMc.playbackState == Player.STATE_ENDED
+                                curMc.replaceMediaItem(idx, built)
+                                curMc.seekTo(idx, if (wasEnded) 0L else curPos)
+                                if (curMc.playbackState == Player.STATE_IDLE) {
+                                    curMc.prepare()
+                                }
+                                if (wasPlaying) {
+                                    curMc.play()
+                                }
+                            }
                         }
                     }
                     syncStateFromPlayer(mc)
@@ -834,6 +850,7 @@ class PlayerController(
         val hasFetcher = potokFetcher != null || (waveFetcher != null && seed != null)
         if (!hasFetcher) return
         if (waveJob?.isActive == true) return
+        val myGen = playGeneration.get()
         waveLoadingFlag = true
         _state.value = _state.value.copy(waveLoading = true)
         waveJob = scope.launch {
@@ -858,6 +875,11 @@ class PlayerController(
                 emptyList()
             }
             queueOpMutex.withLock {
+                if (myGen != playGeneration.get()) {
+                    waveLoadingFlag = false
+                    _state.value = _state.value.copy(waveLoading = false)
+                    return@withLock
+                }
                 val existingIds = playlistEntries.map { it.id }.toMutableSet()
                 val toAddPairs = builtPairs.filter { existingIds.add(it.first.id) }
                 toAddPairs.forEach { (entry, _) ->
@@ -997,7 +1019,16 @@ class PlayerController(
     }
 
     fun togglePlayPause() {
-        val controller = mediaController ?: return
+        val controller = mediaController ?: run {
+            val curId = _state.value.currentEntry?.id
+            if (playlistEntries.isNotEmpty()) {
+                val idx = playlistEntries.indexOfFirst { it.id == curId }.takeIf { it >= 0 } ?: 0
+                playPlaylist(playlistEntries.toList(), idx)
+            } else if (_state.value.currentEntry != null) {
+                _state.update { it.copy(currentEntry = null, isPlaying = false) }
+            }
+            return
+        }
         PlaybackService.activeService?.stopOutgoingCrossfade()
         restoreFullVolume()
         if (controller.isPlaying) {
@@ -1040,7 +1071,17 @@ class PlayerController(
     }
 
     fun skipNext() {
-        val controller = mediaController ?: return
+        val controller = mediaController ?: run {
+            val curId = _state.value.currentEntry?.id
+            if (playlistEntries.isNotEmpty()) {
+                val curIdx = playlistEntries.indexOfFirst { it.id == curId }.takeIf { it >= 0 } ?: 0
+                val nextIdx = if (curIdx + 1 < playlistEntries.size) curIdx + 1 else 0
+                playPlaylist(playlistEntries.toList(), nextIdx)
+            } else if (_state.value.currentEntry != null) {
+                _state.update { it.copy(currentEntry = null, isPlaying = false) }
+            }
+            return
+        }
         flushPlayStats()
         PlaybackService.activeService?.stopOutgoingCrossfade()
         crossfadeIncomingEntryId = null
@@ -1053,7 +1094,17 @@ class PlayerController(
     }
 
     fun skipPrevious() {
-        val controller = mediaController ?: return
+        val controller = mediaController ?: run {
+            val curId = _state.value.currentEntry?.id
+            if (playlistEntries.isNotEmpty()) {
+                val curIdx = playlistEntries.indexOfFirst { it.id == curId }.takeIf { it >= 0 } ?: 0
+                val prevIdx = if (curIdx > 0) curIdx - 1 else 0
+                playPlaylist(playlistEntries.toList(), prevIdx)
+            } else if (_state.value.currentEntry != null) {
+                _state.update { it.copy(currentEntry = null, isPlaying = false) }
+            }
+            return
+        }
         PlaybackService.activeService?.stopOutgoingCrossfade()
         crossfadeIncomingEntryId = null
         restoreFullVolume()
@@ -1292,6 +1343,12 @@ class PlayerController(
         activePotokMood = ""
         playGeneration.incrementAndGet()
         playPlaylistJob?.cancel()
+        waveJob?.cancel()
+        waveJob = null
+        waveLoadingFlag = false
+        wavePrefetchedEntryId = null
+        fadeInJob?.cancel()
+        fadeInJob = null
         PlaybackService.activeService?.stopOutgoingCrossfade()
         sleepTickerJob?.cancel()
         sleepRemainingMs = null

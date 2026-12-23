@@ -21,15 +21,17 @@ import java.util.UUID
 
 @Serializable
 data class DownloadHistoryEntry(
-    val id: String,
+    val id: String = "",
     @SerialName("media_key")
-    val mediaKey: String,
-    val url: String,
-    val title: String,
+    val mediaKey: String = "",
+    val url: String = "",
+    val title: String = "",
     val artist: String = "",
     val album: String = "",
     val section: String = "video",
     val quality: String = "max",
+    @SerialName("audio")
+    val audioCode: String = "",
     @SerialName("file_path")
     val filePath: String = "",
     @SerialName("file_size_bytes")
@@ -104,6 +106,18 @@ object MediaKeyNormalizer {
         return "raw:${trimmed.lowercase(Locale.ROOT)}"
     }
 
+    fun normalizeQualityId(qualityId: String): String =
+        qualityId.trim().lowercase(Locale.ROOT)
+
+    fun normalizeAudioCode(audioCode: String?): String {
+        val cleaned = audioCode.orEmpty().trim().lowercase(Locale.ROOT)
+        return if (cleaned.isBlank() || cleaned == "orig") AudioLanguages.ORIGINAL else cleaned
+    }
+
+    fun sameHistoryVariant(entry: DownloadHistoryEntry, qualityId: String, audioCode: String?): Boolean =
+        normalizeQualityId(entry.quality) == normalizeQualityId(qualityId) &&
+            normalizeAudioCode(entry.audioCode) == normalizeAudioCode(audioCode)
+
     private fun parseQueryPairs(rawQuery: String?): List<Pair<String, String>> {
         if (rawQuery.isNullOrBlank()) return emptyList()
         return rawQuery.split('&').mapNotNull { part ->
@@ -118,7 +132,14 @@ object MediaKeyNormalizer {
     }
 }
 
-class DownloadHistoryRepository(private val context: Context) {
+class DownloadHistoryRepository(
+    context: Context?,
+    storageDirOverride: File? = null,
+) {
+    constructor(context: Context) : this(context, null)
+    constructor(storageDir: File) : this(null, storageDir)
+
+    private val rootDir: File = storageDirOverride ?: requireNotNull(context).filesDir
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -126,7 +147,7 @@ class DownloadHistoryRepository(private val context: Context) {
     }
 
     private val mutex = Mutex()
-    private val historyFile = File(context.filesDir, "download_history.json")
+    private val historyFile = File(rootDir, "download_history.json")
 
     private val _entries = MutableStateFlow<List<DownloadHistoryEntry>>(emptyList())
     val entries: StateFlow<List<DownloadHistoryEntry>> = _entries.asStateFlow()
@@ -146,7 +167,8 @@ class DownloadHistoryRepository(private val context: Context) {
 
     private fun saveToDisk(list: List<DownloadHistoryEntry>) {
         val trimmed = list.take(MAX_ENTRIES)
-        val tmp = File(context.filesDir, "download_history.json.tmp")
+        rootDir.mkdirs()
+        val tmp = File(rootDir, "download_history.json.tmp")
         tmp.writeText(json.encodeToString(trimmed), Charsets.UTF_8)
         if (!tmp.renameTo(historyFile)) {
             historyFile.writeText(tmp.readText(Charsets.UTF_8), Charsets.UTF_8)
@@ -174,11 +196,18 @@ class DownloadHistoryRepository(private val context: Context) {
         }
     }
 
-    fun findExistingDuplicate(mediaKey: String, section: String): DownloadHistoryEntry? {
+    fun findExistingDuplicate(
+        mediaKey: String,
+        section: String,
+        qualityId: String,
+        audioCode: String = AudioLanguages.ORIGINAL,
+    ): DownloadHistoryEntry? {
         if (mediaKey.isBlank()) return null
+        val normSection = section.trim().lowercase(Locale.ROOT)
         return _entries.value.firstOrNull { entry ->
             entry.mediaKey == mediaKey &&
-                entry.section == section &&
+                entry.section.trim().lowercase(Locale.ROOT) == normSection &&
+                MediaKeyNormalizer.sameHistoryVariant(entry, qualityId, audioCode) &&
                 entry.filePath.isNotBlank() &&
                 File(entry.filePath).isFile
         }
@@ -191,10 +220,13 @@ class DownloadHistoryRepository(private val context: Context) {
         album: String,
         section: String,
         qualityId: String,
+        audioCode: String = AudioLanguages.ORIGINAL,
         file: File,
     ): DownloadHistoryEntry = withContext(Dispatchers.IO) {
         mutex.withLock {
             val mediaKey = MediaKeyNormalizer.extractCanonicalMediaKey(url, title, artist)
+            val normAudio = MediaKeyNormalizer.normalizeAudioCode(audioCode)
+            val normSection = section.trim().lowercase(Locale.ROOT)
             val nowSec = System.currentTimeMillis() / 1000L
             val label = SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date())
             val rec = DownloadHistoryEntry(
@@ -204,15 +236,19 @@ class DownloadHistoryRepository(private val context: Context) {
                 title = title.trim().ifBlank { file.nameWithoutExtension },
                 artist = artist.trim(),
                 album = album.trim(),
-                section = section,
+                section = normSection,
                 quality = qualityId,
+                audioCode = normAudio,
                 filePath = file.absolutePath,
                 fileSizeBytes = file.length(),
                 downloadedEpoch = nowSec,
                 downloadedLabel = label,
             )
+            // Keep other qualities/formats intact; only replace matching (mediaKey, section, quality, audio) variant.
             val updated = (listOf(rec) + _entries.value.filterNot {
-                it.mediaKey == mediaKey && it.section == section
+                it.mediaKey == mediaKey &&
+                    it.section.trim().lowercase(Locale.ROOT) == normSection &&
+                    MediaKeyNormalizer.sameHistoryVariant(it, qualityId, normAudio)
             }).take(MAX_ENTRIES)
             _entries.value = updated
             saveToDisk(updated)
@@ -223,6 +259,20 @@ class DownloadHistoryRepository(private val context: Context) {
     suspend fun removeEntry(id: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             val updated = _entries.value.filterNot { it.id == id }
+            _entries.value = updated
+            saveToDisk(updated)
+        }
+    }
+
+    /**
+     * Clears history records belonging only to [section] without touching any media files on disk.
+     */
+    suspend fun clearSection(section: String) = withContext(Dispatchers.IO) {
+        val targetSection = section.trim().lowercase(Locale.ROOT)
+        mutex.withLock {
+            val updated = _entries.value.filterNot {
+                it.section.trim().lowercase(Locale.ROOT) == targetSection
+            }
             _entries.value = updated
             saveToDisk(updated)
         }
@@ -239,11 +289,26 @@ class DownloadHistoryRepository(private val context: Context) {
         mutex.withLock {
             var added = 0
             val current = _entries.value.toMutableList()
+            val seenIds = current.mapNotNull { it.id.takeIf(String::isNotBlank) }.toMutableSet()
             for (item in incoming) {
                 if (item.mediaKey.isBlank() || item.url.isBlank()) continue
-                val exists = current.any { it.mediaKey == item.mediaKey && it.section == item.section }
+                val normSection = item.section.trim().lowercase(Locale.ROOT)
+                val exists = current.any {
+                    it.mediaKey == item.mediaKey &&
+                        it.section.trim().lowercase(Locale.ROOT) == normSection &&
+                        MediaKeyNormalizer.sameHistoryVariant(it, item.quality, item.audioCode)
+                }
                 if (!exists) {
-                    current.add(item)
+                    val safeId = if (item.id.isBlank() || !seenIds.add(item.id)) {
+                        var generated: String
+                        do {
+                            generated = "hist_${UUID.randomUUID().toString().take(12)}"
+                        } while (!seenIds.add(generated))
+                        generated
+                    } else {
+                        item.id
+                    }
+                    current.add(item.copy(id = safeId, section = normSection))
                     added++
                 }
             }

@@ -351,6 +351,8 @@ fun FullPlayerOverlay(
                     },
                     450L,
                 )
+            } else if (latestIsInPip && act.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             } else if (act.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
                 win?.decorView?.postDelayed(
                     {

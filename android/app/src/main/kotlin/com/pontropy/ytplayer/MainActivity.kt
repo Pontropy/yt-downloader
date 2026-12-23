@@ -320,14 +320,18 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            runCatching {
+            val granted = runCatching {
                 contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
+            }.isSuccess
+            if (granted) {
+                val app = application as YTPlayerApplication
+                lifecycleScope.launch { app.settingsRepository.setVideoTreeUri(uri.toString()) }
+            } else {
+                pendingSnackbarMessage = System.currentTimeMillis() to "Не удалось сохранить доступ к папке — выберите доступную для записи папку"
             }
-            val app = application as YTPlayerApplication
-            lifecycleScope.launch { app.settingsRepository.setVideoTreeUri(uri.toString()) }
         }
     }
 
@@ -335,14 +339,18 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            runCatching {
+            val granted = runCatching {
                 contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
+            }.isSuccess
+            if (granted) {
+                val app = application as YTPlayerApplication
+                lifecycleScope.launch { app.settingsRepository.setMusicTreeUri(uri.toString()) }
+            } else {
+                pendingSnackbarMessage = System.currentTimeMillis() to "Не удалось сохранить доступ к папке — выберите доступную для записи папку"
             }
-            val app = application as YTPlayerApplication
-            lifecycleScope.launch { app.settingsRepository.setMusicTreeUri(uri.toString()) }
         }
     }
 
@@ -387,6 +395,12 @@ class MainActivity : ComponentActivity() {
 
         addOnPictureInPictureModeChangedListener { info ->
             isInPipState = info.isInPictureInPictureMode
+            if (!info.isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) {
+                val st = (application as YTPlayerApplication).playerController.state.value
+                if (st.isPlaying && st.currentEntry?.isAudioOnly == false) {
+                    (application as YTPlayerApplication).playerController.togglePlayPause()
+                }
+            }
         }
 
         val app = application as YTPlayerApplication
@@ -424,6 +438,7 @@ class MainActivity : ComponentActivity() {
             val userPlaylists by app.libraryRepository.playlists.collectAsStateWithLifecycle()
             val historyEntries by app.historyRepository.entries.collectAsStateWithLifecycle()
             val enqueueNotice by app.downloadController.enqueueNotice.collectAsStateWithLifecycle()
+            val retryingExportIds by app.downloadController.retryingExportIds.collectAsStateWithLifecycle()
             val playerState by app.playerController.state.collectAsStateWithLifecycle()
             val playerInstance by app.playerController.playerInstance.collectAsStateWithLifecycle()
             val updateState by app.updateState.collectAsStateWithLifecycle()
@@ -461,6 +476,7 @@ class MainActivity : ComponentActivity() {
                     return@LaunchedEffect
                 }
                 delay(180L)
+                if (!hasWindowFocus()) return@LaunchedEffect
                 val rawClip = readClipboardText(this@MainActivity).orEmpty()
                 val clipUrl = UrlValidator.parseUrls(rawClip).firstOrNull()
                 if (clipUrl != null &&
@@ -501,12 +517,17 @@ class MainActivity : ComponentActivity() {
                 val errState = streamResolveState as? StreamResolveState.Error ?: return@LaunchedEffect
                 snackbarHostState.showSnackbar("Ошибка потока: ${errState.message}")
             }
+            LaunchedEffect(playerState.currentEntry) {
+                if (playerState.currentEntry == null && isFullPlayerOpen) {
+                    isFullPlayerOpen = false
+                }
+            }
             LaunchedEffect(pendingOpenPotokPlayer, playerState.waveLoading, playerState.currentEntry?.id, playerState.playerError) {
                 if (pendingOpenPotokPlayer && !playerState.waveLoading) {
-                    if (playerState.currentEntry != null) {
-                        isFullPlayerOpen = true
+                    if (playerState.playerError != null) {
                         pendingOpenPotokPlayer = false
-                    } else if (playerState.playerError != null) {
+                    } else if (playerState.currentEntry != null) {
+                        isFullPlayerOpen = true
                         pendingOpenPotokPlayer = false
                     }
                 }
@@ -514,6 +535,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(enqueueNotice) {
                 val note = enqueueNotice ?: return@LaunchedEffect
                 snackbarHostState.showSnackbar(note.second)
+                app.downloadController.clearEnqueueNotice()
             }
             LaunchedEffect(pendingSnackbarMessage) {
                 val msg = pendingSnackbarMessage ?: return@LaunchedEffect
@@ -533,11 +555,16 @@ class MainActivity : ComponentActivity() {
             ) {
                 val cleaned = targetQuery.trim()
                 if (cleaned.isNotBlank()) {
+                    val effectiveSource = if (targetSource == SearchSource.SUBSCRIPTIONS) {
+                        SearchSource.YOUTUBE
+                    } else {
+                        targetSource
+                    }
                     searchQuery = cleaned
-                    searchSource = targetSource
+                    searchSource = effectiveSource
                     dismissSearchChrome()
                     scope.launch { app.settingsRepository.addRecentSearch(cleaned) }
-                    app.downloadController.searchCatalog(cleaned, targetSource) {
+                    app.downloadController.searchCatalog(cleaned, effectiveSource) {
                         app.ensureEngineReady()
                     }
                 }
@@ -889,7 +916,16 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onCancelClick = { app.downloadController.cancelAllActive() },
                                                 onRemoveQueueItem = { id -> app.downloadController.removeItem(id) },
-                                                onClearQueue = { app.downloadController.clearFinished() },
+                                                onRetryQueueItem = { id ->
+                                                    app.downloadController.retryQueueItem(id) { app.ensureEngineReady() }
+                                                },
+                                                onRetryExportItem = { id ->
+                                                    app.downloadController.retryExport(id)
+                                                },
+                                                retryingExportIds = retryingExportIds,
+                                                onClearQueue = { section ->
+                                                    app.downloadController.clearFinished(section)
+                                                },
                                                 onOpenSettings = { currentTab = AppTab.SETTINGS },
                                                 settings = settings,
                                                 engineState = engineState,
@@ -906,10 +942,16 @@ class MainActivity : ComponentActivity() {
                                                 onRemoveHistoryEntry = { hid ->
                                                     scope.launch { app.historyRepository.removeEntry(hid) }
                                                 },
-                                                onClearHistory = {
+                                                onClearHistory = { section ->
                                                     scope.launch {
-                                                        app.historyRepository.clearAll()
-                                                        snackbarHostState.showSnackbar("История загрузок очищена")
+                                                        app.historyRepository.clearSection(section.id)
+                                                        snackbarHostState.showSnackbar(
+                                                            if (section == AppSection.MUSIC) {
+                                                                "История музыки очищена"
+                                                            } else {
+                                                                "История видео очищена"
+                                                            },
+                                                        )
                                                     }
                                                 },
                                             )
@@ -953,9 +995,11 @@ class MainActivity : ComponentActivity() {
                                                             metadataLocked = entry.source == MediaPlatform.SPOTIFY,
                                                         )
                                                     }
-                                                    app.downloadController.enqueueSpecs(specs) { app.ensureEngineReady() }
-                                                    scope.launch {
-                                                        snackbarHostState.showSnackbar("Добавлено треков (${preset.shortLabel}): ${specs.size}")
+                                                    val enqueuedCount = app.downloadController.enqueueSpecs(specs) { app.ensureEngineReady() }
+                                                    if (enqueuedCount > 0) {
+                                                        scope.launch {
+                                                            snackbarHostState.showSnackbar("Добавлено треков (${preset.shortLabel}): $enqueuedCount")
+                                                        }
                                                     }
                                                 },
                                                 onLoadSubscriptionsFeed = {
@@ -1095,8 +1139,12 @@ class MainActivity : ComponentActivity() {
                                                             }
                                                         }
                                                     } else {
-                                                        app.playerController.playPlaylist(list, idx)
-                                                        isFullPlayerOpen = true
+                                                        scope.launch {
+                                                            app.playerController.awaitPlayPlaylist(list, idx)
+                                                            if (app.playerController.state.value.currentEntry != null) {
+                                                                isFullPlayerOpen = true
+                                                            }
+                                                        }
                                                     }
                                                 },
                                                 onPlayNext = { entry ->
@@ -1251,12 +1299,12 @@ class MainActivity : ComponentActivity() {
                                                 isCheckingSubscriptions = isCheckingSubscriptions,
                                                 onCheckAppUpdate = { app.checkForAppUpdates() },
                                                 onDownloadAppUpdate = { rel ->
-                                                    app.downloadAppUpdate(rel) { apkFile ->
-                                                        installApkSafely(app, apkFile, isBackgroundCallback = true)
+                                                    app.downloadAppUpdate(rel) { apkFile, readyRel ->
+                                                        installApkSafely(app, apkFile, readyRel, isBackgroundCallback = true)
                                                     }
                                                 },
-                                                onInstallAppUpdate = { apkFile ->
-                                                    installApkSafely(app, apkFile, isBackgroundCallback = false)
+                                                onInstallAppUpdate = { apkFile, readyRel ->
+                                                    installApkSafely(app, apkFile, readyRel, isBackgroundCallback = false)
                                                 },
                                                 onVideoAudioSelected = { code ->
                                                     scope.launch { app.settingsRepository.setVideoAudioCode(code) }
@@ -1289,7 +1337,9 @@ class MainActivity : ComponentActivity() {
                                                     scope.launch { app.settingsRepository.setAutoDownloadSubscriptions(autoDl) }
                                                 },
                                                 onCheckSubscriptionsNow = {
-                                                    app.downloadController.checkSubscriptionsNow()
+                                                    app.appScope.async {
+                                                        app.downloadController.checkSubscriptionsNow()
+                                                    }.await()
                                                 },
                                                 onPickVideoFolder = { pickVideoTreeLauncher.launch(null) },
                                                 onResetVideoFolder = {
@@ -1406,12 +1456,21 @@ class MainActivity : ComponentActivity() {
                             activeSection = activeSection,
                             previewState = previewState,
                             playlistState = playlistState,
+                            onFetchPreview = { pUrl ->
+                                app.downloadController.fetchPreview(pUrl) { app.ensureEngineReady() }
+                            },
                             onLoadPlaylist = { plUrl ->
                                 app.downloadController.loadPlaylistEntries(plUrl) { app.ensureEngineReady() }
                             },
                             onDismiss = {
                                 pickerUrls = null
                                 app.downloadController.clearPlaylistState()
+                                val currentUrls = UrlValidator.parseUrls(urlInput)
+                                if (currentUrls.size == 1 && !UrlValidator.isPurePlaylistUrl(currentUrls.first())) {
+                                    app.downloadController.fetchPreview(currentUrls.first()) { app.ensureEngineReady() }
+                                } else {
+                                    app.downloadController.clearPreview()
+                                }
                             },
                             onConfirm = { specs ->
                                 pickerUrls = null
@@ -1440,9 +1499,11 @@ class MainActivity : ComponentActivity() {
                             },
                             onConfirmDownload = { spec ->
                                 app.downloadController.clearSourceProbe()
-                                app.downloadController.enqueueSpecs(listOf(spec)) { app.ensureEngineReady() }
-                                scope.launch {
-                                    snackbarHostState.showSnackbar("В очередь (${spec.sourceLabel} · ${spec.preset.shortLabel}): ${spec.title}")
+                                val enqueuedCount = app.downloadController.enqueueSpecs(listOf(spec)) { app.ensureEngineReady() }
+                                if (enqueuedCount > 0) {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("В очередь (${spec.sourceLabel} · ${spec.preset.shortLabel}): ${spec.title}")
+                                    }
                                 }
                             },
                             onDismiss = {
@@ -1585,8 +1646,8 @@ class MainActivity : ComponentActivity() {
                                         Button(
                                             onClick = {
                                                 autoUpdateInDialog = true
-                                                app.downloadAppUpdate(rel) { apkFile ->
-                                                    installApkSafely(app, apkFile, isBackgroundCallback = true)
+                                                app.downloadAppUpdate(rel) { apkFile, readyRel ->
+                                                    installApkSafely(app, apkFile, readyRel, isBackgroundCallback = true)
                                                 }
                                             },
                                             enabled = !rel.apkUrl.isNullOrBlank(),
@@ -1643,7 +1704,7 @@ class MainActivity : ComponentActivity() {
                                     confirmButton = {
                                         Button(onClick = {
                                             autoUpdateDialogDismissed = true
-                                            installApkSafely(app, us.apkFile, isBackgroundCallback = false)
+                                            installApkSafely(app, us.apkFile, us.release, isBackgroundCallback = false)
                                         }) {
                                             Text("Установить")
                                         }
@@ -1709,19 +1770,20 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isInPipState = isInPictureInPictureMode
-        windowFocusTick++
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applyPreferredHighRefreshRate()
+            windowFocusTick++
         }
     }
 
     private fun installApkSafely(
         app: YTPlayerApplication,
         apkFile: File,
+        release: com.pontropy.ytplayer.data.ReleaseUpdateInfo,
         isBackgroundCallback: Boolean,
     ) {
         if (isBackgroundCallback && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
@@ -1740,9 +1802,17 @@ class MainActivity : ComponentActivity() {
             return
         }
         runCatching {
-            startActivity(app.appUpdateManager.createInstallIntent(apkFile))
+            startActivity(
+                app.appUpdateManager.createInstallIntent(
+                    apkFile = apkFile,
+                    expectedSize = release.apkSizeBytes,
+                    expectedSha256 = release.apkSha256,
+                ),
+            )
         }.onFailure { err ->
-            pendingSnackbarMessage = System.currentTimeMillis() to "Не удалось открыть установщик: ${err.message ?: err.javaClass.simpleName}"
+            val msg = "Не удалось открыть установщик: ${err.message ?: err.javaClass.simpleName}"
+            app.clearFailedReadyUpdate(msg)
+            pendingSnackbarMessage = System.currentTimeMillis() to msg
         }
     }
 

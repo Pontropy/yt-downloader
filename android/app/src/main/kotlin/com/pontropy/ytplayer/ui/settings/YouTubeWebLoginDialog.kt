@@ -65,6 +65,9 @@ fun YouTubeWebLoginDialog(
                         WebView(ctx).apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.userAgentString = settings.userAgentString
+                                .replace("; wv", "")
+                                .replace(Regex("""Version/\S+\s*"""), "")
                             cm.setAcceptThirdPartyCookies(this, true)
                             webChromeClient = WebChromeClient()
                             webViewClient = object : WebViewClient() {
@@ -118,10 +121,10 @@ fun YouTubeWebLoginDialog(
                     )
                     val expiry = (System.currentTimeMillis() / 1000L) + 86400L * 180L
                     val netscapeLines = mutableListOf("# Netscape HTTP Cookie File")
-                    val allRawCookies = mutableListOf<String>()
+                    val ytAuthCookies = mutableListOf<String>()
                     domains.forEach { (dom, includeSubdomains, url) ->
                         val raw = cm.getCookie(url).orEmpty()
-                        if (raw.isNotBlank()) allRawCookies.add(raw)
+                        if (raw.isNotBlank() && dom.contains("youtube.com")) ytAuthCookies.add(raw)
                         raw.split(';').map { it.trim() }.filter { '=' in it }.forEach { pair ->
                             val k = pair.substringBefore('=').replace(Regex("[\\r\\n\\t]"), "").trim()
                             val v = pair.substringAfter('=').replace(Regex("[\\r\\n\\t]"), "").trim()
@@ -130,7 +133,7 @@ fun YouTubeWebLoginDialog(
                             }
                         }
                     }
-                    val combinedAuthCheck = (allRawCookies + capturedCookiesHeader).joinToString("; ")
+                    val combinedAuthCheck = (ytAuthCookies + capturedCookiesHeader).joinToString("; ")
                     if (!hasAuthenticatedYouTubeCookie(combinedAuthCheck)) {
                         statusText = "Вход не завершён — авторизуйтесь в аккаунте Google/YouTube выше."
                         return@Button

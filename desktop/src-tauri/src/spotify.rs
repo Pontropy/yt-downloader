@@ -199,13 +199,27 @@ pub fn parse_spotify_embed_html(
     })
 }
 
+async fn resolve_spotify_short_url(raw_url: &str, client: &reqwest::Client) -> String {
+    let trimmed = raw_url.trim();
+    if parse_spotify_target(trimmed).is_some()
+        || crate::presets::classify_url(trimmed) != crate::presets::MediaUrlKind::Spotify
+    {
+        return trimmed.to_string();
+    }
+    match client.get(trimmed).send().await {
+        Ok(resp) => resp.url().as_str().to_string(),
+        Err(_) => trimmed.to_string(),
+    }
+}
+
 pub async fn fetch_spotify_collection(
     raw_url: &str,
     proxy_setting: &str,
 ) -> Result<SpotifyCollection, String> {
-    let (kind, id) = parse_spotify_target(raw_url)
-        .ok_or_else(|| "Поддерживаются ссылки Spotify: track, album, playlist или artist.".to_string())?;
     let client = build_http_client(proxy_setting, 12)?;
+    let resolved_url = resolve_spotify_short_url(raw_url, &client).await;
+    let (kind, id) = parse_spotify_target(&resolved_url)
+        .ok_or_else(|| "Поддерживаются ссылки Spotify: track, album, playlist или artist.".to_string())?;
 
     let oembed_url = format!(
         "https://open.spotify.com/oembed?url={}",
@@ -241,7 +255,9 @@ pub async fn search_spotify_catalog(
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
-    if parse_spotify_target(cleaned).is_some() {
+    if parse_spotify_target(cleaned).is_some()
+        || crate::presets::classify_url(cleaned) == crate::presets::MediaUrlKind::Spotify
+    {
         let col = fetch_spotify_collection(cleaned, proxy_setting).await?;
         return Ok(col.tracks);
     }

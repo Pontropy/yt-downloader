@@ -181,10 +181,44 @@ object LanSyncClient {
                     }
                 }
 
-                val entriesByLowerName = libraryRepository.entries.value
+                val allEntries = libraryRepository.entries.value
+                val entriesByLowerName = allEntries
                     .associateBy { it.fileName.lowercase(Locale.ROOT) }
                     .toMutableMap()
                 val manifestFilenameToEntry = HashMap<String, MediaEntry>()
+                val manifestPathToLocalPath = HashMap<String, String>()
+
+                fun sanitizeLeaf(rawName: String, fallbackIdx: Int): String {
+                    val leaf = File(rawName.replace('\\', '/')).name
+                        .replace(Regex("""[\\/:*?"<>|]+"""), "_")
+                        .trim('.', ' ')
+                    return if (leaf.isBlank() || leaf == "." || leaf == "..") "track_$fallbackIdx.mp3" else leaf
+                }
+
+                fun findMatchingExisting(tr: LanTrackManifestItem): MediaEntry? {
+                    val lowerName = tr.filename.lowercase(Locale.ROOT)
+                    val safeLower = sanitizeLeaf(tr.filename, tr.index).lowercase(Locale.ROOT)
+                    val remoteArtist = tr.artist.trim().lowercase(Locale.ROOT)
+                    val remoteTitle = tr.title.trim().lowercase(Locale.ROOT)
+                    val nameCand = entriesByLowerName[lowerName] ?: entriesByLowerName[safeLower]
+                    if (nameCand != null) {
+                        val localArtist = nameCand.artist.trim().lowercase(Locale.ROOT)
+                        val artistConflict = remoteArtist.isNotEmpty() && localArtist.isNotEmpty() && remoteArtist != localArtist
+                        val durConflict = tr.durationSeconds > 0 && nameCand.durationSeconds > 0 &&
+                            kotlin.math.abs(tr.durationSeconds - nameCand.durationSeconds) > 6
+                        if (!artistConflict && !durConflict) return nameCand
+                    }
+                    if (remoteTitle.isNotEmpty()) {
+                        return allEntries.firstOrNull { cand ->
+                            val sameTitle = cand.title.trim().lowercase(Locale.ROOT) == remoteTitle
+                            val sameArtist = remoteArtist.isEmpty() || cand.artist.trim().lowercase(Locale.ROOT) == remoteArtist
+                            val sameDur = tr.durationSeconds <= 0 || cand.durationSeconds <= 0 ||
+                                kotlin.math.abs(tr.durationSeconds - cand.durationSeconds) <= 2
+                            sameTitle && sameArtist && sameDur
+                        }
+                    }
+                    return null
+                }
 
                 val tracksToDownload = manifest.tracks.filter { it.index in selectedIndices }
                 var importedCount = 0
@@ -195,7 +229,7 @@ object LanSyncClient {
                 tracksToDownload.forEachIndexed { i, tr ->
                     onProgress(i + 1, tracksToDownload.size.coerceAtLeast(1), tr.title)
                     val lowerName = tr.filename.lowercase(Locale.ROOT)
-                    val existing = entriesByLowerName[lowerName]
+                    val existing = findMatchingExisting(tr)
                     if (existing != null) {
                         // Backfill missing .lrc and cover on existing tracks!
                         val existingAudio = File(existing.filePath)
@@ -217,6 +251,7 @@ object LanSyncClient {
                             tmpLrc.delete()
                         }
                         manifestFilenameToEntry[lowerName] = existing
+                        manifestPathToLocalPath[lowerName] = existing.filePath
                         val hasExistingThumb = !existing.thumbnailUrl.isNullOrBlank() &&
                             (!existing.thumbnailUrl.startsWith("file://") ||
                                 runCatching { Uri.parse(existing.thumbnailUrl).path?.let(::File)?.isFile == true }.getOrDefault(false))
@@ -233,14 +268,7 @@ object LanSyncClient {
                         return@forEachIndexed
                     }
 
-                    val leafName = File(tr.filename.replace('\\', '/')).name
-                        .replace(Regex("""[\\/:*?"<>|]+"""), "_")
-                        .trim('.', ' ')
-                    val safeName = if (leafName.isBlank() || leafName == "." || leafName == "..") {
-                        "track_${tr.index}.mp3"
-                    } else {
-                        leafName
-                    }
+                    val safeName = sanitizeLeaf(tr.filename, tr.index)
                     val stagedAudio = File(stageDir, safeName).also { f ->
                         check(f.canonicalPath.startsWith(stageDir.canonicalPath)) { "Unsafe filename" }
                     }
@@ -321,16 +349,23 @@ object LanSyncClient {
                     entriesByLowerName[savedEntry.fileName.lowercase(Locale.ROOT)] = savedEntry
                     entriesByLowerName[lowerName] = savedEntry
                     manifestFilenameToEntry[lowerName] = savedEntry
+                    manifestPathToLocalPath[lowerName] = savedEntry.filePath
                     importedCount++
                 }
 
                 var subsAdded = 0
                 var playlistsUpdated = 0
                 if (importProfile) {
+                    val remappedHistory = manifest.profile.downloadHistory.map { h ->
+                        val leafKey = File(h.filePath.replace('\\', '/')).name.lowercase(Locale.ROOT)
+                        val mappedLocal = manifestPathToLocalPath[leafKey]
+                        if (mappedLocal != null) h.copy(filePath = mappedLocal) else h
+                    }
+                    val profileWithRemapped = manifest.profile.copy(downloadHistory = remappedHistory)
                     val backupArg = if (importPlaylistsAndFavs) {
-                        manifest.profile
+                        profileWithRemapped
                     } else {
-                        manifest.profile.copy(playlists = emptyList(), favoriteFilenames = emptyList(), favoritePaths = emptyList())
+                        profileWithRemapped.copy(playlists = emptyList(), favoriteFilenames = emptyList(), favoritePaths = emptyList())
                     }
                     val res = ProfileBackupManager.applyBackup(
                         backup = backupArg,

@@ -120,6 +120,7 @@ data class PortableProfileBackup(
     val downloadHistory: List<DownloadHistoryEntry> = emptyList(),
     @SerialName("normalize_volume")
     val normalizeVolume: Boolean = false,
+    @Serializable(with = FlexibleStringListSerializer::class)
     @SerialName("sponsorblock_categories")
     val sponsorBlockCategories: List<String> = DEFAULT_SPONSORBLOCK_CATEGORIES,
     @SerialName("embed_chapters")
@@ -269,12 +270,25 @@ object ProfileBackupManager {
             poToken = backup.poToken,
             customEqPresets = backup.customEqPresets,
         )
-        if (backup.onlineFavorites.isNotEmpty()) {
-            settingsRepository.mergeOnlineBookmarks(backup.onlineFavorites)
+        val safeOnlineFavs = backup.onlineFavorites
+            .filter {
+                val u = it.url.trim()
+                u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)
+            }
+            .map {
+                it.copy(
+                    id = it.id.ifBlank { "bm_${it.url.trim().hashCode().toUInt()}" },
+                    isFavorite = true,
+                )
+            }
+        if (safeOnlineFavs.isNotEmpty()) {
+            settingsRepository.mergeOnlineBookmarks(safeOnlineFavs)
         }
-        backup.savedLanPeers.forEach { peer ->
-            settingsRepository.upsertSavedLanPeer(peer.ip, peer.port, peer.name)
-        }
+        backup.savedLanPeers
+            .filter { it.ip.isNotBlank() && it.port in 1..65535 }
+            .forEach { peer ->
+                settingsRepository.upsertSavedLanPeer(peer.ip, peer.port, peer.name)
+            }
         if (backup.playStats.isNotEmpty()) {
             settingsRepository.mergePlayStats(backup.playStats)
         }

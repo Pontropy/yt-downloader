@@ -78,6 +78,7 @@ fun DownloadPickerSheet(
     activeSection: AppSection = settings.activeSection,
     previewState: PreviewState,
     playlistState: PlaylistLoadState,
+    onFetchPreview: (String) -> Unit = {},
     onLoadPlaylist: (String) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: (specs: List<PendingDownloadSpec>) -> Unit,
@@ -88,11 +89,21 @@ fun DownloadPickerSheet(
         urls.size == 1 && it.url == urls.first()
     }
     val hasPlaylistUrl = urls.size == 1 && UrlValidator.isPlaylistUrl(urls.first())
+    val singleValidUrl = urls.size == 1 && UrlValidator.isValidHttpUrl(urls.first())
     val playlistLoaded = if (hasPlaylistUrl) playlistState as? PlaylistLoadState.Loaded else null
 
     LaunchedEffect(urls) {
-        if (urls.size == 1 && UrlValidator.isPurePlaylistUrl(urls.first()) && playlistState is PlaylistLoadState.Idle) {
-            onLoadPlaylist(urls.first())
+        if (urls.size == 1) {
+            val firstUrl = urls.first()
+            if (UrlValidator.isPurePlaylistUrl(firstUrl) && playlistState is PlaylistLoadState.Idle) {
+                onLoadPlaylist(firstUrl)
+            } else if (!UrlValidator.isPurePlaylistUrl(firstUrl) &&
+                loadedPreview == null &&
+                previewState is PreviewState.Idle &&
+                UrlValidator.isValidHttpUrl(firstUrl)
+            ) {
+                onFetchPreview(firstUrl)
+            }
         }
     }
 
@@ -100,7 +111,7 @@ fun DownloadPickerSheet(
     val isProbing = isPlaylistLoading || (
         urls.size == 1 &&
             playlistLoaded == null &&
-            (previewState is PreviewState.Loading || (previewState is PreviewState.Idle && !hasPlaylistUrl))
+            (previewState is PreviewState.Loading || (previewState is PreviewState.Idle && !hasPlaylistUrl && singleValidUrl))
     )
 
     val availableVideo = remember(loadedPreview, playlistLoaded) {

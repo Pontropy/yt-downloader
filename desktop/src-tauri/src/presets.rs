@@ -508,11 +508,20 @@ pub fn resolve_effective_proxy(proxy_setting: &str) -> Option<String> {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some(normalize_proxy_scheme(trimmed));
             }
         }
     }
     detect_windows_registry_proxy()
+}
+
+fn normalize_proxy_scheme(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
 }
 
 fn build_client_with_timeouts(proxy_setting: &str, total_timeout_secs: Option<u64>) -> Result<Client, String> {
@@ -711,6 +720,15 @@ mod tests {
         assert!(
             build_http_client("http://127.0.0.1:notaport", 5).is_err(),
             "Malformed proxy URL must return error instead of falling back to direct"
+        );
+    }
+
+    #[test]
+    fn normalize_proxy_scheme_prepends_http_when_missing() {
+        assert_eq!(normalize_proxy_scheme("127.0.0.1:7890"), "http://127.0.0.1:7890");
+        assert_eq!(
+            normalize_proxy_scheme("socks5://127.0.0.1:1080"),
+            "socks5://127.0.0.1:1080"
         );
     }
 }

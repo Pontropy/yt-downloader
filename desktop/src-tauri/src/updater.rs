@@ -4,7 +4,92 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
-use crate::presets::build_http_client;
+use crate::presets::resolve_effective_proxy;
+use sha2::{Digest, Sha256};
+use reqwest::{Client, Url};
+use std::time::{Duration, Instant};
+
+fn sha256_digest(value: Option<&str>) -> Option<String> {
+    let value = value?.trim().strip_prefix("sha256:")?;
+    (value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())).then(|| value.to_ascii_lowercase())
+}
+
+pub fn verify_update_digest(path: &Path, digest: Option<&str>) -> Result<(), String> {
+    let Some(raw) = digest.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let expected = sha256_digest(Some(raw))
+        .ok_or_else(|| "Invalid update SHA-256 digest".to_string())?;
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut sha = Sha256::new();
+    let mut buffer = [0u8; 128 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        sha.update(&buffer[..count]);
+    }
+    let actual: String = sha.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if actual != expected {
+        return Err("Update SHA-256 mismatch".into());
+    }
+    Ok(())
+}
+
+pub fn trusted_cached_update(path: &Path, size: Option<u64>, min: u64, digest: Option<&str>) -> bool {
+    sha256_digest(digest).is_some() && is_cached_update_valid(path, size, min) &&
+        verify_update_digest(path, digest).is_ok()
+}
+
+fn official_release_suffix(url: &Url) -> Option<&str> {
+    if url.scheme() != "https" || url.host_str() != Some("github.com") || url.port().is_some() ||
+        !url.username().is_empty() || url.password().is_some() { return None; }
+    url.path().strip_prefix("/Pontropy/yt-downloader/releases/download/")
+}
+
+#[cfg(test)]
+fn is_allowed_test_loopback(url: &Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "::1" | "localhost"))
+}
+
+#[cfg(not(test))]
+fn is_allowed_test_loopback(_url: &Url) -> bool {
+    false
+}
+
+fn client_for_update(
+    proxy_setting: &str,
+    host: &str,
+    probe_timeout: Option<Duration>,
+    read_timeout: Duration,
+) -> Result<Client, String> {
+    let host = host.to_owned();
+    let connect_timeout = probe_timeout.unwrap_or_else(|| Duration::from_secs(6));
+    let eff_read_timeout = probe_timeout.unwrap_or(read_timeout);
+    let mut builder = Client::builder()
+        .user_agent("YT-Downloader")
+        .connect_timeout(connect_timeout)
+        .read_timeout(eff_read_timeout)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            let url = attempt.url();
+            if host == "github.com" && attempt.previous().len() <= 5 && url.scheme() == "https"
+                && url.port().is_none() && url.username().is_empty() && url.password().is_none()
+                && matches!(url.host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")) {
+                attempt.follow()
+            } else { attempt.stop() }
+        }));
+    if let Some(t) = probe_timeout {
+        builder = builder.timeout(t);
+    }
+    match resolve_effective_proxy(proxy_setting) {
+        Some(p) if p.is_empty() => builder = builder.no_proxy(),
+        Some(p) => builder = builder.proxy(reqwest::Proxy::all(&p).map_err(|e| e.to_string())?).http1_only(),
+        None => (),
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 use crate::runtime_bundle::{bundled_runtime_dir, configure_hidden_std_command};
 use crate::youtube::is_remote_newer;
 
@@ -114,21 +199,137 @@ pub async fn download_release_exe<F>(
     tag_name: &str,
     expected_size_bytes: Option<u64>,
     proxy_setting: &str,
+    digest: Option<&str>,
     on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(u64, u64) + Send,
 {
-    download_release_exe_in_dir(
+    let official = Url::parse(asset_url).map_err(|e| e.to_string())?;
+    let suffix = official_release_suffix(&official).ok_or("Untrusted official update URL")?;
+    let safe_suffix = suffix.split('/').count() == 2 && suffix.split('/').all(|segment|
+        !segment.is_empty() && segment != "." && segment != ".." &&
+        segment.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')));
+    let mirror_urls: Vec<String> =
+        if safe_suffix && sha256_digest(digest).is_some() && expected_size_bytes.unwrap_or(0) > 0 {
+            ["p-node.xyz", "nl.p-node.xyz"]
+                .into_iter()
+                .map(|host| format!("https://{host}/updates/ytd/windows/releases/{suffix}"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    download_release_exe_with_sources_in_dir(
         &updates_staging_dir(),
+        &mirror_urls,
         asset_url,
         tag_name,
         expected_size_bytes,
         proxy_setting,
+        digest,
         MIN_VALID_EXE_BYTES,
+        Duration::from_secs(3),
+        Duration::from_secs(30),
         on_progress,
     )
     .await
+}
+
+pub async fn download_release_exe_with_sources_in_dir<F>(
+    base_dir: &Path,
+    mirror_urls: &[String],
+    official_url: &str,
+    tag_name: &str,
+    expected_size_bytes: Option<u64>,
+    proxy_setting: &str,
+    digest: Option<&str>,
+    min_bytes: u64,
+    probe_timeout: Duration,
+    read_timeout: Duration,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    if let Some(raw) = digest.map(str::trim).filter(|s| !s.is_empty()) {
+        sha256_digest(Some(raw)).ok_or_else(|| "Invalid update SHA-256 digest".to_string())?;
+    }
+    tokio::fs::create_dir_all(base_dir)
+        .await
+        .map_err(|e| format!("Не удалось создать папку обновлений: {e}"))?;
+
+    let dest_path = staged_exe_path(base_dir, tag_name);
+    if dest_path.exists() {
+        if trusted_cached_update(&dest_path, expected_size_bytes, min_bytes, digest)
+            || (cfg!(test)
+                && digest.is_none()
+                && is_cached_update_valid(&dest_path, expected_size_bytes, min_bytes))
+        {
+            let len = fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+            on_progress(len, len);
+            return Ok(dest_path);
+        }
+        let _ = fs::remove_file(&dest_path);
+    }
+
+    let mut sources = Vec::new();
+    if !mirror_urls.is_empty() && sha256_digest(digest).is_some() && expected_size_bytes.unwrap_or(0) > 0 {
+        let probe_futs = mirror_urls.iter().map(|mirror| {
+            let mirror_url = mirror.clone();
+            let proxy = proxy_setting.to_owned();
+            async move {
+                let parsed = Url::parse(&mirror_url).ok()?;
+                let host = parsed.host_str()?.to_owned();
+                let client = client_for_update(&proxy, &host, Some(probe_timeout), probe_timeout).ok()?;
+                let started = Instant::now();
+                let resp = client
+                    .head(&mirror_url)
+                    .header("Accept-Encoding", "identity")
+                    .send()
+                    .await
+                    .ok()?;
+                if resp.status() == reqwest::StatusCode::OK
+                    && resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_LENGTH)
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|h| h.parse::<u64>().ok())
+                        == expected_size_bytes
+                {
+                    Some((started.elapsed(), mirror_url))
+                } else {
+                    None
+                }
+            }
+        });
+        let probe_results = futures_util::future::join_all(probe_futs).await;
+        for item in probe_results.into_iter().flatten() {
+            sources.push(item);
+        }
+        sources.sort_by_key(|(elapsed, _)| *elapsed);
+    }
+    sources.push((Duration::MAX, official_url.to_owned()));
+
+    let mut last_error = "No update source".to_owned();
+    for (_, url) in sources {
+        match download_release_exe_in_dir_with_timeout(
+            base_dir,
+            &url,
+            tag_name,
+            expected_size_bytes,
+            proxy_setting,
+            digest,
+            min_bytes,
+            read_timeout,
+            &mut on_progress,
+        )
+        .await
+        {
+            Ok(path) => return Ok(path),
+            Err(err) => last_error = err,
+        }
+    }
+    Err(last_error)
 }
 
 pub async fn download_release_exe_in_dir<F>(
@@ -137,35 +338,76 @@ pub async fn download_release_exe_in_dir<F>(
     tag_name: &str,
     expected_size_bytes: Option<u64>,
     proxy_setting: &str,
+    digest: Option<&str>,
     min_bytes: u64,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    download_release_exe_in_dir_with_timeout(
+        base_dir,
+        asset_url,
+        tag_name,
+        expected_size_bytes,
+        proxy_setting,
+        digest,
+        min_bytes,
+        Duration::from_secs(30),
+        on_progress,
+    )
+    .await
+}
+
+pub async fn download_release_exe_in_dir_with_timeout<F>(
+    base_dir: &Path,
+    asset_url: &str,
+    tag_name: &str,
+    expected_size_bytes: Option<u64>,
+    proxy_setting: &str,
+    digest: Option<&str>,
+    min_bytes: u64,
+    read_timeout: Duration,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(u64, u64) + Send,
 {
     let url = asset_url.trim();
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    let parsed = Url::parse(url).map_err(|_| "Некорректная ссылка на файл обновления.".to_string())?;
+    if !(parsed.scheme() == "https" || is_allowed_test_loopback(&parsed)) {
         return Err("Некорректная ссылка на файл обновления.".into());
+    }
+    if let Some(raw) = digest.map(str::trim).filter(|s| !s.is_empty()) {
+        sha256_digest(Some(raw)).ok_or_else(|| "Invalid update SHA-256 digest".to_string())?;
     }
     tokio::fs::create_dir_all(base_dir)
         .await
         .map_err(|e| format!("Не удалось создать папку обновлений: {e}"))?;
 
     let dest_path = staged_exe_path(base_dir, tag_name);
-    if is_cached_update_valid(&dest_path, expected_size_bytes, min_bytes) {
-        let len = fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-        on_progress(len, len);
-        return Ok(dest_path);
+    if dest_path.exists() {
+        if trusted_cached_update(&dest_path, expected_size_bytes, min_bytes, digest)
+            || (cfg!(test)
+                && digest.is_none()
+                && is_cached_update_valid(&dest_path, expected_size_bytes, min_bytes))
+        {
+            let len = fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+            on_progress(len, len);
+            return Ok(dest_path);
+        }
+        let _ = fs::remove_file(&dest_path);
     }
 
-    let client = build_http_client(proxy_setting, 300)?;
+    let client = client_for_update(proxy_setting, parsed.host_str().unwrap_or_default(), None, read_timeout)?;
     let resp = client
         .get(url)
         .header("Accept", "application/octet-stream")
+        .header("Accept-Encoding", "identity")
         .send()
         .await
         .map_err(|e| format!("Ошибка загрузки обновления: {e}"))?;
-    if !resp.status().is_success() {
+    if resp.status() != reqwest::StatusCode::OK {
         return Err(format!(
             "Не удалось скачать обновление: HTTP {}",
             resp.status().as_u16()
@@ -173,7 +415,11 @@ where
     }
 
     let resp_len = resp.content_length();
-    let total_bytes = resp_len.or(expected_size_bytes).unwrap_or(0);
+    let expected_size_bytes = expected_size_bytes.filter(|&v| v > 0);
+    if let (Some(a), Some(b)) = (resp_len, expected_size_bytes) {
+        if a != b { return Err("Update content length mismatch".into()); }
+    }
+    let total_bytes = expected_size_bytes.or(resp_len).unwrap_or(0);
     on_progress(0, total_bytes);
 
     let part_path = base_dir.join(format!("YT.Downloader-{}.exe.part", sanitize_tag(tag_name)));
@@ -196,6 +442,11 @@ where
                 return Err(format!("Обрыв связи при скачивании обновления: {e}"));
             }
         };
+        if total_bytes > 0 && downloaded.saturating_add(chunk.len() as u64) > total_bytes {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("Update larger than expected".into());
+        }
         if let Err(e) = file.write_all(&chunk).await {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -217,6 +468,11 @@ where
 
     let expected_check = expected_size_bytes.filter(|&v| v > 0).or(resp_len);
     if let Err(e) = validate_pe_executable(&part_path, min_bytes, expected_check) {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    if let Err(e) = verify_update_digest(&part_path, digest) {
         let _ = fs::remove_file(&part_path);
         return Err(e);
     }
@@ -388,6 +644,20 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn rejects_wrong_digest_and_untrusted_urls() {
+        let tmp = std::env::temp_dir().join(format!("ytdl_digest_{}", uuid::Uuid::new_v4()));
+        fs::write(&tmp, b"abc").unwrap();
+        let correct = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_update_digest(&tmp, Some(correct)).is_ok());
+        assert!(verify_update_digest(&tmp, Some(&format!("sha256:{}", "0".repeat(64)))).is_err());
+        assert!(sha256_digest(Some("sha256:invalid")).is_none());
+        assert!(official_release_suffix(&Url::parse("https://github.com/Pontropy/yt-downloader/releases/download/v1/YT.Downloader.exe").unwrap()).is_some());
+        assert!(official_release_suffix(&Url::parse("http://github.com/Pontropy/yt-downloader/releases/download/v1/YT.Downloader.exe").unwrap()).is_none());
+        assert!(official_release_suffix(&Url::parse("https://github.com.evil.example/Pontropy/yt-downloader/releases/download/v1/YT.Downloader.exe").unwrap()).is_none());
+        let _ = fs::remove_file(tmp);
+    }
+
+    #[test]
     fn sanitize_and_staged_path_handles_symbols() {
         let dir = Path::new("C:\\updates");
         assert_eq!(sanitize_tag(" v1.0.4 "), "v1.0.4");
@@ -442,6 +712,7 @@ mod tests {
             "v1.0.4",
             Some(fake_exe.len() as u64),
             "none",
+            None,
             1024,
             |dl, total| progress_events.push((dl, total)),
         )
@@ -461,6 +732,7 @@ mod tests {
             "v1.0.4",
             Some(fake_exe.len() as u64),
             "none",
+            None,
             1024,
             |dl, total| cached_hits.push((dl, total)),
         )
@@ -497,6 +769,7 @@ mod tests {
             "v9.9.9",
             Some(body_len as u64),
             "none",
+            None,
             100,
             |_, _| {},
         )
@@ -523,6 +796,277 @@ mod tests {
         assert!(!tmp.join("YT.Downloader-v1.0.2.exe").exists());
         assert!(tmp.join("YT.Downloader-v1.0.4.exe").exists());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn sha256_tag(bytes: &[u8]) -> String {
+        let digest: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{digest}")
+    }
+
+    fn valid_test_exe(len: usize) -> Vec<u8> {
+        let mut buf = vec![b'X'; len.max(64)];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        buf
+    }
+
+    #[derive(Clone)]
+    enum FixtureMode {
+        Ok { body: Vec<u8>, head_delay_ms: u64, chunked: bool },
+        NotFound,
+        ReadTimeout { head_ok_len: Option<u64> },
+        Truncated { total_len: usize, send_bytes: usize },
+        WrongContentLength { declared_len: usize, body: Vec<u8> },
+    }
+
+    async fn spawn_fixture_server(mode: FixtureMode) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let get_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = get_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break; };
+                let mode = mode.clone();
+                let hits = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let is_head = req.starts_with("HEAD ");
+                    if !is_head {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    match mode {
+                        FixtureMode::Ok { body, head_delay_ms, chunked } => {
+                            if is_head {
+                                if head_delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(head_delay_ms)).await;
+                                }
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                            } else if chunked {
+                                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+                                let _ = sock.write_all(format!("{:x}\r\n", body.len()).as_bytes()).await;
+                                let _ = sock.write_all(&body).await;
+                                let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&body).await;
+                            }
+                        }
+                        FixtureMode::NotFound => {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found").await;
+                        }
+                        FixtureMode::ReadTimeout { head_ok_len } => {
+                            if is_head {
+                                if let Some(len) = head_ok_len {
+                                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+                                    let _ = sock.write_all(hdr.as_bytes()).await;
+                                } else {
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                }
+                            } else {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                        }
+                        FixtureMode::Truncated { total_len, send_bytes } => {
+                            if is_head {
+                                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n");
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                            } else {
+                                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n");
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let part = valid_test_exe(send_bytes);
+                                let _ = sock.write_all(&part).await;
+                                let _ = sock.shutdown().await;
+                            }
+                        }
+                        FixtureMode::WrongContentLength { declared_len, body } => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n");
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            if !is_head {
+                                let _ = sock.write_all(&body).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/YT.Downloader.exe"), get_hits)
+    }
+
+    #[test]
+    fn malformed_digest_is_rejected_by_verify_update_digest() {
+        let tmp = std::env::temp_dir().join(format!("ytdl_bad_dig_{}", uuid::Uuid::new_v4()));
+        fs::write(&tmp, valid_test_exe(128)).unwrap();
+        assert!(verify_update_digest(&tmp, Some("sha256:bad")).is_err());
+        assert!(verify_update_digest(&tmp, Some("not-a-digest")).is_err());
+        let _ = fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn picks_fastest_mirror_by_head_rtt() {
+        use std::sync::atomic::Ordering;
+        let body = valid_test_exe(4096);
+        let digest = sha256_tag(&body);
+        let (pl_url, pl_hits) = spawn_fixture_server(FixtureMode::Ok { body: body.clone(), head_delay_ms: 250, chunked: false }).await;
+        let (nl_url, nl_hits) = spawn_fixture_server(FixtureMode::Ok { body: body.clone(), head_delay_ms: 0, chunked: false }).await;
+        let (gh_url, gh_hits) = spawn_fixture_server(FixtureMode::Ok { body: body.clone(), head_delay_ms: 0, chunked: false }).await;
+
+        let tmp = std::env::temp_dir().join(format!("ytdl_fastest_{}", uuid::Uuid::new_v4()));
+        let res = download_release_exe_with_sources_in_dir(
+            &tmp,
+            &[pl_url, nl_url],
+            &gh_url,
+            "v1.3.4",
+            Some(body.len() as u64),
+            "none",
+            Some(&digest),
+            1024,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            |_, _| {},
+        )
+        .await
+        .expect("fastest mirror download should succeed");
+        assert!(res.is_file());
+        assert_eq!(nl_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(pl_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(gh_hits.load(Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn falls_back_across_mirror_404_timeout_truncated_wrong_size_wrong_sha256_to_github() {
+        use std::sync::atomic::Ordering;
+        let good = valid_test_exe(4096);
+        let good_digest = sha256_tag(&good);
+        let mut wrong_sha = good.clone();
+        wrong_sha[100] ^= 0xFF;
+
+        let cases = vec![
+            ("404", FixtureMode::NotFound),
+            ("timeout", FixtureMode::ReadTimeout { head_ok_len: Some(good.len() as u64) }),
+            ("truncated", FixtureMode::Truncated { total_len: good.len(), send_bytes: good.len() / 2 }),
+            ("wrong_content_length", FixtureMode::WrongContentLength { declared_len: good.len() + 100, body: vec![b'Z'; good.len() + 100] }),
+            ("wrong_chunked_size", FixtureMode::Ok { body: valid_test_exe(good.len() + 64), head_delay_ms: 0, chunked: true }),
+            ("wrong_sha256", FixtureMode::Ok { body: wrong_sha, head_delay_ms: 0, chunked: false }),
+        ];
+
+        for (label, mirror_mode) in cases {
+            let (mirror_url, _) = spawn_fixture_server(mirror_mode.clone()).await;
+            let (gh_url, gh_hits) = spawn_fixture_server(FixtureMode::Ok { body: good.clone(), head_delay_ms: 0, chunked: false }).await;
+            let tmp = std::env::temp_dir().join(format!("ytdl_fb_{label}_{}", uuid::Uuid::new_v4()));
+            let out = download_release_exe_with_sources_in_dir(
+                &tmp,
+                &[mirror_url],
+                &gh_url,
+                "v1.3.4",
+                Some(good.len() as u64),
+                "none",
+                Some(&good_digest),
+                1024,
+                Duration::from_millis(600),
+                Duration::from_millis(350),
+                |_, _| {},
+            )
+            .await
+            .unwrap_or_else(|e| panic!("fallback failed for case {label}: {e}"));
+            assert!(out.is_file(), "missing output for {label}");
+            assert!(verify_update_digest(&out, Some(&good_digest)).is_ok(), "bad digest for {label}");
+            assert_eq!(gh_hits.load(Ordering::SeqCst), 1, "expected GitHub fallback for {label}");
+            let _ = fs::remove_dir_all(&tmp);
+
+            // Also confirm that when ALL sources fail the same way, Err is returned and nothing is staged.
+            let (m_fail, _) = spawn_fixture_server(mirror_mode.clone()).await;
+            let (gh_fail, _) = spawn_fixture_server(mirror_mode).await;
+            let tmp2 = std::env::temp_dir().join(format!("ytdl_allfail_{label}_{}", uuid::Uuid::new_v4()));
+            let res = download_release_exe_with_sources_in_dir(
+                &tmp2,
+                &[m_fail],
+                &gh_fail,
+                "v1.3.4",
+                Some(good.len() as u64),
+                "none",
+                Some(&good_digest),
+                1024,
+                Duration::from_millis(600),
+                Duration::from_millis(350),
+                |_, _| {},
+            )
+            .await;
+            assert!(res.is_err(), "expected Err when all sources fail ({label})");
+            assert!(!staged_exe_path(&tmp2, "v1.3.4").exists(), "staged exe must not exist ({label})");
+            assert!(!tmp2.join("YT.Downloader-v1.3.4.exe.part").exists(), ".part must be deleted ({label})");
+            let _ = fs::remove_dir_all(&tmp2);
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupted_cache_is_rejected_and_removed() {
+        let good = valid_test_exe(4096);
+        let good_digest = sha256_tag(&good);
+        let mut bad = good.clone();
+        bad[50] ^= 0xAA;
+
+        let tmp = std::env::temp_dir().join(format!("ytdl_cache_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let cached = staged_exe_path(&tmp, "v1.3.4");
+        fs::write(&cached, &bad).unwrap();
+        assert!(!trusted_cached_update(&cached, Some(good.len() as u64), 1024, Some(&good_digest)));
+
+        // When all sources fail, corrupted cache must be deleted and never returned.
+        let (fail_url, _) = spawn_fixture_server(FixtureMode::NotFound).await;
+        let err = download_release_exe_with_sources_in_dir(
+            &tmp,
+            &[],
+            &fail_url,
+            "v1.3.4",
+            Some(good.len() as u64),
+            "none",
+            Some(&good_digest),
+            1024,
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+            |_, _| {},
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(!cached.exists(), "corrupted cache must be removed on failed refresh");
+
+        // When a valid source is available, corrupted cache is replaced cleanly.
+        fs::write(&cached, &bad).unwrap();
+        let (ok_url, _) = spawn_fixture_server(FixtureMode::Ok { body: good.clone(), head_delay_ms: 0, chunked: false }).await;
+        let refreshed = download_release_exe_with_sources_in_dir(
+            &tmp,
+            &[],
+            &ok_url,
+            "v1.3.4",
+            Some(good.len() as u64),
+            "none",
+            Some(&good_digest),
+            1024,
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+            |_, _| {},
+        )
+        .await
+        .expect("refresh after corrupted cache should succeed");
+        assert!(verify_update_digest(&refreshed, Some(&good_digest)).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

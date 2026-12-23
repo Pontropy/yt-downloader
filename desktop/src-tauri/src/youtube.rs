@@ -106,6 +106,7 @@ pub struct ReleaseUpdateInfo {
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
     pub asset_size_bytes: u64,
+    pub asset_digest: Option<String>,
     pub is_newer_than_current: bool,
 }
 
@@ -1331,6 +1332,11 @@ pub async fn resolve_online_streams_with_options(
         "bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[vcodec!*=av01]+bestaudio/best".to_string()
     };
 
+    let trimmed_url = url.trim();
+    if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://")) {
+        return Err("Некорректная ссылка потока.".into());
+    }
+
     for attempt in 0..2 {
         let mut args = vec![
             "--dump-single-json".into(),
@@ -1353,7 +1359,8 @@ pub async fn resolve_online_streams_with_options(
                 "youtube:player_client=tv_simply,web_embedded,web".into(),
             ]);
         }
-        args.push(url.to_string());
+        args.push("--".into());
+        args.push(trimmed_url.to_string());
 
         let mut cmd = tokio::process::Command::new(&bin);
         configure_hidden_tokio_command(&mut cmd);
@@ -1506,6 +1513,7 @@ pub async fn check_latest_github_release(
                         html_url,
                         asset_url: picked.and_then(|a| a.get("browser_download_url")).and_then(|u| u.as_str()).map(str::to_string),
                         asset_name: picked.and_then(|a| a.get("name")).and_then(|u| u.as_str()).map(str::to_string),
+                        asset_digest: picked.and_then(|a| a.get("digest")).and_then(|u| u.as_str()).map(str::to_string),
                         asset_size_bytes: picked.and_then(|a| a.get("size")).and_then(|u| u.as_u64()).unwrap_or(0),
                         is_newer_than_current: is_remote_newer(current_version, &eff_tag),
                     });
@@ -1583,6 +1591,7 @@ pub async fn check_latest_github_release(
         asset_url,
         asset_name,
         asset_size_bytes: 0,
+        asset_digest: None,
         is_newer_than_current: is_remote_newer(current_version, &eff_tag),
     })
 }
@@ -1818,5 +1827,21 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].artist, "Rick Astley");
         assert_eq!(out[0].duration_seconds, 213);
+    }
+
+    #[tokio::test]
+    async fn resolve_online_streams_rejects_flag_like_non_http_url() {
+        let err = resolve_online_streams_with_options(
+            "--config-locations=/etc/passwd",
+            true,
+            None,
+            "direct",
+            "none",
+            None,
+            None,
+        )
+        .await
+        .expect_err("flag-like URL must be rejected");
+        assert!(err.contains("Некорректная ссылка"), "err: {err}");
     }
 }

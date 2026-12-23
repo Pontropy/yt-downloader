@@ -218,6 +218,12 @@ fun LibraryTabScreen(
             .sortedByDescending { it.value }
             .map { it.key }
     }
+    LaunchedEffect(distinctArtists) {
+        val current = selectedArtist
+        if (current != null && distinctArtists.none { it.equals(current, ignoreCase = true) }) {
+            selectedArtist = null
+        }
+    }
 
     val filtered = remember(sectionEntries, selectedFilter, selectedArtist, searchQuery, sortMode, playStats) {
         val base = when (selectedFilter) {

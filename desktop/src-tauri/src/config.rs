@@ -1002,6 +1002,11 @@ pub fn build_profile_backup(
     }
 }
 
+fn is_http_url(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
 /// Applies imported settings, subscriptions, playlists, and download history without
 /// overwriting machine-specific paths (`video_dir`, `music_dir`, `cookies_file`).
 pub fn apply_profile_backup(
@@ -1133,21 +1138,28 @@ pub fn apply_profile_backup(
                 }
             }
             for ot in pl.online_tracks {
-                if !existing.online_tracks.iter().any(|x| x.url == ot.url) {
+                if is_http_url(&ot.url) && !existing.online_tracks.iter().any(|x| x.url == ot.url) {
                     existing.online_tracks.push(ot);
                 }
             }
         } else {
-            let pid = if pl.id.trim().is_empty() {
+            let pid = if pl.id.trim().is_empty()
+                || cfg.music_playlists.iter().any(|e| e.id == pl.id)
+            {
                 format!("pl_{}", &uuid::Uuid::new_v4().to_string()[..8])
             } else {
                 pl.id
             };
+            let clean_online: Vec<OnlineTrackBookmark> = pl
+                .online_tracks
+                .into_iter()
+                .filter(|ot| is_http_url(&ot.url))
+                .collect();
             cfg.music_playlists.push(MusicPlaylist {
                 id: pid,
                 name: pl.name,
                 track_paths: resolved_tracks,
-                online_tracks: pl.online_tracks,
+                online_tracks: clean_online,
             });
             playlists_merged += 1;
         }
@@ -1170,7 +1182,7 @@ pub fn apply_profile_backup(
         }
     }
     for fav in backup.online_favorites {
-        if !fav.url.trim().is_empty() && !cfg.online_favorites.iter().any(|x| x.url == fav.url) {
+        if is_http_url(&fav.url) && !cfg.online_favorites.iter().any(|x| x.url == fav.url) {
             cfg.online_favorites.push(fav);
         }
     }
@@ -1385,5 +1397,58 @@ mod tests {
         assert_eq!(peer.name, "Phone");
         assert_eq!(peer.target, "http://192.168.1.44");
         assert_eq!(peer.pin, "1234");
+    }
+
+    #[test]
+    fn apply_profile_backup_avoids_duplicate_playlist_ids_and_rejects_non_http_urls() {
+        let mut cfg = AppConfig::default();
+        cfg.music_playlists.push(MusicPlaylist {
+            id: "pl_12345678".into(),
+            name: "Gym".into(),
+            track_paths: Vec::new(),
+            online_tracks: Vec::new(),
+        });
+        let mut history = Vec::new();
+        let mut backup = ProfileBackup::default();
+        backup.playlists.push(PortablePlaylistBackup {
+            id: "pl_12345678".into(),
+            name: "Workout".into(),
+            track_filenames: Vec::new(),
+            track_paths: Vec::new(),
+            online_tracks: vec![
+                OnlineTrackBookmark {
+                    id: "bad".into(),
+                    title: "Injected".into(),
+                    url: "--config-locations=/etc/passwd".into(),
+                    ..Default::default()
+                },
+                OnlineTrackBookmark {
+                    id: "ok".into(),
+                    title: "Valid".into(),
+                    url: "https://music.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                    ..Default::default()
+                },
+            ],
+        });
+        backup.online_favorites.push(OnlineTrackBookmark {
+            id: "badfav".into(),
+            title: "Bad".into(),
+            url: "--print-to-file=evil".into(),
+            ..Default::default()
+        });
+        backup.online_favorites.push(OnlineTrackBookmark {
+            id: "okfav".into(),
+            title: "Good".into(),
+            url: "https://youtu.be/dQw4w9WgXcQ".into(),
+            ..Default::default()
+        });
+
+        apply_profile_backup(&mut cfg, &mut history, &[], backup);
+        assert_eq!(cfg.music_playlists.len(), 2);
+        assert_ne!(cfg.music_playlists[0].id, cfg.music_playlists[1].id);
+        assert_eq!(cfg.music_playlists[1].online_tracks.len(), 1);
+        assert_eq!(cfg.music_playlists[1].online_tracks[0].id, "ok");
+        assert_eq!(cfg.online_favorites.len(), 1);
+        assert_eq!(cfg.online_favorites[0].id, "okfav");
     }
 }

@@ -59,6 +59,17 @@ class DownloadForegroundService : Service() {
             },
         )
 
+        val immediateActiveOrPending = app.downloadController.queue.value.count {
+            it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING
+        }
+        val immediateProgress = app.downloadController.progress.value
+        if (intent?.action == actionStopIfIdle(this) || (!immediateProgress.isActive && immediateActiveOrPending == 0)) {
+            if (immediateActiveOrPending == 0 && !immediateProgress.isActive) {
+                stopForegroundAndNotification()
+                return START_NOT_STICKY
+            }
+        }
+
         if (observerJob?.isActive != true) {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             var lastNotifyAtMs = 0L
@@ -73,8 +84,7 @@ class DownloadForegroundService : Service() {
                             it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING
                         }
                         if (!progress.isActive && activeOrPending == 0) {
-                            stopForegroundCompat()
-                            stopSelf()
+                            stopForegroundAndNotification()
                             return@collect
                         }
 
@@ -106,6 +116,15 @@ class DownloadForegroundService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun stopForegroundAndNotification() {
+        stopForegroundCompat()
+        runCatching {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(NOTIFICATION_ID)
+        }
+        stopSelf()
     }
 
     private fun stopForegroundCompat() {
@@ -186,10 +205,30 @@ class DownloadForegroundService : Service() {
         private fun actionCancel(context: Context): String =
             "${context.packageName}.ACTION_CANCEL_DOWNLOADS"
 
+        private fun actionStopIfIdle(context: Context): String =
+            "${context.packageName}.ACTION_STOP_IF_IDLE"
+
         fun ensureStarted(context: Context) {
             runCatching {
                 val intent = Intent(context, DownloadForegroundService::class.java)
                 ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun dismissNotificationIfIdle(context: Context) {
+            val ctrl = (context.applicationContext as? YTPlayerApplication)?.downloadController
+            if (ctrl != null) {
+                val hasActive = ctrl.queue.value.any {
+                    it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING
+                } || ctrl.progress.value.isActive
+                if (hasActive) return
+            }
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIFICATION_ID)
+            }
+            runCatching {
+                context.stopService(Intent(context, DownloadForegroundService::class.java))
             }
         }
     }

@@ -78,6 +78,7 @@ class YTPlayerApplication : Application() {
             libraryRepository = libraryRepository,
             appScope = appScope,
             historyRepository = historyRepository,
+            engineErrorReasonProvider = { currentEngineError() },
         )
         playerController = PlayerController(
             context = this,
@@ -87,7 +88,7 @@ class YTPlayerApplication : Application() {
                 downloadController.fetchRadioWaveEntries(seed) { ensureEngineReady() }
             },
             streamResolver = { item ->
-                runCatching {
+                try {
                     val sr = SearchResultEntry(
                         id = item.id.removePrefix("stream_"),
                         url = item.sourceUrl,
@@ -100,7 +101,11 @@ class YTPlayerApplication : Application() {
                         source = MediaPlatform.fromId(item.sourcePlatform),
                     )
                     downloadController.resolveSearchEntryToMediaEntry(sr) { ensureEngineReady() }
-                }.getOrNull()
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             },
             settingsRepository = settingsRepository,
             potokFetcher = { seed, mood, excludeIds ->
@@ -218,9 +223,13 @@ class YTPlayerApplication : Application() {
         }
     }
 
+    fun clearFailedReadyUpdate(message: String) {
+        _updateState.value = AppUpdateUiState.Error(message)
+    }
+
     fun downloadAppUpdate(
         release: ReleaseUpdateInfo,
-        onReadyToInstall: (File) -> Unit,
+        onReadyToInstall: (File, ReleaseUpdateInfo) -> Unit,
     ) {
         val url = release.apkUrl
         if (url.isNullOrBlank()) {
@@ -234,12 +243,14 @@ class YTPlayerApplication : Application() {
             val res = appUpdateManager.downloadApkToCache(
                 apkUrl = url,
                 fileName = release.apkName ?: "YT-Downloader-${release.tagName}.apk",
+                expectedSize = release.apkSizeBytes,
+                expectedSha256 = release.apkSha256,
             ) { pct ->
                 _updateState.value = AppUpdateUiState.Downloading(release, pct)
             }
             res.onSuccess { apk ->
                 _updateState.value = AppUpdateUiState.ReadyToInstall(apk, release)
-                onReadyToInstall(apk)
+                onReadyToInstall(apk, release)
             }.onFailure { err ->
                 _updateState.value = AppUpdateUiState.Error(
                     err.message ?: "Ошибка скачивания обновления",
@@ -248,9 +259,13 @@ class YTPlayerApplication : Application() {
         }
     }
 
+    fun currentEngineError(): String? =
+        (_engineInitState.value as? EngineInitState.Error)?.message
+
     private fun initializeEngines() {
         synchronized(engineProcessLock) {
             if (_engineInitState.value is EngineInitState.Ready) return
+            _engineInitState.value = EngineInitState.Initializing
             try {
                 syncBundledYtDlpIfUpdated()
                 YoutubeDL.getInstance().init(this)

@@ -75,7 +75,7 @@ pub struct LocalMediaServer {
     cover_map: Arc<RwLock<BoundedCache<CoverBlob>>>,
     proxy_getter: Arc<dyn Fn() -> String + Send + Sync>,
     cached_client: Arc<RwLock<Option<(Option<String>, reqwest::Client)>>>,
-    hls_cache: Arc<AsyncMutex<HashMap<String, Arc<OnceCell<Result<PathBuf, String>>>>>>,
+    hls_cache: Arc<AsyncMutex<HashMap<String, Arc<OnceCell<PathBuf>>>>>,
     hls_order: Arc<AsyncMutex<VecDeque<String>>>,
     hls_dir: Arc<TempDirGuard>,
 }
@@ -574,7 +574,7 @@ async fn get_or_materialize_hls(
             while order.len() > 12 {
                 if let Some(old_tok) = order.pop_front() {
                     if let Some(old_cell) = cache.remove(&old_tok) {
-                        if let Some(Ok(old_path)) = old_cell.get() {
+                        if let Some(old_path) = old_cell.get() {
                             let _ = std::fs::remove_file(old_path);
                         }
                     }
@@ -587,7 +587,7 @@ async fn get_or_materialize_hls(
     };
 
     let res = cell
-        .get_or_init(|| async {
+        .get_or_try_init(|| async {
             let root = &srv.hls_dir.0;
             let _ = tokio::fs::create_dir_all(root).await;
             let hdr_map = build_remote_header_map(&target.headers, None);
@@ -757,7 +757,16 @@ async fn get_or_materialize_hls(
         })
         .await;
 
-    res.clone()
+    match res {
+        Ok(path) => Ok(path.clone()),
+        Err(e) => {
+            let mut cache = srv.hls_cache.lock().await;
+            if cache.get(tok).map(|c| Arc::ptr_eq(c, &cell)).unwrap_or(false) {
+                cache.remove(tok);
+            }
+            Err(e)
+        }
+    }
 }
 
 pub fn parse_http_range(range_hdr: Option<&str>, total: u64) -> (&'static str, u64, u64) {

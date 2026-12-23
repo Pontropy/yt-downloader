@@ -190,6 +190,11 @@ pub fn parse_soundcloud_collection(root: &Value) -> Vec<SearchResultEntry> {
     out
 }
 
+fn append_client_id_param(base_url: &str, client_id: &str) -> String {
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    format!("{base_url}{sep}client_id={}", urlencoding::encode(client_id))
+}
+
 pub async fn resolve_soundcloud_stream(
     track_url: &str,
     track_id: &str,
@@ -209,7 +214,7 @@ pub async fn resolve_soundcloud_stream(
         // 1. Direct transcoding URL (progressive immediately; open HLS saved as fallback)
         if let Some(hint) = stream_hint {
             if let Some(tc_url) = hint.strip_prefix("sc_transcoding:") {
-                let fetch_url = format!("{tc_url}?client_id={}", urlencoding::encode(&cid));
+                let fetch_url = append_client_id_param(tc_url, &cid);
                 if let Ok(resp) = client.get(&fetch_url).send().await {
                     if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
                         unauthorized = true;
@@ -249,7 +254,7 @@ pub async fn resolve_soundcloud_stream(
                     unauthorized = true;
                 } else if let Ok(data) = resp.json::<Value>().await {
                     if let Some(tc_url) = pick_open_transcoding_url(&data) {
-                        let fetch_url = format!("{tc_url}?client_id={}", urlencoding::encode(&cid));
+                        let fetch_url = append_client_id_param(&tc_url, &cid);
                         if let Ok(mr) = client.get(&fetch_url).send().await {
                             if mr.status().as_u16() == 401 || mr.status().as_u16() == 403 {
                                 unauthorized = true;
@@ -386,5 +391,17 @@ mod tests {
         let list = parse_soundcloud_collection(&json);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "sc_2438280756");
+    }
+
+    #[test]
+    fn append_client_id_param_chooses_correct_separator() {
+        assert_eq!(
+            append_client_id_param("https://api-v2.soundcloud.com/media/1/stream/hls", "abc"),
+            "https://api-v2.soundcloud.com/media/1/stream/hls?client_id=abc"
+        );
+        assert_eq!(
+            append_client_id_param("https://api-v2.soundcloud.com/media/1/stream/hls?track_authorization=xyz", "abc"),
+            "https://api-v2.soundcloud.com/media/1/stream/hls?track_authorization=xyz&client_id=abc"
+        );
     }
 }

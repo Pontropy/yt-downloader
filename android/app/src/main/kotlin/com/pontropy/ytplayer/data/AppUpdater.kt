@@ -2,8 +2,17 @@ package com.pontropy.ytplayer.data
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.content.FileProvider
+import java.security.MessageDigest
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -24,6 +33,7 @@ data class ReleaseUpdateInfo(
     val apkName: String?,
     val apkSizeBytes: Long,
     val isNewerThanCurrent: Boolean,
+    val apkSha256: String? = null,
 )
 
 sealed interface AppUpdateUiState {
@@ -134,6 +144,8 @@ object VersionComparator {
             apkUrl = apkUrl,
             apkName = apkName,
             apkSizeBytes = apkSize,
+            apkSha256 = apkAsset?.get("digest")?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.matches(Regex("sha256:[0-9a-fA-F]{64}")) }?.substringAfter(':')?.lowercase(),
             isNewerThanCurrent = isRemoteNewer(currentVersion, effectiveTag),
         )
     }
@@ -164,7 +176,58 @@ object VersionComparator {
     }
 }
 
-class AppUpdateManager(private val context: Context) {
+class AppUpdateManager internal constructor(
+    private val context: Context?,
+    private val apkVerifierOverride: ((File) -> Unit)?,
+) {
+    constructor(context: Context) : this(context, null)
+
+    private data class DownloadCandidate(
+        val url: URL,
+        val isOfficial: Boolean,
+    )
+
+    private fun normalizeExpectedSha256(raw: String?): String? {
+        val cleaned = raw?.trim().orEmpty()
+        if (cleaned.isEmpty()) return null
+        val hex = cleaned.removePrefix("sha256:").removePrefix("SHA256:")
+        require(hex.matches(Regex("[a-fA-F0-9]{64}"))) { "Invalid expected SHA-256 digest" }
+        return hex.lowercase()
+    }
+
+    private fun computeSha256(file: File): String {
+        val sha = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buf = ByteArray(128 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                sha.update(buf, 0, n)
+            }
+        }
+        return sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+
+    private fun verifyApk(apkFile: File) {
+        val override = apkVerifierOverride
+        if (override != null) {
+            override(apkFile)
+        } else {
+            verifyPackageAndSigner(apkFile)
+        }
+    }
+
+    internal fun isTrustedCachedApk(
+        file: File,
+        expectedSize: Long,
+        expectedSha256: String?,
+    ): Boolean {
+        val digest = runCatching { normalizeExpectedSha256(expectedSha256) }.getOrNull() ?: return false
+        if (!file.isFile || expectedSize <= 0L || file.length() != expectedSize) return false
+        val actualDigest = runCatching { computeSha256(file) }.getOrNull() ?: return false
+        if (actualDigest != digest) return false
+        return runCatching { verifyApk(file) }.isSuccess
+    }
 
     suspend fun checkLatestRelease(
         currentVersion: String,
@@ -283,93 +346,248 @@ class AppUpdateManager(private val context: Context) {
     suspend fun downloadApkToCache(
         apkUrl: String,
         fileName: String,
+        expectedSize: Long = 0,
+        expectedSha256: String? = null,
+        onProgress: (Int?) -> Unit,
+    ): Result<File> {
+        val ctx = checkNotNull(context) { "Android context required" }
+        val updatesDir = File(ctx.cacheDir, "updates").apply { mkdirs() }
+        val official = runCatching { URL(apkUrl) }.getOrElse { return Result.failure(it) }
+        val prefix = "/Pontropy/yt-downloader/releases/download/"
+        if (!(official.protocol == "https" && official.host.equals("github.com", true) &&
+                official.port == -1 && official.userInfo == null &&
+                official.path.startsWith(prefix, true))
+        ) {
+            return Result.failure(IllegalArgumentException("Invalid official APK URL"))
+        }
+        val suffix = official.path.substring(prefix.length)
+        val validSuffix = suffix.matches(Regex("""[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.apk""", RegexOption.IGNORE_CASE)) &&
+            suffix.split('/').none { it == "." || it == ".." }
+        val mirrorUrls = if (validSuffix && expectedSize > 0 && !expectedSha256.isNullOrBlank()) {
+            listOf("p-node.xyz", "nl.p-node.xyz").map { host ->
+                URL("https://$host/updates/ytd/android/releases/$suffix")
+            }
+        } else {
+            emptyList()
+        }
+        return downloadApkWithSources(
+            updatesDir = updatesDir,
+            mirrorUrls = mirrorUrls,
+            officialUrl = official,
+            fileName = fileName,
+            expectedSize = expectedSize,
+            expectedSha256 = expectedSha256,
+            probeTimeoutMs = 1500,
+            connectTimeoutMs = 6000,
+            readTimeoutMs = 30000,
+            allowLoopbackHttp = false,
+            onProgress = onProgress,
+        )
+    }
+
+    private fun isAllowedLoopbackUrl(url: URL): Boolean =
+        url.protocol == "http" && url.host.lowercase() in setOf("127.0.0.1", "localhost", "::1")
+
+    internal suspend fun downloadApkWithSources(
+        updatesDir: File,
+        mirrorUrls: List<URL>,
+        officialUrl: URL,
+        fileName: String,
+        expectedSize: Long = 0,
+        expectedSha256: String? = null,
+        probeTimeoutMs: Int = 1500,
+        connectTimeoutMs: Int = 6000,
+        readTimeoutMs: Int = 30000,
+        allowLoopbackHttp: Boolean = false,
         onProgress: (Int?) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val safeName = fileName.replace(Regex("""[^A-Za-z0-9._-]"""), "_")
-                .ifBlank { "YT-Downloader-update.apk" }
+            val digest = normalizeExpectedSha256(expectedSha256)
+            if (!updatesDir.exists()) updatesDir.mkdirs()
+            val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .takeIf { it.endsWith(".apk", true) } ?: "YT-Downloader-update.apk"
             val outFile = File(updatesDir, safeName)
-            val tmpFile = File(updatesDir, "$safeName.part")
 
-            var currentUrl = apkUrl
-            var conn: HttpURLConnection? = null
-            // Follow GitHub release CDN redirects manually across hosts safely.
-            for (hop in 0..5) {
-                val urlObj = URL(currentUrl)
-                val opened = (urlObj.openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = false
-                    connectTimeout = 15_000
-                    readTimeout = 30_000
-                    setRequestProperty("User-Agent", "YT-Downloader-Android")
-                }
-                val code = try {
-                    opened.responseCode
-                } catch (t: Throwable) {
-                    runCatching { opened.disconnect() }
-                    throw t
-                }
-                if (code in 300..399) {
-                    val next = opened.getHeaderField("Location")
-                    opened.disconnect()
-                    if (next.isNullOrBlank()) error("Пустой редирект загрузки APK")
-                    currentUrl = URL(urlObj, next).toString()
+            if (outFile.exists()) {
+                if (isTrustedCachedApk(outFile, expectedSize, digest)) {
+                    onProgress(100)
+                    return@runCatching outFile
                 } else {
-                    conn = opened
-                    break
+                    outFile.delete()
                 }
             }
 
-            val finalConn = conn ?: error("Слишком много редиректов при загрузке APK")
-            try {
-                val code = finalConn.responseCode
-                if (code !in 200..299) error("Ошибка скачивания APK: HTTP $code")
-                val total = finalConn.contentLengthLong
-                var downloaded = 0L
-                var lastPct = -1
-                finalConn.inputStream.use { input ->
-                    tmpFile.outputStream().use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            output.write(buf, 0, read)
-                            downloaded += read
-                            if (total > 0L) {
-                                val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                                if (pct != lastPct) {
-                                    lastPct = pct
-                                    onProgress(pct)
+            val probedMirrors = if (mirrorUrls.isNotEmpty() && digest != null && expectedSize > 0) {
+                coroutineScope {
+                    mirrorUrls.map { url ->
+                        async(Dispatchers.IO) {
+                            val before = System.nanoTime()
+                            val allowedMirrorProtocol = (url.protocol == "https" && url.port == -1 && url.userInfo == null) ||
+                                (allowLoopbackHttp && isAllowedLoopbackUrl(url))
+                            if (!allowedMirrorProtocol) return@async url to Long.MAX_VALUE
+                            val probe = (url.openConnection() as HttpURLConnection).apply {
+                                requestMethod = "HEAD"
+                                instanceFollowRedirects = false
+                                connectTimeout = probeTimeoutMs
+                                readTimeout = probeTimeoutMs
+                                setRequestProperty("Accept-Encoding", "identity")
+                            }
+                            try {
+                                if (probe.responseCode == 200 && probe.contentLengthLong == expectedSize) {
+                                    url to (System.nanoTime() - before)
+                                } else {
+                                    url to Long.MAX_VALUE
                                 }
-                            } else if (lastPct == -1) {
-                                lastPct = -2
-                                onProgress(null)
+                            } catch (_: Exception) {
+                                url to Long.MAX_VALUE
+                            } finally {
+                                probe.disconnect()
                             }
                         }
+                    }.awaitAll()
+                }.filter { it.second != Long.MAX_VALUE }
+                    .sortedBy { it.second }
+                    .map { DownloadCandidate(it.first, isOfficial = false) }
+            } else {
+                emptyList()
+            }
+
+            val candidates = probedMirrors + DownloadCandidate(officialUrl, isOfficial = true)
+            val tmpFile = File.createTempFile("update-", ".apk", updatesDir)
+            var lastError: Exception? = null
+            try {
+                for (candidate in candidates) {
+                    coroutineContext.ensureActive()
+                    tmpFile.delete()
+                    try {
+                        var url = candidate.url
+                        var finalConn: HttpURLConnection? = null
+                        for (hop in 0..5) {
+                            val hostLower = url.host.lowercase()
+                            val allowedHost = if (candidate.isOfficial) {
+                                hostLower in listOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com") ||
+                                    (allowLoopbackHttp && isAllowedLoopbackUrl(url))
+                            } else {
+                                hostLower == candidate.url.host.lowercase()
+                            }
+                            val allowedProto = (url.protocol == "https" && url.port == -1 && url.userInfo == null) ||
+                                (allowLoopbackHttp && isAllowedLoopbackUrl(url))
+                            require(allowedProto && allowedHost) { "Untrusted APK download host" }
+                            val opened = (url.openConnection() as HttpURLConnection).apply {
+                                instanceFollowRedirects = false
+                                connectTimeout = connectTimeoutMs
+                                readTimeout = readTimeoutMs
+                                setRequestProperty("User-Agent", "YT-Downloader-Android")
+                                setRequestProperty("Accept-Encoding", "identity")
+                            }
+                            try {
+                                if (opened.responseCode in 300..399) {
+                                    require(candidate.isOfficial) { "Mirror redirect refused" }
+                                    url = URL(url, opened.getHeaderField("Location") ?: error("Missing redirect URL"))
+                                } else {
+                                    finalConn = opened
+                                    break
+                                }
+                            } finally {
+                                if (finalConn !== opened) opened.disconnect()
+                            }
+                        }
+                        val conn = finalConn ?: error("Too many redirects")
+                        try {
+                            require(conn.responseCode == 200) { "HTTP ${conn.responseCode}" }
+                            val declared = conn.contentLengthLong
+                            require(expectedSize <= 0 || declared <= 0 || declared == expectedSize) { "APK size mismatch" }
+                            val total = if (expectedSize > 0) expectedSize else declared
+                            var count = 0L
+                            var lastPct = -1
+                            val sha = MessageDigest.getInstance("SHA-256")
+                            onProgress(null)
+                            conn.inputStream.use { input ->
+                                tmpFile.outputStream().buffered().use { output ->
+                                    val buf = ByteArray(128 * 1024)
+                                    while (true) {
+                                        coroutineContext.ensureActive()
+                                        val n = input.read(buf)
+                                        if (n < 0) break
+                                        count += n
+                                        require(total <= 0 || count <= total) { "APK larger than expected" }
+                                        sha.update(buf, 0, n)
+                                        output.write(buf, 0, n)
+                                        if (total > 0) {
+                                            val pct = ((count * 100L) / total).toInt().coerceIn(0, 99)
+                                            if (pct != lastPct) { lastPct = pct; onProgress(pct) }
+                                        }
+                                    }
+                                }
+                            }
+                            require(count > 0 && (total <= 0 || count == total)) { "Incomplete APK" }
+                            val actualDigest = sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+                            require(digest == null || actualDigest == digest) { "APK SHA-256 mismatch" }
+                            verifyApk(tmpFile)
+                            if (outFile.exists() && !outFile.delete()) error("Cannot replace cached update")
+                            require(tmpFile.renameTo(outFile)) { "Cannot stage update" }
+                            onProgress(100)
+                            return@runCatching outFile
+                        } finally { conn.disconnect() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        tmpFile.delete()
+                        lastError = e
                     }
                 }
-                if (downloaded <= 0L) error("Получен пустой APK-файл")
-                if (total > 0L && downloaded != total) {
-                    error("Загрузка APK прервана ($downloaded из $total Б)")
-                }
-                if (outFile.exists()) outFile.delete()
-                if (!tmpFile.renameTo(outFile)) {
-                    tmpFile.copyTo(outFile, overwrite = true)
-                    tmpFile.delete()
-                }
-                onProgress(100)
-                outFile
+                throw lastError ?: IllegalStateException("No update source")
             } finally {
-                if (tmpFile.exists()) tmpFile.delete()
-                finalConn.disconnect()
+                tmpFile.delete()
             }
         }
     }
 
-    fun createInstallIntent(apkFile: File): Intent {
+    @Suppress("DEPRECATION")
+    private fun verifyPackageAndSigner(apkFile: File) {
+        val ctx = checkNotNull(context) { "Android context required" }
+        val pm = ctx.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+        val archive = pm.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: error("Invalid APK")
+        val installed = pm.getPackageInfo(ctx.packageName, flags)
+        require(archive.packageName == installed.packageName) { "APK package mismatch" }
+        val archiveSigners = if (Build.VERSION.SDK_INT >= 28) archive.signingInfo?.apkContentsSigners else archive.signatures
+        val installedSigners = if (Build.VERSION.SDK_INT >= 28) installed.signingInfo?.apkContentsSigners else installed.signatures
+        require(!archiveSigners.isNullOrEmpty() && !installedSigners.isNullOrEmpty() &&
+            archiveSigners.toSet() == installedSigners.toSet()) { "APK signing certificate mismatch" }
+    }
+
+    internal fun verifyApkForInstall(
+        apkFile: File,
+        expectedSize: Long = 0L,
+        expectedSha256: String? = null,
+    ) {
+        try {
+            require(apkFile.isFile) { "APK file not found" }
+            if (expectedSize > 0L) {
+                require(apkFile.length() == expectedSize) { "APK size mismatch" }
+            }
+            val digest = normalizeExpectedSha256(expectedSha256)
+            if (digest != null) {
+                require(computeSha256(apkFile) == digest) { "APK SHA-256 mismatch" }
+            }
+            verifyApk(apkFile)
+        } catch (e: Exception) {
+            if (apkFile.isFile) apkFile.delete()
+            throw e
+        }
+    }
+
+    fun createInstallIntent(
+        apkFile: File,
+        expectedSize: Long = 0L,
+        expectedSha256: String? = null,
+    ): Intent {
+        val ctx = checkNotNull(context) { "Android context required" }
+        verifyApkForInstall(apkFile, expectedSize, expectedSha256)
         val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
+            ctx,
+            "${ctx.packageName}.fileprovider",
             apkFile,
         )
         return Intent(Intent.ACTION_VIEW).apply {

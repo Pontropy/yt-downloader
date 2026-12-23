@@ -87,7 +87,7 @@ fun SettingsTabScreen(
     isCheckingSubscriptions: Boolean,
     onCheckAppUpdate: () -> Unit,
     onDownloadAppUpdate: (ReleaseUpdateInfo) -> Unit,
-    onInstallAppUpdate: (File) -> Unit,
+    onInstallAppUpdate: (File, ReleaseUpdateInfo) -> Unit,
     onVideoAudioSelected: (String) -> Unit,
     onDefaultVideoPresetSelected: (QualityPreset) -> Unit,
     onDefaultMusicPresetSelected: (QualityPreset) -> Unit,
@@ -1031,7 +1031,7 @@ fun SettingsTabScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Button(
-                            onClick = { onInstallAppUpdate(updateState.apkFile) },
+                            onClick = { onInstallAppUpdate(updateState.apkFile, updateState.release) },
                             shape = MaterialTheme.shapes.small,
                             modifier = Modifier.fillMaxWidth(),
                         ) {

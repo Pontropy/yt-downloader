@@ -97,7 +97,10 @@ fun DownloadTabScreen(
     onDownloadClick: () -> Unit,
     onCancelClick: () -> Unit,
     onRemoveQueueItem: (String) -> Unit,
-    onClearQueue: () -> Unit,
+    onRetryQueueItem: (String) -> Unit = {},
+    onRetryExportItem: (String) -> Unit = {},
+    retryingExportIds: Set<String> = emptySet(),
+    onClearQueue: (AppSection) -> Unit,
     onOpenSettings: () -> Unit,
     settings: AppSettings,
     engineState: EngineInitState,
@@ -107,7 +110,7 @@ fun DownloadTabScreen(
     historyEntries: List<DownloadHistoryEntry> = emptyList(),
     onRetryHistoryEntry: (DownloadHistoryEntry) -> Unit = {},
     onRemoveHistoryEntry: (String) -> Unit = {},
-    onClearHistory: () -> Unit = {},
+    onClearHistory: (AppSection) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val extraColors = LocalExtraAppColors.current
@@ -471,9 +474,12 @@ fun DownloadTabScreen(
                             label = { Text("История ($totalSectionHistCount)", maxLines = 1, softWrap = false) },
                         )
                     }
-                    val clearAction = when {
-                        !showHistory && sectionQueue.isNotEmpty() -> onClearQueue
-                        showHistory && totalSectionHistCount > 0 -> onClearHistory
+                    val hasClearableQueue = sectionQueue.any {
+                        it.status != QueueItemStatus.PENDING && it.status != QueueItemStatus.DOWNLOADING
+                    }
+                    val clearAction: (() -> Unit)? = when {
+                        !showHistory && hasClearableQueue -> { { onClearQueue(activeSection) } }
+                        showHistory && totalSectionHistCount > 0 -> { { onClearHistory(activeSection) } }
                         else -> null
                     }
                     if (clearAction != null) {
@@ -520,6 +526,9 @@ fun DownloadTabScreen(
             items(sectionQueue, key = { it.id }) { item ->
                 QueueItemCard(
                     item = item,
+                    onRetry = { onRetryQueueItem(item.id) },
+                    onRetryExport = { onRetryExportItem(item.id) },
+                    isExportRetrying = item.id in retryingExportIds,
                     onRemove = { onRemoveQueueItem(item.id) },
                 )
             }
@@ -711,6 +720,9 @@ private fun PreviewCard(previewState: PreviewState) {
 @Composable
 private fun QueueItemCard(
     item: QueueItem,
+    onRetry: () -> Unit,
+    onRetryExport: () -> Unit,
+    isExportRetrying: Boolean = false,
     onRemove: () -> Unit,
 ) {
     val extraColors = LocalExtraAppColors.current
@@ -718,6 +730,7 @@ private fun QueueItemCard(
         QueueItemStatus.PENDING -> Icons.Default.HourglassTop to MaterialTheme.colorScheme.onSurfaceVariant
         QueueItemStatus.DOWNLOADING -> Icons.Default.PlayArrow to MaterialTheme.colorScheme.primary
         QueueItemStatus.DONE -> Icons.Default.CheckCircle to extraColors.success
+        QueueItemStatus.EXPORT_FAILED -> Icons.Default.ErrorOutline to extraColors.warning
         QueueItemStatus.ERROR -> Icons.Default.ErrorOutline to MaterialTheme.colorScheme.error
         QueueItemStatus.CANCELLED -> Icons.Default.Stop to extraColors.warning
     }
@@ -736,7 +749,7 @@ private fun QueueItemCard(
         ) {
             Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
 
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = item.displayTitle,
                     style = MaterialTheme.typography.bodyMedium,
@@ -744,33 +757,73 @@ private fun QueueItemCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val metaText = buildString {
-                    append(item.quality.shortLabel)
-                    append(" • ")
-                    append(AudioLanguages.shortLabel(item.audioCode))
-                    if (item.status == QueueItemStatus.DOWNLOADING && item.stageLabel.isNotBlank()) {
+                if (item.status == QueueItemStatus.EXPORT_FAILED) {
+                    Text(
+                        text = "Сохранено в приложении",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = extraColors.success,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Экспорт не удался" + (item.errorMessage?.let { ": $it" } ?: ""),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    val metaText = buildString {
+                        append(item.quality.shortLabel)
                         append(" • ")
-                        append(item.stageLabel)
-                    } else if (item.durationSeconds > 0) {
-                        append(" • ")
-                        append(formatDurationSeconds(item.durationSeconds))
+                        append(AudioLanguages.shortLabel(item.audioCode))
+                        if (item.stageLabel.isNotBlank() && item.status != QueueItemStatus.PENDING) {
+                            append(" • ")
+                            append(item.stageLabel)
+                        } else if (item.durationSeconds > 0) {
+                            append(" • ")
+                            append(formatDurationSeconds(item.durationSeconds))
+                        }
+                        if (item.errorMessage != null) {
+                            append(" • ")
+                            append(item.errorMessage)
+                        }
                     }
-                    if (item.errorMessage != null) {
-                        append(" • ")
-                        append(item.errorMessage)
-                    }
+                    Text(
+                        text = metaText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (item.status == QueueItemStatus.ERROR) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = if (item.status == QueueItemStatus.ERROR) 2 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                Text(
-                    text = metaText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (item.status == QueueItemStatus.ERROR) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            }
+
+            if (item.status == QueueItemStatus.EXPORT_FAILED) {
+                TextButton(
+                    onClick = onRetryExport,
+                    enabled = !isExportRetrying,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (isExportRetrying) "Экспорт..." else "Экспорт", maxLines = 1, softWrap = false)
+                }
+            } else if (item.status == QueueItemStatus.ERROR || item.status == QueueItemStatus.CANCELLED) {
+                IconButton(onClick = onRetry, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = "Повторить",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
 
             if (item.status != QueueItemStatus.DOWNLOADING) {
