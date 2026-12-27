@@ -113,7 +113,9 @@ fun SettingsTabScreen(
     onCrossfadeChanged: (Int) -> Unit = {},
     onAutoMixWaveToggle: (Boolean) -> Unit = {},
     onSmartFoldersToggle: (Boolean) -> Unit = {},
-    onReorganizeMusicLibrary: suspend () -> Result<Pair<Int, Int>> = { Result.success(0 to 0) },
+    onReorganizeMusicLibrary: suspend () -> Result<com.pontropy.ytplayer.data.ReorganizeReport> = {
+        Result.success(com.pontropy.ytplayer.data.ReorganizeReport(0, 0, emptyList()))
+    },
     onClipboardPromptToggle: (Boolean) -> Unit = {},
     onAutoCheckAppUpdatesToggle: (Boolean) -> Unit = {},
     onExportProfileJson: () -> Unit = {},
@@ -135,6 +137,7 @@ fun SettingsTabScreen(
     var subCheckMessage by remember { mutableStateOf<String?>(null) }
     var reorgBusy by remember { mutableStateOf(false) }
     var reorgMsg by rememberSaveable { mutableStateOf<String?>(null) }
+    var reorgErrorMsg by rememberSaveable { mutableStateOf<String?>(null) }
     var netBusy by remember { mutableStateOf(false) }
     var crossfadeDraft by remember(settings.crossfadeSeconds) {
         mutableIntStateOf(settings.crossfadeSeconds)
@@ -362,11 +365,17 @@ fun SettingsTabScreen(
                         if (!reorgBusy) {
                             reorgBusy = true
                             reorgMsg = null
+                            reorgErrorMsg = null
                             scope.launch {
                                 val r = onReorganizeMusicLibrary()
-                                reorgMsg = r.fold(
-                                    onSuccess = { (m, tot) -> "Перемещено треков: $m из $tot" },
-                                    onFailure = { e -> "Ошибка: ${e.message}" },
+                                r.fold(
+                                    onSuccess = { rep ->
+                                        reorgMsg = "Перемещено треков: ${rep.moved} из ${rep.total}"
+                                        reorgErrorMsg = rep.errors.takeIf { it.isNotEmpty() }?.joinToString("\n")
+                                    },
+                                    onFailure = { e ->
+                                        reorgErrorMsg = "Ошибка: ${e.message}"
+                                    },
                                 )
                                 reorgBusy = false
                             }
@@ -383,6 +392,14 @@ fun SettingsTabScreen(
                         text = msg,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+                reorgErrorMsg?.let { errText ->
+                    Text(
+                        text = errText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(top = 4.dp),
                     )
                 }

@@ -37,6 +37,8 @@ data class PublicExportResult(
 data class ImportedMediaResult(
     val entry: MediaEntry,
     val exportResult: PublicExportResult,
+    val lyricsWarning: String? = null,
+    val pendingLyricsBackupPath: String? = null,
 )
 
 interface PublicFileExporter {
@@ -254,10 +256,19 @@ data class UserPlaylist(
     val createdAtMillis: Long,
 )
 
-internal data class ReorganizeReport(
+data class ReorganizeReport(
     val moved: Int,
     val total: Int,
     val errors: List<String> = emptyList(),
+)
+
+@Serializable
+private data class ReorgJournalEntry(
+    val entryId: String,
+    val oldFilePath: String,
+    val newFilePath: String,
+    val newFileName: String,
+    val newLyricsPath: String? = null,
 )
 
 class MediaLibraryRepository internal constructor(
@@ -289,6 +300,8 @@ class MediaLibraryRepository internal constructor(
     private val subsDir: File = File(mediaDir, "subs").apply { mkdirs() }
     private val indexFile: File = File(rootDir, "library.json")
     private val playlistsFile: File = File(rootDir, "playlists.json")
+    private val reorgJournalFile: File = File(rootDir, "reorg_journal.json")
+    private val pendingLyricsDir: File = File(rootDir, "pending_lyrics")
 
     private val _entries = MutableStateFlow<List<MediaEntry>>(emptyList())
     val entries: StateFlow<List<MediaEntry>> = _entries.asStateFlow()
@@ -302,13 +315,63 @@ class MediaLibraryRepository internal constructor(
     }
 
     private fun loadFromDisk(): List<MediaEntry> {
-        if (!indexFile.exists()) return emptyList()
-        return try {
-            val decoded = json.decodeFromString<List<MediaEntry>>(indexFile.readText())
-            decoded.filter { File(it.filePath).exists() }
-                .sortedByDescending { it.createdAtMillis }
-        } catch (_: Exception) {
+        val rawDecoded = if (!indexFile.exists()) {
             emptyList()
+        } else {
+            try {
+                json.decodeFromString<List<MediaEntry>>(indexFile.readText())
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        val recovered = applyReorgJournalIfPresent(rawDecoded)
+        return recovered.filter { File(it.filePath).exists() }
+            .sortedByDescending { it.createdAtMillis }
+    }
+
+    private fun applyReorgJournalIfPresent(loaded: List<MediaEntry>): List<MediaEntry> {
+        if (!reorgJournalFile.isFile) return loaded
+        val journalEntries = runCatching {
+            json.decodeFromString<List<ReorgJournalEntry>>(reorgJournalFile.readText())
+        }.getOrNull().orEmpty()
+        if (journalEntries.isEmpty()) {
+            runCatching { reorgJournalFile.delete() }
+            return loaded
+        }
+        val byId = journalEntries.associateBy { it.entryId }
+        var changed = false
+        val patched = loaded.map { entry ->
+            val rec = byId[entry.id] ?: return@map entry
+            val oldExists = File(entry.filePath).isFile
+            val newExists = File(rec.newFilePath).isFile
+            if (!oldExists && newExists) {
+                changed = true
+                entry.copy(
+                    filePath = rec.newFilePath,
+                    fileName = rec.newFileName,
+                    lyricsPath = rec.newLyricsPath?.takeIf { File(it).isFile } ?: entry.lyricsPath,
+                )
+            } else {
+                entry
+            }
+        }
+        if (changed) {
+            runCatching { saveToDisk(patched) }
+        }
+        runCatching { reorgJournalFile.delete() }
+        return patched
+    }
+
+    private fun saveReorgJournal(records: List<ReorgJournalEntry>) {
+        if (records.isEmpty()) {
+            runCatching { reorgJournalFile.delete() }
+            return
+        }
+        val tmp = File(reorgJournalFile.parentFile, ".reorg_journal.json.tmp")
+        tmp.writeText(json.encodeToString(records))
+        if (!tmp.renameTo(reorgJournalFile)) {
+            reorgJournalFile.writeText(tmp.readText())
+            tmp.delete()
         }
     }
 
@@ -701,14 +764,27 @@ class MediaLibraryRepository internal constructor(
             }
 
             var actualLrcPath: String? = entry.lyricsPath
+            var lyricsWarning: String? = null
+            var pendingLyricsBackupPath: String? = null
             if (pendingLrc != null) {
                 val (srcLrc, dstLrc) = pendingLrc
-                runCatching {
+                try {
                     moveFileReplacingReserved(srcLrc, dstLrc)
                     actualLrcPath = dstLrc.absolutePath
-                }.onFailure {
+                } catch (err: Throwable) {
                     runCatching { dstLrc.delete() }
                     actualLrcPath = null
+                    // Preserve original .lrc outside stagingDir so retry works after staging cleanup.
+                    val preserved = runCatching {
+                        pendingLyricsDir.mkdirs()
+                        val backup = File(pendingLyricsDir, "${entry.id}.lrc")
+                        if (srcLrc.isFile && srcLrc.canonicalPath != backup.canonicalPath) {
+                            srcLrc.copyTo(backup, overwrite = true)
+                        }
+                        if (backup.isFile && backup.length() > 0L) backup else srcLrc.takeIf { it.isFile }
+                    }.getOrNull() ?: srcLrc.takeIf { it.isFile }
+                    pendingLyricsBackupPath = preserved?.absolutePath
+                    lyricsWarning = "Текст песни не сохранён (${err.message ?: err.javaClass.simpleName})"
                 }
             }
 
@@ -724,22 +800,79 @@ class MediaLibraryRepository internal constructor(
                 saveToDisk(updated)
                 finalEntry = committed
             }
+
+            val savedEntry = checkNotNull(finalEntry)
+            // Export outside the repository mutex. Never mask custom SAF folder failure with MediaStore.
+            val exportResult = exportEntryFile(
+                file = targetFile,
+                ext = ext,
+                isAudio = isAudioTarget,
+                exportPublic = exportPublic,
+                customTreeUri = customTreeUri,
+            )
+            return@withContext ImportedMediaResult(
+                entry = savedEntry,
+                exportResult = exportResult,
+                lyricsWarning = lyricsWarning,
+                pendingLyricsBackupPath = pendingLyricsBackupPath,
+            )
         } finally {
             mutex.withLock {
                 reservedPaths.removeAll(reservedKeysForThisImport.toSet())
             }
         }
+    }
 
-        val savedEntry = checkNotNull(finalEntry)
-        // Export outside the repository mutex. Never mask custom SAF folder failure with MediaStore.
-        val exportResult = exportEntryFile(
-            file = targetFile,
-            ext = ext,
-            isAudio = isAudioTarget,
-            exportPublic = exportPublic,
-            customTreeUri = customTreeUri,
-        )
-        ImportedMediaResult(entry = savedEntry, exportResult = exportResult)
+    suspend fun retryImportLyrics(entryId: String, sourceLrcPath: String): Result<String> = withContext(Dispatchers.IO) {
+        val srcLrc = File(sourceLrcPath)
+        if (!srcLrc.isFile || srcLrc.length() <= 0L) {
+            return@withContext Result.failure(IOException("Исходный файл текста не найден: $sourceLrcPath"))
+        }
+        var reservedLrcKey: String? = null
+        try {
+            val (entry, dstLrc) = mutex.withLock {
+                val target = _entries.value.firstOrNull { it.id == entryId }
+                    ?: return@withContext Result.failure(IllegalStateException("Трек не найден в медиатеке"))
+                val audioFile = File(target.filePath)
+                if (!audioFile.isFile) {
+                    return@withContext Result.failure(IOException("Аудиофайл не найден: ${target.filePath}"))
+                }
+                val candLrc = LyricsClient.lrcSidecarForAudio(audioFile)
+                val key = reservationKey(candLrc)
+                if (key in reservedPaths) {
+                    return@withContext Result.failure(IOException("Файл текста сейчас занят другой операцией"))
+                }
+                reservedPaths.add(key)
+                reservedLrcKey = key
+                target to candLrc
+            }
+            val tmpTarget = File(dstLrc.parentFile, ".${dstLrc.name}.retry.tmp")
+            try {
+                srcLrc.copyTo(tmpTarget, overwrite = true)
+                if (!tmpTarget.isFile || tmpTarget.length() != srcLrc.length()) {
+                    throw IOException("Неполное копирование текста песни")
+                }
+                moveFileReplacingReserved(tmpTarget, dstLrc)
+            } catch (t: Throwable) {
+                runCatching { tmpTarget.delete() }
+                return@withContext Result.failure(t)
+            }
+            mutex.withLock {
+                val updated = _entries.value.map { cur ->
+                    if (cur.id == entry.id) cur.copy(lyricsPath = dstLrc.absolutePath) else cur
+                }
+                _entries.value = updated
+                saveToDisk(updated)
+            }
+            if (srcLrc.parentFile?.canonicalPath == pendingLyricsDir.canonicalPath) {
+                runCatching { srcLrc.delete() }
+            }
+            Result.success(dstLrc.absolutePath)
+        } finally {
+            reservedLrcKey?.let { key ->
+                mutex.withLock { reservedPaths.remove(key) }
+            }
+        }
     }
 
     suspend fun retryExportEntry(
@@ -977,18 +1110,18 @@ class MediaLibraryRepository internal constructor(
         return report.moved to report.total
     }
 
-    internal suspend fun reorganizeMusicLibraryDetailed(
+    suspend fun reorganizeMusicLibraryDetailed(
         onMovedPaths: suspend (Map<String, String>) -> Unit = {},
     ): ReorganizeReport = withContext(Dispatchers.IO) {
         val movedMap = LinkedHashMap<String, String>()
         val errors = mutableListOf<String>()
         val report = fileOpMutex.withLock {
             mediaDir.mkdirs()
-            val snapshot = mutex.withLock { _entries.value.toList() }
-            val updatedById = LinkedHashMap<String, MediaEntry>()
+            val snapshotIds = mutex.withLock { _entries.value.map { it.id } }
             var moved = 0
             var total = 0
-            for (item in snapshot) {
+            for (entryId in snapshotIds) {
+                val item = mutex.withLock { _entries.value.firstOrNull { it.id == entryId } } ?: continue
                 if (!item.isAudioOnly || item.isRemoteStream) continue
                 val src = File(item.filePath)
                 if (!src.isFile) continue
@@ -1055,11 +1188,22 @@ class MediaLibraryRepository internal constructor(
                         if (!lrcCopied) continue
                     }
 
+                    // Write recovery journal BEFORE deleting source audio so a crash never loses the track.
+                    val journalRec = ReorgJournalEntry(
+                        entryId = item.id,
+                        oldFilePath = src.absolutePath,
+                        newFilePath = dest.absolutePath,
+                        newFileName = dest.name,
+                        newLyricsPath = destLrc?.absolutePath ?: item.lyricsPath,
+                    )
+                    runCatching { saveReorgJournal(listOf(journalRec)) }
+
                     // Phase 3: both copies verified — now remove source audio, then source .lrc.
                     val srcDeleted = runCatching { deleteFileChecked(src) && !src.exists() }.getOrDefault(false)
                     if (!srcDeleted) {
                         runCatching { deleteFileChecked(dest) }
                         destLrc?.let { runCatching { deleteFileChecked(it) } }
+                        runCatching { saveReorgJournal(emptyList()) }
                         errors.add(
                             "Не удалось удалить исходный файл ${src.absolutePath}; копии отменены, оригинал и текст оставлены на месте"
                         )
@@ -1078,24 +1222,29 @@ class MediaLibraryRepository internal constructor(
                         newLrcPath = destLrc.absolutePath
                     }
 
+                    // Commit per file using LIVE entry state so concurrent favorite/tag/position edits survive!
+                    mutex.withLock {
+                        val updatedList = _entries.value.map { current ->
+                            if (current.id == item.id) {
+                                current.copy(
+                                    filePath = dest.absolutePath,
+                                    fileName = dest.name,
+                                    lyricsPath = newLrcPath,
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                        _entries.value = updatedList
+                        saveToDisk(updatedList)
+                        runCatching { saveReorgJournal(emptyList()) }
+                    }
                     movedMap[item.filePath] = dest.absolutePath
-                    updatedById[item.id] = item.copy(
-                        filePath = dest.absolutePath,
-                        fileName = dest.name,
-                        lyricsPath = newLrcPath,
-                    )
                     moved++
                 } finally {
                     mutex.withLock {
                         reservedPaths.removeAll(reservedKeys.toSet())
                     }
-                }
-            }
-            if (updatedById.isNotEmpty()) {
-                mutex.withLock {
-                    val updatedList = _entries.value.map { updatedById[it.id] ?: it }
-                    _entries.value = updatedList
-                    saveToDisk(updatedList)
                 }
             }
             ReorganizeReport(moved = moved, total = total, errors = errors)

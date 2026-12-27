@@ -99,6 +99,7 @@ fun DownloadTabScreen(
     onRemoveQueueItem: (String) -> Unit,
     onRetryQueueItem: (String) -> Unit = {},
     onRetryExportItem: (String) -> Unit = {},
+    onRetryLyricsItem: (String) -> Unit = {},
     retryingExportIds: Set<String> = emptySet(),
     onClearQueue: (AppSection) -> Unit,
     onOpenSettings: () -> Unit,
@@ -528,6 +529,7 @@ fun DownloadTabScreen(
                     item = item,
                     onRetry = { onRetryQueueItem(item.id) },
                     onRetryExport = { onRetryExportItem(item.id) },
+                    onRetryLyrics = { onRetryLyricsItem(item.id) },
                     isExportRetrying = item.id in retryingExportIds,
                     onRemove = { onRemoveQueueItem(item.id) },
                 )
@@ -722,6 +724,7 @@ private fun QueueItemCard(
     item: QueueItem,
     onRetry: () -> Unit,
     onRetryExport: () -> Unit,
+    onRetryLyrics: () -> Unit = {},
     isExportRetrying: Boolean = false,
     onRemove: () -> Unit,
 ) {
@@ -799,6 +802,24 @@ private fun QueueItemCard(
                         maxLines = if (item.status == QueueItemStatus.ERROR) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+                item.warningMessage?.takeIf { it.isNotBlank() }?.let { warn ->
+                    Text(
+                        text = "⚠ $warn",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extraColors.warning,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (item.pendingLyricsPath != null) {
+                TextButton(
+                    onClick = onRetryLyrics,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text("Текст", maxLines = 1, softWrap = false)
                 }
             }
 

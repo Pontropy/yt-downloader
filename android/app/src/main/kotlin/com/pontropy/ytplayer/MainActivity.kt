@@ -950,6 +950,9 @@ class MainActivity : ComponentActivity() {
                                                 onRetryExportItem = { id ->
                                                     app.downloadController.retryExport(id)
                                                 },
+                                                onRetryLyricsItem = { id ->
+                                                    app.downloadController.retryLyricsImport(id)
+                                                },
                                                 retryingExportIds = retryingExportIds,
                                                 onClearQueue = { section ->
                                                     app.downloadController.clearFinished(section)
@@ -1432,7 +1435,7 @@ class MainActivity : ComponentActivity() {
                                                 onReorganizeMusicLibrary = {
                                                     app.appScope.async {
                                                         runCatching {
-                                                            app.libraryRepository.reorganizeMusicLibrary { movedMap ->
+                                                            app.libraryRepository.reorganizeMusicLibraryDetailed { movedMap ->
                                                                 app.historyRepository.updateMovedPaths(movedMap)
                                                                 app.playerController.updateMovedPaths(movedMap)
                                                             }

@@ -1117,32 +1117,74 @@
 
   // ── Render Functions ───────────────────────────────────────────────────
 
-  function reconcileLocalQueueWithLibrary(musicLib) {
+  function reconcileLocalQueueWithLibrary(musicLib, movedPathsMap = null) {
     if (!Array.isArray(musicLib)) return;
     if (!musicQueue.length && !lyricsTrack) {
       prevMusicLibCount = musicLib.length;
       return;
     }
+    const movedMap = movedPathsMap && typeof movedPathsMap === "object" ? movedPathsMap : {};
     const byPath = new Map();
-    const byFile = new Map();
-    const byMeta = new Map();
+    const byId = new Map();
+    const idCounts = new Map();
+    const byFileBucket = new Map();
+    const byMetaBucket = new Map();
     for (const item of musicLib) {
       if (item.path) byPath.set(item.path, item);
+      if (item.id) {
+        idCounts.set(item.id, (idCounts.get(item.id) || 0) + 1);
+        byId.set(item.id, item);
+      }
       if (item.filename) {
         const fk = item.filename.toLowerCase();
-        if (!byFile.has(fk)) byFile.set(fk, item);
+        const arr = byFileBucket.get(fk) || [];
+        arr.push(item);
+        byFileBucket.set(fk, arr);
       }
       const mk = trackKeyForDedupe(item);
-      if (mk && !byMeta.has(mk)) byMeta.set(mk, item);
+      if (mk) {
+        const arr = byMetaBucket.get(mk) || [];
+        arr.push(item);
+        byMetaBucket.set(mk, arr);
+      }
     }
+    const resolveMovedPath = (origPath) => {
+      if (!origPath) return null;
+      let cur = origPath;
+      for (let hop = 0; hop < 4; hop++) {
+        const next = movedMap[cur];
+        if (!next || next === cur) break;
+        if (byPath.has(next)) return byPath.get(next);
+        cur = next;
+      }
+      return null;
+    };
+    const sameArtistIfBothKnown = (a, b) => {
+      const aa = String(a?.artist || "").trim().toLowerCase();
+      const ba = String(b?.artist || "").trim().toLowerCase();
+      if (!aa || !ba) return true;
+      return aa === ba;
+    };
     const resolveMatch = (tr) => {
       if (!tr || (!tr.is_local && !tr.path)) return null;
-      return (
-        (tr.path && byPath.get(tr.path)) ||
-        (tr.filename && byFile.get(tr.filename.toLowerCase())) ||
-        byMeta.get(trackKeyForDedupe(tr)) ||
-        null
-      );
+      if (tr.path && byPath.has(tr.path)) return byPath.get(tr.path);
+      const movedHit = resolveMovedPath(tr.path);
+      if (movedHit) return movedHit;
+      if (tr.id && idCounts.get(tr.id) === 1 && byId.has(tr.id)) {
+        const idHit = byId.get(tr.id);
+        if (sameArtistIfBothKnown(tr, idHit)) return idHit;
+      }
+      const mk = trackKeyForDedupe(tr);
+      if (mk && byMetaBucket.has(mk)) {
+        const metaHits = byMetaBucket.get(mk).filter((cand) => sameArtistIfBothKnown(tr, cand));
+        if (metaHits.length === 1) return metaHits[0];
+      }
+      if (tr.filename) {
+        const fileHits = (byFileBucket.get(tr.filename.toLowerCase()) || [])
+          .filter((cand) => sameArtistIfBothKnown(tr, cand));
+        if (fileHits.length === 1) return fileHits[0];
+      }
+      return null;
     };
     const canPruneDeleted = prevMusicLibCount > 0 || musicLib.length > 0;
     const prevActiveTrack = musicIdx >= 0 ? musicQueue[musicIdx] : null;
@@ -1256,7 +1298,7 @@
       if (audioGraphReady && typeof applyEqGains === "function") applyEqGains();
       if (!el("eq-backdrop").classList.contains("hidden") && typeof renderEqModal === "function") renderEqModal();
     }
-    reconcileLocalQueueWithLibrary(s.music_library || []);
+    reconcileLocalQueueWithLibrary(s.music_library || [], s.last_moved_paths || null);
     updateCompressorSettings();
     el("app-version-pill").textContent = `v${s.app_version} · Rust`;
     el("ota-current-ver").textContent = `Текущая версия: v${s.app_version}`;
@@ -3623,7 +3665,7 @@
         if (deck !== curAudio() || !deck.src) return;
         const curTr = musicIdx >= 0 ? musicQueue[musicIdx] : null;
         if (curTr && curTr.is_local && state?.music_library) {
-          reconcileLocalQueueWithLibrary(state.music_library);
+          reconcileLocalQueueWithLibrary(state.music_library, state?.last_moved_paths || null);
           const refreshed = musicIdx >= 0 ? musicQueue[musicIdx] : null;
           if (refreshed && refreshed.stream_url && refreshed.stream_url !== deck.src) {
             deck.src = refreshed.stream_url;

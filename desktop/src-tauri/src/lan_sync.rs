@@ -1179,16 +1179,18 @@ pub async fn pull_tracks_from_phone_lan_selective(
         };
 
         let mut is_same_existing = false;
+        let mut metadata_rejected = false;
         if dest.is_file() {
-            is_same_existing = if smart_folders && !is_vid {
-                true
-            } else {
-                let dest_chk = dest.clone();
-                let item_chk = item.clone();
-                tokio::task::spawn_blocking(move || existing_file_matches_manifest_item(&dest_chk, &item_chk))
-                    .await
-                    .unwrap_or(false)
-            };
+            let dest_chk = dest.clone();
+            let item_chk = item.clone();
+            is_same_existing = tokio::task::spawn_blocking(move || {
+                existing_file_matches_manifest_item(&dest_chk, &item_chk)
+            })
+            .await
+            .unwrap_or(false);
+            if !is_same_existing {
+                metadata_rejected = true;
+            }
         }
 
         let mut existing_match_dest: Option<PathBuf> = if is_same_existing {
@@ -1209,18 +1211,23 @@ pub async fn pull_tracks_from_phone_lan_selective(
                     .unwrap_or(false);
                     if matched {
                         existing_match_dest = Some(cand_path);
+                    } else {
+                        metadata_rejected = true;
                     }
                 }
             }
         }
 
-        let exists_by_key = if is_vid || !smart_folders {
-            existing_match_dest.is_some()
-                || seen_names.contains(&dedup_key)
+        let exists_by_key = if existing_match_dest.is_some() {
+            true
+        } else if metadata_rejected {
+            // Do not let filename cache override an explicit duration/metadata mismatch on disk.
+            false
+        } else if is_vid || !smart_folders {
+            seen_names.contains(&dedup_key)
                 || (artist_low.is_empty() && seen_names.contains(&lower_fname))
         } else {
-            existing_match_dest.is_some()
-                || seen_names.contains(&dedup_key)
+            seen_names.contains(&dedup_key)
                 || (seen_names.contains(&lower_fname) && dest.is_file())
         };
 
@@ -1819,6 +1826,145 @@ mod tests {
 
         mgr.stop();
         let _ = std::fs::remove_dir_all(&dst_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[tokio::test]
+    async fn phone_pull_uses_separate_file_when_seen_names_hits_mismatched_version() {
+        // Minimal valid PCM WAV builder so lofty parses real duration_seconds without external tools.
+        fn make_wav(duration_secs: u32) -> Vec<u8> {
+            let sample_rate: u32 = 8_000;
+            let channels: u16 = 1;
+            let bits_per_sample: u16 = 8;
+            let byte_rate: u32 = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
+            let data_len: u32 = sample_rate * duration_secs;
+            let mut out = Vec::with_capacity(44 + data_len as usize);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(36 + data_len).to_le_bytes());
+            out.extend_from_slice(b"WAVE");
+            out.extend_from_slice(b"fmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&channels.to_le_bytes());
+            out.extend_from_slice(&sample_rate.to_le_bytes());
+            out.extend_from_slice(&byte_rate.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&bits_per_sample.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&data_len.to_le_bytes());
+            out.resize(44 + data_len as usize, 128);
+            out
+        }
+
+        // First verify the real metadata check rejects a duration mismatch (20s local vs 60s remote).
+        // "wav" is allowlisted in allowlisted_media_ext so lofty parses real PCM duration_seconds natively.
+        let src_dir = std::env::temp_dir().join(format!("ytdl_lanver_src_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let phone_wav_bytes = make_wav(60); // 480 KB, 60s real parsed WAV duration
+        let phone_wav = src_dir.join("Versioned.wav");
+        let phone_lrc = src_dir.join("Versioned.lrc");
+        std::fs::write(&phone_wav, &phone_wav_bytes).unwrap();
+        std::fs::write(&phone_lrc, b"[00:01.00]NEW VERSION LRC\n").unwrap();
+        let local_wav_bytes = make_wav(20); // 160 KB, 20s real parsed WAV duration
+
+        let track = MediaLibraryTrack {
+            id: "ver_2".into(),
+            path: phone_wav.to_string_lossy().to_string(),
+            filename: "Versioned.wav".into(),
+            title: "Versioned".into(),
+            artist: "Same Artist".into(),
+            album: "Deluxe".into(),
+            format: "WAV".into(),
+            duration_seconds: 60,
+            duration_label: "1:00".into(),
+            size_bytes: phone_wav_bytes.len() as u64,
+            modified_epoch: 200,
+            stream_url: String::new(),
+            cover_url: None,
+            is_video: false,
+            subtitle_paths: vec![],
+            has_lrc: true,
+            lrc_path: Some(phone_lrc.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+
+        let mgr = LanSyncManager::new();
+        let snap = mgr.start(&[track], &[], &[], ProfileBackup::default()).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", snap.port);
+        let (_, _, manifest) = fetch_phone_lan_manifest(&base, Some(&snap.token)).await.unwrap();
+
+        for smart_folders in [false, true] {
+            let dst_dir = std::env::temp_dir().join(format!(
+                "ytdl_lanver_dst_{}_{}",
+                smart_folders,
+                uuid::Uuid::new_v4()
+            ));
+            let target_dir = if smart_folders {
+                smart_music_target_dir(&dst_dir, "Same Artist", "Deluxe")
+            } else {
+                dst_dir.clone()
+            };
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::fs::write(target_dir.join("Versioned.wav"), &local_wav_bytes).unwrap();
+            std::fs::write(target_dir.join("Versioned.lrc"), b"[00:01.00]ORIGINAL LRC\n").unwrap();
+
+            // Pre-check that lofty sees the duration mismatch (60s remote vs 20s local).
+            assert!(
+                !existing_file_matches_manifest_item(&target_dir.join("Versioned.wav"), &manifest.tracks[0]),
+                "duration mismatch (20s vs 60s) must fail existing_file_matches_manifest_item (smart_folders={smart_folders})"
+            );
+
+            // Populate seen_names cache with the mismatched track's bare and artist-keyed names.
+            let mut existing: HashSet<String> = HashSet::new();
+            existing.insert("versioned.wav".into());
+            existing.insert("same artist::versioned.wav".into());
+
+            let res = pull_tracks_from_phone_lan_selective(
+                &base,
+                &snap.token,
+                &manifest,
+                &dst_dir,
+                &dst_dir,
+                smart_folders,
+                &existing,
+                &HashSet::new(),
+                None,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                res.downloaded_tracks, 1,
+                "mismatched version must NOT be skipped via seen_names (smart_folders={smart_folders})"
+            );
+            assert_eq!(res.skipped_existing, 0);
+            assert_eq!(
+                std::fs::read(target_dir.join("Versioned.wav")).unwrap().len(),
+                local_wav_bytes.len()
+            );
+            assert_eq!(
+                std::fs::read_to_string(target_dir.join("Versioned.lrc")).unwrap(),
+                "[00:01.00]ORIGINAL LRC\n"
+            );
+            let new_wav = std::fs::read_dir(&target_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| {
+                    p.extension().and_then(|e| e.to_str()) == Some("wav")
+                        && p.file_name().and_then(|s| s.to_str()) != Some("Versioned.wav")
+                })
+                .expect("new version must be saved under a distinct filename");
+            assert_eq!(std::fs::read(&new_wav).unwrap().len(), phone_wav_bytes.len());
+            let new_lrc = new_wav.with_extension("lrc");
+            assert_eq!(
+                std::fs::read_to_string(&new_lrc).unwrap(),
+                "[00:01.00]NEW VERSION LRC\n"
+            );
+            let _ = std::fs::remove_dir_all(&dst_dir);
+        }
+
+        mgr.stop();
         let _ = std::fs::remove_dir_all(&src_dir);
     }
 }

@@ -247,6 +247,7 @@ pub struct RuntimeSnapshot {
     pub video_library: Vec<MediaLibraryTrack>,
     pub download_history: Vec<DownloadHistoryEntry>,
     pub lan_sync: LanSyncStateSnapshot,
+    pub last_moved_paths: HashMap<String, String>,
 }
 
 pub struct InnerState {
@@ -285,6 +286,7 @@ pub struct InnerState {
     pub player_seq: u64,
     pub music_scan_seq: u64,
     pub video_scan_seq: u64,
+    pub last_moved_paths: HashMap<String, String>,
     pub app_handle: Option<AppHandle>,
 }
 
@@ -582,6 +584,7 @@ impl InnerState {
             video_library: self.video_library.clone(),
             download_history: self.download_history.clone(),
             lan_sync: self.lan_sync.snapshot(),
+            last_moved_paths: self.last_moved_paths.clone(),
         }
     }
 }
@@ -811,6 +814,7 @@ impl SharedBackend {
             player_seq: 0,
             music_scan_seq: 0,
             video_scan_seq: 0,
+            last_moved_paths: HashMap::new(),
             app_handle: None,
         };
         if let Some(w) = warn {
@@ -4479,6 +4483,19 @@ pub async fn reorganize_music_library_cmd(
     st.config.music_favorites = favorites;
     st.config.play_stats = play_stats;
     st.download_history = history;
+    if !moved_map.is_empty() {
+        for target in st.last_moved_paths.values_mut() {
+            if let Some(next_path) = moved_map.get(target.as_str()) {
+                *target = next_path.clone();
+            }
+        }
+        for (old_p, new_p) in &moved_map {
+            st.last_moved_paths.insert(old_p.clone(), new_p.clone());
+        }
+        if st.last_moved_paths.len() > 2000 {
+            st.last_moved_paths = moved_map.clone();
+        }
+    }
     save_config(&st.config, Some(&st.config_path))?;
     save_history(&st.download_history, Some(&st.history_path))?;
     st.apply_music_library_scan(scan_seq, scanned);
