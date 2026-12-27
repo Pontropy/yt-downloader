@@ -3364,6 +3364,7 @@ class DownloadController(
         } finally {
             var shouldStopNotification = false
             var launchErrToDisplay: String? = null
+            var markDispatcherInactive = false
             synchronized(queueLock) {
                 val fErr = fatalLaunchErrorReason
                 if (fErr != null) {
@@ -3394,7 +3395,7 @@ class DownloadController(
                     }
                     if (dispatcherJob === myJob) {
                         dispatcherJob = null
-                        _isDispatcherActive.value = false
+                        markDispatcherInactive = true
                     }
                 }
             }
@@ -3409,6 +3410,13 @@ class DownloadController(
                 }
                 if (stillIdle) {
                     stopForegroundServiceCallback()
+                }
+            }
+            if (markDispatcherInactive) {
+                synchronized(queueLock) {
+                    if (dispatcherJob == null) {
+                        _isDispatcherActive.value = false
+                    }
                 }
             }
         }
