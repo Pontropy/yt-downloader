@@ -156,7 +156,7 @@ pub fn scan_music_library(music_dir: &Path, server: &LocalMediaServer) -> Vec<Me
     let mut files = Vec::new();
     collect_files_recursive(
         music_dir,
-        &["mp3", "flac", "m4a", "opus", "ogg", "wav"],
+        &["mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"],
         &mut files,
     );
 
@@ -290,12 +290,24 @@ pub fn parse_m3u_playlist_with_base(
             continue;
         }
         let lower_t = t.to_ascii_lowercase();
-        if lower_t.starts_with("http://") || lower_t.starts_with("https://") {
+        if lower_t.starts_with("http://")
+            || lower_t.starts_with("https://")
+            || lower_t.starts_with("spotify-match://")
+        {
             if seen_online.insert(t.to_string()) {
                 let (artist, title) = if let Some((a, b)) = pending_title.split_once(" - ") {
                     (a.trim().to_string(), b.trim().to_string())
                 } else {
                     (String::new(), if pending_title.is_empty() { t.to_string() } else { pending_title.clone() })
+                };
+                let src = if lower_t.starts_with("spotify-match://")
+                    || crate::presets::classify_url(t) == crate::presets::MediaUrlKind::Spotify
+                {
+                    "spotify"
+                } else if crate::presets::classify_url(t) == crate::presets::MediaUrlKind::SoundCloud {
+                    "soundcloud"
+                } else {
+                    "ytmusic"
                 };
                 online_tracks.push(crate::config::OnlineTrackBookmark {
                     id: format!("m3u_{:x}", t.bytes().fold(0u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64))),
@@ -306,7 +318,7 @@ pub fn parse_m3u_playlist_with_base(
                     thumbnail_url: None,
                     duration_seconds: pending_dur,
                     duration_label: format_duration_seconds(pending_dur),
-                    source: "ytmusic".into(),
+                    source: src.into(),
                 });
             }
         } else {
@@ -344,11 +356,29 @@ pub fn parse_m3u_playlist_with_base(
                 .map(|e| {
                     matches!(
                         e.to_ascii_lowercase().as_str(),
-                        "mp3" | "flac" | "m4a" | "opus" | "ogg" | "wav" | "aac" | "mp4" | "mkv" | "webm"
+                        "mp3" | "flac" | "m4a" | "opus" | "ogg" | "wav" | "aac"
                     )
                 })
                 .unwrap_or(false);
-            if ext_ok && resolved_pb.is_file() {
+            let root_ok = if matched.is_some() {
+                true
+            } else if let Ok(canon) = fs::canonicalize(&resolved_pb) {
+                if let Some(bd) = base_dir {
+                    fs::canonicalize(bd).map(|cb| canon.starts_with(&cb)).unwrap_or(false)
+                } else {
+                    !music_lib.is_empty()
+                        && music_lib.iter().any(|m| {
+                            Path::new(&m.path)
+                                .parent()
+                                .and_then(|p| fs::canonicalize(p).ok())
+                                .map(|cp| canon.starts_with(&cp))
+                                .unwrap_or(false)
+                        })
+                }
+            } else {
+                false
+            };
+            if ext_ok && root_ok && resolved_pb.is_file() {
                 let resolved_str = resolved_pb.to_string_lossy().to_string();
                 if !track_paths.contains(&resolved_str) {
                     track_paths.push(resolved_str);
@@ -435,12 +465,38 @@ pub fn smart_music_target_dir(music_root: &Path, artist: &str, album: &str) -> P
     music_root.join(artist_dir).join(album_dir)
 }
 
+pub fn norm_path_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| trimmed.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| trimmed.to_string());
+    if cfg!(windows) {
+        stripped.replace('/', "\\").to_lowercase()
+    } else {
+        stripped
+    }
+}
+
 fn move_target_is_free(audio_candidate: &Path, require_free_lrc: bool) -> bool {
     if audio_candidate.exists() {
         return false;
     }
-    if require_free_lrc && lrc_sidecar_path(audio_candidate).exists() {
+    let target_lrc_exists = lrc_sidecar_path(audio_candidate).exists();
+    if require_free_lrc && target_lrc_exists {
         return false;
+    }
+    if let (Some(parent), Some(stem)) = (audio_candidate.parent(), audio_candidate.file_stem()) {
+        let cand_ext = audio_candidate.extension().and_then(|e| e.to_str()).unwrap_or("");
+        for other_ext in ["mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"] {
+            if !other_ext.eq_ignore_ascii_case(cand_ext) {
+                let sib = parent.join(format!("{}.{}", stem.to_string_lossy(), other_ext));
+                if sib.exists() && (require_free_lrc || target_lrc_exists) {
+                    return false;
+                }
+            }
+        }
     }
     true
 }
@@ -599,25 +655,32 @@ pub fn apply_moved_path_map(
     if moved_map.is_empty() {
         return;
     }
+    let lookup: HashMap<String, &String> = moved_map
+        .iter()
+        .map(|(k, v)| (norm_path_key(k), v))
+        .collect();
+    let resolve = |p: &str| -> Option<&String> {
+        moved_map.get(p).or_else(|| lookup.get(&norm_path_key(p)).copied())
+    };
     for fav in favorites.iter_mut() {
-        if let Some(new_str) = moved_map.get(fav.as_str()) {
+        if let Some(new_str) = resolve(fav.as_str()) {
             *fav = new_str.clone();
         }
     }
     for pl in playlists.iter_mut() {
         for p in pl.track_paths.iter_mut() {
-            if let Some(new_str) = moved_map.get(p.as_str()) {
+            if let Some(new_str) = resolve(p.as_str()) {
                 *p = new_str.clone();
             }
         }
     }
     for h in history.iter_mut() {
-        if let Some(new_str) = moved_map.get(h.file_path.as_str()) {
+        if let Some(new_str) = resolve(h.file_path.as_str()) {
             h.file_path = new_str.clone();
         }
     }
     for stat in play_stats.iter_mut() {
-        if let Some(new_str) = moved_map.get(stat.key.as_str()) {
+        if let Some(new_str) = resolve(stat.key.as_str()) {
             stat.key = new_str.clone();
         }
     }
@@ -630,7 +693,7 @@ pub fn reorganize_music_library_with_errors(
     let mut files = Vec::new();
     collect_files_recursive(
         music_root,
-        &["mp3", "flac", "m4a", "opus", "ogg", "wav"],
+        &["mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"],
         &mut files,
     );
     let mut moved = 0usize;
@@ -1043,5 +1106,56 @@ mod tests {
     fn sanitize_folder_segment_guards_reserved_name_with_extension() {
         assert_eq!(sanitize_folder_segment("NUL.txt", "fallback"), "NUL_.txt");
         assert_eq!(sanitize_folder_segment("con.mp3", "fallback"), "con_.mp3");
+    }
+
+    #[test]
+    fn apply_moved_path_map_handles_windows_case_and_slashes() {
+        let mut pls = vec![MusicPlaylist {
+            id: "p1".into(),
+            name: "Mix".into(),
+            track_paths: vec![if cfg!(windows) { "c:/music/Track.mp3".into() } else { "/music/Track.mp3".into() }],
+            online_tracks: vec![],
+        }];
+        let mut favs = vec![if cfg!(windows) { "c:\\music\\Track.mp3".into() } else { "/music/Track.mp3".into() }];
+        let mut hist = vec![];
+        let mut stats = vec![];
+        let mut map = HashMap::new();
+        map.insert(
+            if cfg!(windows) { "C:\\Music\\Track.mp3".into() } else { "/music/Track.mp3".into() },
+            if cfg!(windows) { "C:\\Music\\Artist\\Album\\Track.mp3".into() } else { "/music/Artist/Album/Track.mp3".into() },
+        );
+        apply_moved_path_map(&map, &mut pls, &mut favs, &mut hist, &mut stats);
+        let expected = if cfg!(windows) { "C:\\Music\\Artist\\Album\\Track.mp3" } else { "/music/Artist/Album/Track.mp3" };
+        assert_eq!(pls[0].track_paths[0], expected);
+        assert_eq!(favs[0], expected);
+    }
+
+    #[test]
+    fn m3u_import_supports_spotify_match_detects_sources_and_blocks_video_or_outside_paths() {
+        let root = std::env::temp_dir().join(format!("ytdl_m3u_b2_in_{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("ytdl_m3u_b2_out_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let ok_mp3 = root.join("ok.mp3");
+        let vid_mp4 = root.join("clip.mp4");
+        let out_mp3 = outside.join("secret.mp3");
+        fs::write(&ok_mp3, b"ID3").unwrap();
+        fs::write(&vid_mp4, b"mp4").unwrap();
+        fs::write(&out_mp3, b"ID3").unwrap();
+
+        let raw = format!(
+            "#EXTM3U\n#PLAYLIST:Mix\nok.mp3\nclip.mp4\n{}\nspotify-match://Daft%20Punk%20-%20One%20More%20Time\nhttps://soundcloud.com/artist/track\nhttps://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT\n",
+            out_mp3.display()
+        );
+        let parsed = parse_m3u_playlist_with_base(&raw, "fb", &[], Some(&root));
+        assert_eq!(parsed.track_paths.len(), 1);
+        assert!(parsed.track_paths[0].ends_with("ok.mp3"));
+        assert_eq!(parsed.online_tracks.len(), 3);
+        assert_eq!(parsed.online_tracks[0].source, "spotify");
+        assert_eq!(parsed.online_tracks[1].source, "soundcloud");
+        assert_eq!(parsed.online_tracks[2].source, "spotify");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

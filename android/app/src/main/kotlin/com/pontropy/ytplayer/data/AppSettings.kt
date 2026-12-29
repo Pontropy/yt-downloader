@@ -100,13 +100,22 @@ object CustomEqPresetSerializer : KSerializer<CustomEqPreset> {
         }
         val isDesktopBands = obj["bands_db"] == null && obj["bands"] != null
         val rawBands = (obj["bands_db"] as? JsonArray) ?: (obj["bands"] as? JsonArray)
-        val bandsMb = rawBands?.mapNotNull { el ->
+        val rawBandsMb = rawBands?.mapNotNull { el ->
             val p = el as? JsonPrimitive ?: return@mapNotNull null
             val d = p.doubleOrNull ?: return@mapNotNull null
             if (!d.isFinite()) return@mapNotNull 0
             val mb = if (isDesktopBands && abs(d) <= 24.0) (d * 100.0).roundToInt() else d.roundToInt()
             mb.coerceIn(-1500, 1500)
         } ?: emptyList()
+        val bandsMb = if (rawBandsMb.size == 10) {
+            List(5) { i ->
+                ((rawBandsMb[i * 2] + rawBandsMb[i * 2 + 1]) / 2.0)
+                    .roundToInt()
+                    .coerceIn(-1500, 1500)
+            }
+        } else {
+            rawBandsMb
+        }
         val loudness = obj.intVal("loudness_gain_mb") ?: 0
         return CustomEqPreset(id = id, name = name, bandsDb = bandsMb, loudnessGainMb = loudness)
     }
@@ -377,6 +386,7 @@ data class AppSettings(
     val customEqPresets: List<CustomEqPreset> = emptyList(),
     val onlineBookmarks: List<OnlineTrackBookmark> = emptyList(),
     val playStats: List<PlayStatEntry> = emptyList(),
+    val listeningDays: Map<Long, List<Long>> = emptyMap(),
     val savedLanPeers: List<SavedLanPeer> = emptyList(),
 ) {
     val defaultVideoPreset: QualityPreset
@@ -438,6 +448,7 @@ class AppSettingsRepository(private val context: Context) {
         val WIDGET_THEME = stringPreferencesKey("widget_theme")
         val CUSTOM_EQ_PRESETS = stringPreferencesKey("custom_eq_presets")
         val ONLINE_BOOKMARKS = stringPreferencesKey("online_bookmarks")
+        val DAILY = stringPreferencesKey("listening_days")
         val PLAY_STATS = stringPreferencesKey("play_stats")
         val SAVED_LAN_PEERS = stringPreferencesKey("saved_lan_peers")
     }
@@ -524,6 +535,7 @@ class AppSettingsRepository(private val context: Context) {
             onlineBookmarks = prefs[Keys.ONLINE_BOOKMARKS]?.let { raw ->
                 runCatching { json.decodeFromString<List<OnlineTrackBookmark>>(raw) }.getOrNull()
             } ?: emptyList(),
+            listeningDays = prefs[Keys.DAILY]?.let { runCatching { json.decodeFromString<Map<Long,List<Long>>>(it) }.getOrNull() }.orEmpty(),
             playStats = prefs[Keys.PLAY_STATS]?.let { raw ->
                 runCatching { json.decodeFromString<List<PlayStatEntry>>(raw) }.getOrNull()
             } ?: emptyList(),
@@ -914,6 +926,20 @@ class AppSettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun removePlaylistFromBookmarks(playlistId: String) {
+        if (playlistId.isBlank()) return
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.ONLINE_BOOKMARKS]?.let { raw ->
+                runCatching { json.decodeFromString<List<OnlineTrackBookmark>>(raw) }.getOrNull()
+            }.orEmpty()
+            val updated = current.mapNotNull { bm ->
+                val remaining = bm.playlistIds.filterNot { it == playlistId }
+                if (!bm.isFavorite && remaining.isEmpty()) null else bm.copy(playlistIds = remaining)
+            }
+            prefs[Keys.ONLINE_BOOKMARKS] = json.encodeToString(updated)
+        }
+    }
+
     suspend fun recordPlayStat(
         mediaKey: String,
         title: String,
@@ -929,6 +955,8 @@ class AppSettingsRepository(private val context: Context) {
             }.orEmpty().toMutableList()
             val idx = current.indexOfFirst { it.mediaKey == mediaKey }
             val now = System.currentTimeMillis()
+            val days = prefs[Keys.DAILY]?.let { runCatching { json.decodeFromString<Map<Long,List<Long>>>(it) }.getOrNull() }.orEmpty()
+            prefs[Keys.DAILY] = json.encodeToString(ListeningDays.record(days, now / 86400000L, incrementPlayCount, addSeconds))
             if (idx >= 0) {
                 val old = current[idx]
                 current[idx] = old.copy(
@@ -987,7 +1015,7 @@ class AppSettingsRepository(private val context: Context) {
     }
 
     suspend fun clearPlayStats() {
-        context.settingsDataStore.edit { it[Keys.PLAY_STATS] = json.encodeToString(emptyList<PlayStatEntry>()) }
+        context.settingsDataStore.edit { it.remove(Keys.DAILY); it[Keys.PLAY_STATS] = json.encodeToString(emptyList<PlayStatEntry>()) }
     }
 
     suspend fun upsertSavedLanPeer(ip: String, port: Int, name: String) {

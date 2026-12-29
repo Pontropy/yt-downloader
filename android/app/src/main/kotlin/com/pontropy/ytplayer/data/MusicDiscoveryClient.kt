@@ -333,6 +333,16 @@ object MusicDiscoveryClient {
      * Queries YouTube Music, SoundCloud, and Spotify/iTunes metadata in parallel for a single track
      * so the user can see which platforms actually host it, preview streams, and choose the download source.
      */
+    internal fun prioritizeMeasured(options: List<VerifiedTrackSource>, rates: Map<String,Int>) =
+        options.map { item ->
+            val rate = rates[item.entry.url]
+            item.copy(qualityBadge = when {
+                rate==null -> "Совпадение " + item.matchScore + "%"
+                rate>0 -> "$rate кбит/с"
+                else -> "Аудио доступно"
+            })
+        }.sortedByDescending { rates[it.entry.url] ?: -1 }
+
     suspend fun probeTrackSources(anchor: SearchResultEntry): MusicSourceProbeState.Loaded = coroutineScope {
         val searchQuery = buildNormalizedTrackQuery(anchor)
 
@@ -401,8 +411,10 @@ object MusicDiscoveryClient {
         MusicSourceProbeState.Loaded(
             anchor = anchor,
             candidates = candidates.sortedWith(
-                compareByDescending<VerifiedTrackSource> { it.entry.url == anchor.url }
-                    .thenByDescending { it.matchScore }
+                compareByDescending<VerifiedTrackSource> { it.matchScore }
+                    .thenBy { if (anchor.durationSeconds > 0 && it.entry.durationSeconds > 0)
+                        kotlin.math.abs(it.entry.durationSeconds - anchor.durationSeconds) else Int.MAX_VALUE }
+                    .thenByDescending { it.entry.url == anchor.url }
             ),
             spotifyMetadata = spotifyMeta,
         )

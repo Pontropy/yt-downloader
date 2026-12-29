@@ -222,3 +222,35 @@ def test_resolve_item_output_dir_splits_video_by_format_and_keeps_audio_flat(
         resolved = resolve_item_output_dir(music_root, audio_quality)
         assert resolved == music_root
         assert resolved.is_dir()
+
+
+def test_save_config_preserves_unknown_desktop_tauri_keys(tmp_path: Path) -> None:
+    import json
+    from dataclasses import replace
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "theme": "tokyo-night",
+                "eq_bands": [1.0, 2.0, 3.0],
+                "custom_desktop_key": {"keep": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded, warn = load_config(cfg_path)
+    assert warn is None
+    updated = replace(loaded, max_concurrent=2, sponsorblock_enabled=True, download_subtitles=True)
+    save_config(updated, cfg_path)
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert raw["max_concurrent"] == 2
+    assert raw["sponsorblock_enabled"] is True
+    assert raw["download_subtitles"] is True
+    assert raw["eq_bands"] == [1.0, 2.0, 3.0]
+    assert raw["custom_desktop_key"] == {"keep": True}
+    # Verify replace() keeps existing list fields intact
+    replaced = replace(updated, theme="crimson-black")
+    assert replaced.sponsorblock_enabled is True
+    assert replaced.download_subtitles is True
+    assert replaced.custom_search_presets == updated.custom_search_presets

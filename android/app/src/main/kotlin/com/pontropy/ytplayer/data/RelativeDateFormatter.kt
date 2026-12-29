@@ -9,8 +9,7 @@ import kotlin.math.roundToInt
 object RelativeDateFormatter {
 
     private val numberUnitRegex = Regex(
-        """(\d+)\s*(months?|mos?|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|wks?|years?|yrs?|секунд\p{L}*|сек|минут\p{L}*|мин|час\p{L}*|дн\p{L}*|день|дня|недел\p{L}*|нед|месяц\p{L}*|мес|год\p{L}*|лет|[smhdwyч])""",
-        RegexOption.IGNORE_CASE,
+        """(?<![\p{L}\p{N}])(\d+)\s*((?i:months?|mos?|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|wks?|years?|yrs?|секунд\p{L}*|сек|минут\p{L}*|мин|час\p{L}*|дн\p{L}*|день|дня|недел\p{L}*|нед|месяц\p{L}*|мес|год\p{L}*|лет)|[smhdwyч])(?![\p{L}\p{N}])""",
     )
 
     private val relativeWordRegex = Regex(
@@ -19,12 +18,13 @@ object RelativeDateFormatter {
     )
 
     fun looksLikeRelativeDate(raw: String?): Boolean {
-        val low = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val trimmed = raw?.trim().orEmpty()
+        val low = trimmed.lowercase(Locale.ROOT)
         if (low.isBlank()) return false
         if ("view" in low || "просмотр" in low || "subscriber" in low || "подписчик" in low) {
             return false
         }
-        return relativeWordRegex.containsMatchIn(low) || numberUnitRegex.containsMatchIn(low)
+        return relativeWordRegex.containsMatchIn(low) || numberUnitRegex.containsMatchIn(trimmed)
     }
 
     fun formatFromRaw(
@@ -73,7 +73,7 @@ object RelativeDateFormatter {
             return "только что"
         }
 
-        val match = numberUnitRegex.find(lower) ?: return text
+        val match = numberUnitRegex.find(text) ?: return text
         val value = match.groupValues[1].toDoubleOrNull()?.roundToInt() ?: return text
         val unit = match.groupValues[2].lowercase(Locale.ROOT)
 

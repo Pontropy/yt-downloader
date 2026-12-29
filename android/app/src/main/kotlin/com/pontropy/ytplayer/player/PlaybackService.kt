@@ -25,6 +25,7 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionError
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -85,7 +86,11 @@ class PlaybackService : MediaLibraryService() {
         val defaultFactory = DefaultMediaSourceFactory(createDataSourceFactory(DEFAULT_HTTP_USER_AGENT))
         var customDrmProvider: DrmSessionManagerProvider? = null
         var customErrorPolicy: LoadErrorHandlingPolicy? = null
-        val factoryCache = ConcurrentHashMap<String, DefaultMediaSourceFactory>()
+        val factoryCacheLock = Any()
+        val factoryCache = object : LinkedHashMap<String, DefaultMediaSourceFactory>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DefaultMediaSourceFactory>?): Boolean =
+                size > MAX_FACTORY_CACHE_ENTRIES
+        }
 
         return object : MediaSource.Factory {
             override fun setDrmSessionManagerProvider(
@@ -93,7 +98,9 @@ class PlaybackService : MediaLibraryService() {
             ): MediaSource.Factory {
                 customDrmProvider = drmSessionManagerProvider
                 defaultFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
-                factoryCache.values.forEach { it.setDrmSessionManagerProvider(drmSessionManagerProvider) }
+                synchronized(factoryCacheLock) {
+                    factoryCache.values.forEach { it.setDrmSessionManagerProvider(drmSessionManagerProvider) }
+                }
                 return this
             }
 
@@ -102,27 +109,19 @@ class PlaybackService : MediaLibraryService() {
             ): MediaSource.Factory {
                 customErrorPolicy = loadErrorHandlingPolicy
                 defaultFactory.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
-                factoryCache.values.forEach { it.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy) }
+                synchronized(factoryCacheLock) {
+                    factoryCache.values.forEach { it.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy) }
+                }
                 return this
             }
 
             override fun getSupportedTypes(): IntArray = defaultFactory.supportedTypes
 
             override fun createMediaSource(mediaItem: MediaItem): MediaSource {
-                val extras = mediaItem.mediaMetadata.extras ?: mediaItem.requestMetadata.extras
-                val audioUrl = extras?.getString(EXTRA_AUDIO_STREAM_URL)?.trim()?.takeIf { it.isNotBlank() }
-                val itemUa = extras?.getString(EXTRA_STREAM_USER_AGENT)?.trim()?.takeIf { it.isNotBlank() }
-                val headersBundle = extras?.getBundle(EXTRA_STREAM_HEADERS)
-                val headersMap = if (headersBundle != null && !headersBundle.isEmpty) {
-                    buildMap<String, String> {
-                        for (key in headersBundle.keySet()) {
-                            val value = headersBundle.getString(key)
-                            if (!value.isNullOrBlank()) put(key, value)
-                        }
-                    }
-                } else {
-                    emptyMap()
-                }
+                val cfg = getPrivateStreamConfig(mediaItem.mediaId)
+                val audioUrl = cfg?.audioStreamUrl?.trim()?.takeIf { it.isNotBlank() }
+                val itemUa = cfg?.userAgent?.trim()?.takeIf { it.isNotBlank() }
+                val headersMap = cfg?.headers.orEmpty()
                 val itemFactory = if (itemUa != null || headersMap.isNotEmpty()) {
                     val effectiveUa = itemUa ?: DEFAULT_HTTP_USER_AGENT
                     val cacheKey = buildString {
@@ -131,10 +130,12 @@ class PlaybackService : MediaLibraryService() {
                             append('|').append(k).append('=').append(v)
                         }
                     }
-                    factoryCache.getOrPut(cacheKey) {
-                        DefaultMediaSourceFactory(createDataSourceFactory(effectiveUa, headersMap)).apply {
-                            customDrmProvider?.let(::setDrmSessionManagerProvider)
-                            customErrorPolicy?.let(::setLoadErrorHandlingPolicy)
+                    synchronized(factoryCacheLock) {
+                        factoryCache.getOrPut(cacheKey) {
+                            DefaultMediaSourceFactory(createDataSourceFactory(effectiveUa, headersMap)).apply {
+                                customDrmProvider?.let(::setDrmSessionManagerProvider)
+                                customErrorPolicy?.let(::setLoadErrorHandlingPolicy)
+                            }
                         }
                     }
                 } else {
@@ -302,21 +303,23 @@ class PlaybackService : MediaLibraryService() {
             )
             .build()
 
-    private fun entryToPlayableItem(entry: MediaEntry): MediaItem {
+    private fun entryToPlayableItem(entry: MediaEntry, includeArtworkData: Boolean = true): MediaItem {
         val uri = entry.streamUrl?.takeIf { it.isNotBlank() }?.let(Uri::parse)
             ?: entry.filePath.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)) }
             ?: Uri.EMPTY
-        val extras = Bundle().apply {
-            putEntryStreamExtras(this, entry)
+        registerPrivateStreamConfig(entry.id, entry)
+        val artworkBytes = if (includeArtworkData) {
+            runCatching {
+                val thumb = entry.thumbnailUrl.orEmpty()
+                if (thumb.startsWith("file://", ignoreCase = true)) {
+                    Uri.parse(thumb).path?.let(::File)?.takeIf { it.isFile && it.length() in 256L..512_000L }?.readBytes()
+                } else {
+                    null
+                }
+            }.getOrNull()
+        } else {
+            null
         }
-        val artworkBytes = runCatching {
-            val thumb = entry.thumbnailUrl.orEmpty()
-            if (thumb.startsWith("file://", ignoreCase = true)) {
-                Uri.parse(thumb).path?.let(::File)?.takeIf { it.isFile && it.length() in 256L..512_000L }?.readBytes()
-            } else {
-                null
-            }
-        }.getOrNull()
         val builder = MediaItem.Builder()
             .setMediaId(entry.id)
             .setUri(uri)
@@ -333,22 +336,9 @@ class PlaybackService : MediaLibraryService() {
                         if (artworkBytes != null) {
                             setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                         }
-                        if (!extras.isEmpty) {
-                            setExtras(extras)
-                        }
                     }
                     .build(),
             )
-            .apply {
-                if (!extras.isEmpty) {
-                    setRequestMetadata(
-                        MediaItem.RequestMetadata.Builder()
-                            .setMediaUri(uri)
-                            .setExtras(extras)
-                            .build()
-                    )
-                }
-            }
         val subConfigs = buildSubtitleConfigurations(entry)
         if (subConfigs.isNotEmpty()) {
             builder.setSubtitleConfigurations(subConfigs)
@@ -364,6 +354,49 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<LibraryResult<MediaItem>> {
             val root = entryToBrowsableItem(AUTO_ROOT, "YT Downloader", "Медиатека и Поток")
             return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+        }
+
+        override fun onGetItem(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            mediaId: String,
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val app = applicationContext as? YTPlayerApplication
+            val entries = app?.libraryRepository?.entries?.value.orEmpty()
+            val playlists = app?.libraryRepository?.playlists?.value.orEmpty()
+            return when {
+                mediaId == AUTO_ROOT -> Futures.immediateFuture(
+                    LibraryResult.ofItem(entryToBrowsableItem(AUTO_ROOT, "YT Downloader", "Медиатека и Поток"), null)
+                )
+                mediaId == AUTO_POTOK -> Futures.immediateFuture(
+                    LibraryResult.ofItem(entryToBrowsableItem(AUTO_POTOK, "🌊 Поток (Beta)", "Случайные любимые и миксы"), null)
+                )
+                mediaId == AUTO_FAVORITES -> Futures.immediateFuture(
+                    LibraryResult.ofItem(entryToBrowsableItem(AUTO_FAVORITES, "⭐ Избранное", "${entries.count { it.isAudioOnly && it.isFavorite }} треков"), null)
+                )
+                mediaId == AUTO_MUSIC -> Futures.immediateFuture(
+                    LibraryResult.ofItem(entryToBrowsableItem(AUTO_MUSIC, "🎵 Вся музыка", "${entries.count { it.isAudioOnly }} треков"), null)
+                )
+                mediaId == AUTO_PLAYLISTS -> Futures.immediateFuture(
+                    LibraryResult.ofItem(entryToBrowsableItem(AUTO_PLAYLISTS, "📋 Плейлисты", "${playlists.size} списков"), null)
+                )
+                mediaId.startsWith(AUTO_PLAYLIST_PREFIX) -> {
+                    val pl = playlists.firstOrNull { it.id == mediaId.removePrefix(AUTO_PLAYLIST_PREFIX) }
+                    if (pl != null) {
+                        Futures.immediateFuture(LibraryResult.ofItem(entryToBrowsableItem(mediaId, pl.name, "${pl.entryIds.size} треков"), null))
+                    } else {
+                        Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+                    }
+                }
+                else -> {
+                    val entry = entries.firstOrNull { it.id == mediaId || it.id == mediaId.removePrefix("stream_") }
+                    if (entry != null) {
+                        Futures.immediateFuture(LibraryResult.ofItem(entryToPlayableItem(entry, includeArtworkData = false), null))
+                    } else {
+                        Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+                    }
+                }
+            }
         }
 
         override fun onGetChildren(
@@ -395,12 +428,12 @@ class PlaybackService : MediaLibraryService() {
                             entries.filter { it.isAudioOnly && it.isFavorite },
                             page,
                             pageSize,
-                        ).map(::entryToPlayableItem)
+                        ).map { entryToPlayableItem(it, includeArtworkData = false) }
                         parentId == AUTO_MUSIC -> paginateLibraryItems(
                             entries.filter { it.isAudioOnly },
                             page,
                             pageSize,
-                        ).map(::entryToPlayableItem)
+                        ).map { entryToPlayableItem(it, includeArtworkData = false) }
                         parentId == AUTO_POTOK -> {
                             val now = System.currentTimeMillis()
                             val curCache = autoPotokCache
@@ -412,7 +445,8 @@ class PlaybackService : MediaLibraryService() {
                             } else {
                                 curCache.entries
                             }
-                            paginateLibraryItems(effectiveEntries, page, pageSize).map(::entryToPlayableItem)
+                            paginateLibraryItems(effectiveEntries, page, pageSize)
+                                .map { entryToPlayableItem(it, includeArtworkData = false) }
                         }
                         parentId == AUTO_PLAYLISTS -> paginateLibraryItems(playlists, page, pageSize).map { pl ->
                             entryToBrowsableItem("$AUTO_PLAYLIST_PREFIX${pl.id}", pl.name, "${pl.entryIds.size} треков")
@@ -422,7 +456,8 @@ class PlaybackService : MediaLibraryService() {
                             val pl = playlists.firstOrNull { it.id == plId }
                             val byId = entries.associateBy { it.id }
                             val plEntries = pl?.entryIds?.mapNotNull { byId[it] }.orEmpty()
-                            paginateLibraryItems(plEntries, page, pageSize).map(::entryToPlayableItem)
+                            paginateLibraryItems(plEntries, page, pageSize)
+                                .map { entryToPlayableItem(it, includeArtworkData = false) }
                         }
                         else -> emptyList()
                     }
@@ -487,25 +522,53 @@ class PlaybackService : MediaLibraryService() {
         super.onDestroy()
     }
 
+    internal data class StreamRequestConfig(
+        val audioStreamUrl: String?,
+        val userAgent: String?,
+        val headers: Map<String, String>,
+    )
+
     companion object {
         const val EXTRA_AUDIO_STREAM_URL = "extra_audio_stream_url"
         const val EXTRA_STREAM_USER_AGENT = "extra_stream_user_agent"
         const val EXTRA_STREAM_HEADERS = "extra_stream_headers"
+        private const val MAX_STREAM_CONFIG_ENTRIES = 64
+        private const val MAX_FACTORY_CACHE_ENTRIES = 16
+        private val privateStreamLock = Any()
+        private val privateStreamConfigs =
+            object : LinkedHashMap<String, StreamRequestConfig>(MAX_STREAM_CONFIG_ENTRIES, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamRequestConfig>?): Boolean =
+                    size > MAX_STREAM_CONFIG_ENTRIES
+            }
 
-        fun putEntryStreamExtras(extras: Bundle, entry: MediaEntry) {
-            entry.audioStreamUrl?.takeIf { it.isNotBlank() }?.let {
-                extras.putString(EXTRA_AUDIO_STREAM_URL, it)
-            }
-            entry.streamUserAgent?.takeIf { it.isNotBlank() }?.let {
-                extras.putString(EXTRA_STREAM_USER_AGENT, it)
-            }
-            if (entry.streamHeaders.isNotEmpty()) {
-                val hdrBundle = Bundle()
+        /** Keeps authenticated headers and secondary DASH URLs in process-private memory (never exported Binder extras). */
+        fun registerPrivateStreamConfig(mediaId: String, entry: MediaEntry) {
+            val cleanHeaders = buildMap<String, String> {
                 entry.streamHeaders.forEach { (k, v) ->
-                    if (k.isNotBlank() && v.isNotBlank()) hdrBundle.putString(k, v)
+                    if (k.isNotBlank() && v.isNotBlank()) put(k, v)
                 }
-                if (!hdrBundle.isEmpty) extras.putBundle(EXTRA_STREAM_HEADERS, hdrBundle)
             }
+            val audioUrl = entry.audioStreamUrl?.trim()?.takeIf { it.isNotBlank() }
+            val ua = entry.streamUserAgent?.trim()?.takeIf { it.isNotBlank() }
+            synchronized(privateStreamLock) {
+                if (audioUrl == null && ua == null && cleanHeaders.isEmpty()) {
+                    privateStreamConfigs.remove(mediaId)
+                } else {
+                    privateStreamConfigs[mediaId] = StreamRequestConfig(audioUrl, ua, cleanHeaders)
+                }
+            }
+        }
+
+        internal fun getPrivateStreamConfig(mediaId: String): StreamRequestConfig? =
+            synchronized(privateStreamLock) { privateStreamConfigs[mediaId] }
+
+        internal fun clearPrivateStreamConfigs() {
+            synchronized(privateStreamLock) { privateStreamConfigs.clear() }
+        }
+
+        /** Intentionally does NOT write credentials/stream URLs into exported MediaMetadata/RequestMetadata extras. */
+        fun putEntryStreamExtras(extras: Bundle, entry: MediaEntry) {
+            registerPrivateStreamConfig(entry.id, entry)
         }
 
         fun buildSubtitleConfigurations(
@@ -567,7 +630,8 @@ class PlaybackService : MediaLibraryService() {
 }
 
 internal fun <T> paginateLibraryItems(items: List<T>, page: Int, pageSize: Int): List<T> {
-    if (page < 0 || pageSize !in 1..10_000) return items
-    val from = (page.toLong() * pageSize.toLong()).coerceAtMost(items.size.toLong()).toInt()
-    return items.subList(from, minOf(items.size, from + pageSize))
+    if (page < 0) return emptyList()
+    val effectivePageSize = if (pageSize in 1..100) pageSize else 50
+    val from = (page.toLong() * effectivePageSize.toLong()).coerceAtMost(items.size.toLong()).toInt()
+    return items.subList(from, minOf(items.size, from + effectivePageSize))
 }

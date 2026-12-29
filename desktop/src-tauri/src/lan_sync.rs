@@ -97,7 +97,7 @@ fn sanitize_content_disposition_name(raw: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LanTrackManifestItem {
     pub index: usize,
     pub id: String,
@@ -194,6 +194,10 @@ impl LanSyncManager {
             state: Arc::new(std::sync::Mutex::new(LanManagerState::default())),
             op_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.state.lock().map(|st| st.generation).unwrap_or(0)
     }
 
     pub fn snapshot(&self) -> LanSyncStateSnapshot {
@@ -813,8 +817,8 @@ pub fn parse_lan_sync_target(target: &str, pin_override: Option<&str>) -> Result
     if trimmed.is_empty() {
         return Err("Введите адрес, код подключения или ссылку ytdl-sync:// с телефона.".into());
     }
-    let normalized = if trimmed.starts_with("ytdl-sync://") {
-        trimmed.replacen("ytdl-sync://", "http://", 1)
+    let normalized = if trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("ytdl-sync://") {
+        format!("http://{}", &trimmed[12..])
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else {
@@ -854,6 +858,7 @@ pub fn parse_lan_sync_target(target: &str, pin_override: Option<&str>) -> Result
 fn build_lan_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(8));
     if timeout_secs > 0 {
         b = b.timeout(std::time::Duration::from_secs(timeout_secs));
@@ -1004,11 +1009,11 @@ async fn backfill_pulled_extras(
 
 fn existing_file_matches_manifest_item(dest: &std::path::Path, item: &LanTrackManifestItem) -> bool {
     let Ok(tagged) = Probe::open(dest).and_then(|p| p.read()) else {
-        // Synthetic stub or unreadable container: allow backfill unless file is real-sized and wildly mismatched
+        // Reject 0-byte, truncated, or wildly mismatched corrupt files when the remote track is real-sized.
         if item.size_bytes >= 10_000 {
             if let Ok(meta) = std::fs::metadata(dest) {
                 let len = meta.len();
-                if len >= 10_000 && len.abs_diff(item.size_bytes) > (item.size_bytes / 2).max(1_000_000) {
+                if len < 10_000 || len.abs_diff(item.size_bytes) > (item.size_bytes / 2).max(1_000_000) {
                     return false;
                 }
             }
@@ -1066,11 +1071,35 @@ pub async fn pull_tracks_from_phone_lan(
     .await
 }
 
+fn lan_dest_is_free(cand_path: &std::path::Path, require_free_lrc: bool) -> bool {
+    if cand_path.exists() {
+        return false;
+    }
+    if require_free_lrc {
+        if lrc_sidecar_path(cand_path).exists() {
+            return false;
+        }
+        if let (Some(parent), Some(stem)) = (cand_path.parent(), cand_path.file_stem()) {
+            let cand_ext = cand_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            for other_ext in ["mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"] {
+                if !other_ext.eq_ignore_ascii_case(cand_ext) {
+                    let sib = parent.join(format!("{}.{}", stem.to_string_lossy(), other_ext));
+                    if sib.exists() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn find_unique_lan_dest(
     target_folder: &std::path::Path,
     safe_name: &str,
     artist: &str,
     ext: &str,
+    require_free_lrc: bool,
 ) -> (String, std::path::PathBuf) {
     let clean_artist = artist.trim();
     if !clean_artist.is_empty() {
@@ -1078,7 +1107,7 @@ fn find_unique_lan_dest(
         if !safe_artist.is_empty() {
             let cand_name = format!("{safe_artist} - {safe_name}.{ext}");
             let cand_path = target_folder.join(&cand_name);
-            if !cand_path.exists() {
+            if lan_dest_is_free(&cand_path, require_free_lrc) {
                 return (cand_name, cand_path);
             }
         }
@@ -1087,7 +1116,7 @@ fn find_unique_lan_dest(
     loop {
         let cand_name = format!("{safe_name} ({n}).{ext}");
         let cand_path = target_folder.join(&cand_name);
-        if !cand_path.exists() {
+        if lan_dest_is_free(&cand_path, require_free_lrc) {
             return (cand_name, cand_path);
         }
         n += 1;
@@ -1157,7 +1186,15 @@ pub async fn pull_tracks_from_phone_lan_selective(
         let mut dest = target_folder.join(&final_filename);
         let lower_fname = final_filename.to_lowercase();
         let artist_low = item.artist.trim().to_lowercase();
-        let dedup_key = if artist_low.is_empty() {
+        let album_low = item.album.trim().to_lowercase();
+        let dedup_key = if smart_folders && !is_vid && !album_low.is_empty() {
+            format!("{artist_low}::{album_low}::{lower_fname}")
+        } else if artist_low.is_empty() {
+            lower_fname.clone()
+        } else {
+            format!("{artist_low}::{lower_fname}")
+        };
+        let legacy_dedup_key = if artist_low.is_empty() {
             lower_fname.clone()
         } else {
             format!("{artist_low}::{lower_fname}")
@@ -1217,17 +1254,68 @@ pub async fn pull_tracks_from_phone_lan_selective(
                 }
             }
         }
+        // Check previously collision-suffixed copies (e.g. "Intro (2).wav") so repeat syncs don't create (3), (4)...
+        if existing_match_dest.is_none() && metadata_rejected {
+            let base_low = safe_name.to_lowercase();
+            let alt_base_low = alt_artist_name
+                .as_deref()
+                .and_then(|s| std::path::Path::new(s).file_stem().and_then(|x| x.to_str()))
+                .map(str::to_lowercase);
+            let ext_low = ext.to_lowercase();
+            let suffix_candidates: Vec<PathBuf> = std::fs::read_dir(&target_folder)
+                .ok()
+                .into_iter()
+                .flat_map(|rd| rd.filter_map(Result::ok))
+                .map(|e| e.path())
+                .filter(|p| {
+                    if !p.is_file() {
+                        return false;
+                    }
+                    let pe = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                    if pe != ext_low {
+                        return false;
+                    }
+                    let ps = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                    let matches_pref = |pref: &str| {
+                        ps.strip_prefix(&format!("{pref} ("))
+                            .and_then(|r| r.strip_suffix(')'))
+                            .map(|num| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+                            .unwrap_or(false)
+                    };
+                    matches_pref(&base_low) || alt_base_low.as_deref().map(matches_pref).unwrap_or(false)
+                })
+                .collect();
+            for cand_path in suffix_candidates {
+                let cand_chk = cand_path.clone();
+                let item_chk = item.clone();
+                let matched = tokio::task::spawn_blocking(move || {
+                    existing_file_matches_manifest_item(&cand_chk, &item_chk)
+                })
+                .await
+                .unwrap_or(false);
+                if matched {
+                    existing_match_dest = Some(cand_path);
+                    break;
+                }
+            }
+        }
 
         let exists_by_key = if existing_match_dest.is_some() {
             true
         } else if metadata_rejected {
             // Do not let filename cache override an explicit duration/metadata mismatch on disk.
             false
-        } else if is_vid || !smart_folders {
+        } else if is_vid {
+            seen_names.contains(&lower_fname)
+                || seen_names.contains(&dedup_key)
+                || seen_names.contains(&legacy_dedup_key)
+        } else if !smart_folders {
             seen_names.contains(&dedup_key)
+                || seen_names.contains(&legacy_dedup_key)
                 || (artist_low.is_empty() && seen_names.contains(&lower_fname))
         } else {
             seen_names.contains(&dedup_key)
+                || (seen_names.contains(&legacy_dedup_key) && dest.is_file())
                 || (seen_names.contains(&lower_fname) && dest.is_file())
         };
 
@@ -1242,9 +1330,10 @@ pub async fn pull_tracks_from_phone_lan_selective(
             continue;
         }
 
-        if dest.is_file() {
+        let require_free_lrc = !is_vid && item.has_lrc;
+        if !lan_dest_is_free(&dest, require_free_lrc) {
             let (unique_name, unique_dest) =
-                find_unique_lan_dest(&target_folder, &safe_name, &item.artist, ext);
+                find_unique_lan_dest(&target_folder, &safe_name, &item.artist, ext, require_free_lrc);
             final_filename = unique_name;
             dest = unique_dest;
         }
@@ -1966,5 +2055,70 @@ mod tests {
 
         mgr.stop();
         let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn existing_file_rejects_zero_byte_and_find_unique_avoids_lrc_collision() {
+        let dir = std::env::temp_dir().join(format!("ytdl_lan_w2_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("Song.mp3");
+        std::fs::write(&empty, b"").unwrap();
+        let item = LanTrackManifestItem {
+            filename: "Song.mp3".into(),
+            size_bytes: 2_000_000,
+            ..Default::default()
+        };
+        assert!(!existing_file_matches_manifest_item(&empty, &item), "0-byte local file must not match real remote track");
+
+        std::fs::write(dir.join("Artist - Track.lrc"), b"[00:01.00]Foreign").unwrap();
+        let (name, _path) = find_unique_lan_dest(&dir, "Track", "Artist", "mp3", true);
+        assert_ne!(name, "Artist - Track.mp3", "must skip stem with occupied .lrc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pull_tracks_dedups_video_by_filename_even_when_artist_differs_from_subfolder() {
+        let dir = std::env::temp_dir().join(format!("ytdl_lan_vid_dedup_{}", uuid::Uuid::new_v4()));
+        let m_dir = dir.join("music");
+        let v_dir = dir.join("video");
+        std::fs::create_dir_all(&m_dir).unwrap();
+        std::fs::create_dir_all(&v_dir).unwrap();
+
+        let manifest = LanSyncManifest {
+            app: "YT Downloader".into(),
+            version: "0.7.6".into(),
+            host_name: "Phone".into(),
+            tracks: vec![LanTrackManifestItem {
+                index: 0,
+                id: "v0".into(),
+                filename: "HolidayClip.mp4".into(),
+                title: "HolidayClip".into(),
+                artist: "PhoneChannel".into(),
+                format: "MP4".into(),
+                is_video: true,
+                download_path: "/api/track/0".into(),
+                ..Default::default()
+            }],
+            playlists: vec![],
+            favorite_filenames: vec![],
+            profile: ProfileBackup::default(),
+        };
+        let existing_vids: HashSet<String> = ["holidayclip.mp4".to_string()].into_iter().collect();
+        let pull = pull_tracks_from_phone_lan_selective(
+            "http://127.0.0.1:1",
+            "000000",
+            &manifest,
+            &m_dir,
+            &v_dir,
+            false,
+            &HashSet::new(),
+            &existing_vids,
+            None,
+        )
+        .await
+        .expect("deduped video should not hit network");
+        assert_eq!(pull.skipped_existing, 1);
+        assert_eq!(pull.downloaded_videos, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

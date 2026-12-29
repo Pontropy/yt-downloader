@@ -263,8 +263,21 @@ fn single_instance_port_file() -> std::path::PathBuf {
     }
 }
 
+static OWN_LISTENER_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
 pub fn remove_single_instance_port_file() {
-    let _ = std::fs::remove_file(single_instance_port_file());
+    let port_file = single_instance_port_file();
+    let own_port = OWN_LISTENER_PORT.load(Ordering::Relaxed);
+    if own_port != 0 {
+        if let Ok(raw) = std::fs::read_to_string(&port_file) {
+            if let Some(info) = parse_port_file_content(&raw) {
+                if info.port != own_port {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(port_file);
 }
 
 fn current_instance_version() -> &'static str {
@@ -288,6 +301,7 @@ struct PortFileInfo {
     port: u16,
     version: Option<String>,
     exe: Option<String>,
+    token: Option<String>,
 }
 
 fn parse_port_file_content(raw: &str) -> Option<PortFileInfo> {
@@ -305,8 +319,47 @@ fn parse_port_file_content(raw: &str) -> Option<PortFileInfo> {
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
-    Some(PortFileInfo { port, version, exe })
+        .map(|s| s.to_lowercase());
+    let token = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(PortFileInfo {
+        port,
+        version,
+        exe,
+        token,
+    })
+}
+
+fn read_ipc_line(stream: &mut std::net::TcpStream, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let mut out = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    while out.len() < max_bytes {
+        let to_read = chunk.len().min(max_bytes - out.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    out.extend_from_slice(&chunk[..pos]);
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => {
+                if out.is_empty() {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn parse_handshake_show_request(req: &str) -> Option<(Option<&str>, Option<&str>)> {
@@ -341,7 +394,7 @@ fn is_matching_instance(
     true
 }
 
-fn send_quit_to_instance(port: u16) -> bool {
+fn send_quit_to_instance(port: u16, token: Option<&str>) -> bool {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
@@ -352,7 +405,11 @@ fn send_quit_to_instance(port: u16) -> bool {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    if stream.write_all(b"YT_DOWNLOADER_QUIT\n").is_err() {
+    let cmd = match token.filter(|t| !t.is_empty()) {
+        Some(t) => format!("YT_DOWNLOADER_QUIT|{t}\n"),
+        None => "YT_DOWNLOADER_QUIT\n".to_string(),
+    };
+    if stream.write_all(cmd.as_bytes()).is_err() {
         return false;
     }
     let mut buf = [0u8; 32];
@@ -363,7 +420,7 @@ fn send_quit_to_instance(port: u16) -> bool {
 /// If a different/older version holds the single-instance port (e.g. a stale tray process), requests
 /// clean shutdown when supported and lets this newer instance start instead of silently yielding.
 pub fn try_wake_existing_instance() -> bool {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
 
@@ -382,7 +439,7 @@ pub fn try_wake_existing_instance() -> bool {
     if info.version.is_some()
         && !is_matching_instance(info.version.as_deref(), info.exe.as_deref(), my_ver, &my_exe)
     {
-        if send_quit_to_instance(info.port) {
+        if send_quit_to_instance(info.port, info.token.as_deref()) {
             std::thread::sleep(Duration::from_millis(350));
         }
         let _ = std::fs::remove_file(&port_file);
@@ -400,11 +457,9 @@ pub fn try_wake_existing_instance() -> bool {
     if stream.write_all(ping.as_bytes()).is_err() {
         return false;
     }
-    let mut ack = [0u8; 512];
-    let Ok(n) = stream.read(&mut ack) else {
+    let Some(reply) = read_ipc_line(&mut stream, 8192) else {
         return false;
     };
-    let reply = String::from_utf8_lossy(&ack[..n]);
     let reply_trim = reply.trim();
     if let Some(rest) = reply_trim.strip_prefix("OK|") {
         let mut parts = rest.splitn(2, '|');
@@ -416,7 +471,7 @@ pub fn try_wake_existing_instance() -> bool {
     }
     // Legacy instances (<1.3.3) reply bare "OK" without version info, and mismatched instances reply "MISMATCH".
     // Never exit a newer binary to yield to an unverified or older tray process.
-    if reply_trim == "MISMATCH" && send_quit_to_instance(info.port) {
+    if reply_trim == "MISMATCH" && send_quit_to_instance(info.port, info.token.as_deref()) {
         std::thread::sleep(Duration::from_millis(350));
     }
     false
@@ -428,7 +483,7 @@ fn spawn_single_instance_listener(
     media_bridge: MediaControlsBridge,
     on_exit_cleanup: Arc<dyn Fn() + Send + Sync>,
 ) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
@@ -437,10 +492,15 @@ fn spawn_single_instance_listener(
     let Ok(addr) = listener.local_addr() else {
         return;
     };
+    OWN_LISTENER_PORT.store(addr.port(), Ordering::Relaxed);
     let my_ver = current_instance_version();
     let my_exe = current_instance_exe();
+    let auth_token = uuid::Uuid::new_v4().simple().to_string();
     let port_file = single_instance_port_file();
-    let _ = std::fs::write(&port_file, format!("{}\n{my_ver}\n{my_exe}\n", addr.port()));
+    let _ = std::fs::write(
+        &port_file,
+        format!("{}\n{my_ver}\n{my_exe}\n{auth_token}\n", addr.port()),
+    );
 
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
@@ -448,11 +508,13 @@ fn spawn_single_instance_listener(
                 break;
             };
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
-            let mut buf = [0u8; 512];
-            if let Ok(n) = stream.read(&mut buf) {
-                let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some(req) = read_ipc_line(&mut stream, 8192) {
                 let req_trim = req.trim();
-                if req_trim == "YT_DOWNLOADER_QUIT" {
+                let quit_authorized = req_trim
+                    .strip_prefix("YT_DOWNLOADER_QUIT|")
+                    .map(|t| t.trim() == auth_token)
+                    .unwrap_or(false);
+                if quit_authorized {
                     exit_requested.store(true, Ordering::SeqCst);
                     on_exit_cleanup();
                     remove_single_instance_port_file();
@@ -461,9 +523,13 @@ fn spawn_single_instance_listener(
                     app_handle.exit(0);
                     break;
                 }
+                if req_trim == "YT_DOWNLOADER_QUIT" {
+                    let _ = stream.write_all(b"DENIED\n");
+                    continue;
+                }
                 if let Some((r_ver, r_exe)) = parse_handshake_show_request(req_trim) {
-                    let allow = r_ver.is_none()
-                        || is_matching_instance(r_ver, r_exe, my_ver, &my_exe);
+                    let allow = r_ver.is_some()
+                        && is_matching_instance(r_ver, r_exe, my_ver, &my_exe);
                     if allow {
                         show_main_window(&app_handle);
                         let resp = format!("OK|{my_ver}|{my_exe}\n");
@@ -541,7 +607,7 @@ pub fn setup_tray_and_close_handler(
             "tray_quit" => {
                 exit_flag_for_menu.store(true, Ordering::SeqCst);
                 cleanup_for_menu();
-                let _ = std::fs::remove_file(single_instance_port_file());
+                remove_single_instance_port_file();
                 bridge_for_menu.shutdown();
                 app_h.exit(0);
             }
@@ -557,7 +623,11 @@ pub fn setup_tray_and_close_handler(
                 show_main_window(tray.app_handle());
             }
         })
-        .build(app)?;
+        .build(app)
+        .map(|_| ())
+        .unwrap_or_else(|e| {
+            eprintln!("[TRAY WARN] failed to build tray icon: {e}");
+        });
 
     let exit_flag_for_listener = exit_requested.clone();
     let bridge_for_listener = media_bridge.clone();
@@ -636,5 +706,28 @@ mod tests {
             "1.3.2",
             "C:\\Apps\\YT Downloader.exe",
         ));
+
+        let with_tok = parse_port_file_content("49123\n1.3.6\nC:\\Apps\\YT.exe\nabcdef123456\n").unwrap();
+        assert_eq!(with_tok.token.as_deref(), Some("abcdef123456"));
+    }
+
+    #[test]
+    fn ipc_line_reader_handles_long_cyrillic_paths_over_512_bytes() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let long_path = "C:\\".to_string() + &"папка/".repeat(60) + "YT.Downloader.exe";
+        assert!(long_path.len() > 512);
+        let expected = format!("YT_DOWNLOADER_SHOW|1.3.6|{long_path}");
+        let sent = format!("{expected}\n");
+        let t = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(sent.as_bytes()).unwrap();
+        });
+        let (mut srv_s, _) = listener.accept().unwrap();
+        let got = read_ipc_line(&mut srv_s, 8192).unwrap();
+        t.join().unwrap();
+        assert_eq!(got, expected);
     }
 }

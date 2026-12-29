@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::{Mutex, Notify};
@@ -266,6 +266,8 @@ pub struct InnerState {
     pub updates: UpdatesState,
     pub queue: Vec<QueueItem>,
     pub next_item_id: u64,
+    pub queue_dirty: bool,
+    pub checking_music: bool,
     pub active_workers: usize,
     pub cancelling_all: bool,
     pub cancel_tokens: HashMap<u64, (Arc<Notify>, Arc<AtomicBool>)>,
@@ -305,6 +307,12 @@ fn is_placeholder_album_label(s: &str) -> bool {
         || t.eq_ignore_ascii_case("SoundCloud")
         || t.eq_ignore_ascii_case("Spotify")
         || t.eq_ignore_ascii_case("Spotify Match")
+}
+
+fn audio_sponsorblock_enabled(categories: &str) -> bool {
+    let norm = crate::presets::normalize_sponsorblock_categories(categories);
+    let raw = norm.strip_prefix("mark:").unwrap_or(&norm);
+    raw == "all" || raw == "music" || raw.split(',').any(|t| t == "music_offtopic")
 }
 
 impl InnerState {
@@ -370,8 +378,11 @@ impl InnerState {
         let iid = self.next_item_id;
         self.next_item_id += 1;
         item.item_id = iid;
+        // A Spotify collection can expand by cloning an existing job.
+        item.resume_id = uuid::Uuid::new_v4().to_string();
         item.auto_fetch_lyrics = self.config.auto_fetch_lyrics && is_audio_quality(&item.quality);
         self.queue.push(item);
+        self.queue_dirty = true;
         true
     }
 
@@ -404,6 +415,8 @@ impl InnerState {
             }
         });
         let item = QueueItem {
+            resume_id: String::new(),
+            album_group: track.album.clone(),
             item_id: 0,
             url: track.url,
             section: "music".into(),
@@ -426,7 +439,7 @@ impl InnerState {
             filename: None,
             error: None,
             download_subtitles: false,
-            sponsorblock: self.config.sponsorblock_enabled && self.config.sponsorblock_categories.contains("music_offtopic"),
+            sponsorblock: self.config.sponsorblock_enabled && audio_sponsorblock_enabled(&self.config.sponsorblock_categories),
             auto_fetch_lyrics: self.config.auto_fetch_lyrics,
             metadata_overrides: eff_overrides,
             smart_folders: self.config.smart_folders,
@@ -439,6 +452,14 @@ impl InnerState {
     }
 
     pub fn bump(&mut self) {
+        if self.queue_dirty {
+            self.queue_dirty = false;
+            #[cfg(not(test))]
+            if crate::recovery::save(&self.config_path.with_file_name("pending-v1.json"), &self.queue).is_err() {
+                eprintln!("Не удалось сохранить очередь");
+                self.queue_dirty = true;
+            }
+        }
         self.version += 1;
         if let Some(ref handle) = self.app_handle {
             let _ = handle.emit("state-changed", self.version);
@@ -553,7 +574,11 @@ impl InnerState {
         RuntimeSnapshot {
             version: self.version,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            config: self.config.clone(),
+            config: {
+                let mut config=self.config.clone();
+                for sub in &mut config.watched_music { sub.seen.clear(); }
+                config
+            },
             config_path: self.config_path.to_string_lossy().to_string(),
             resolved_video_dir: v_dir.to_string_lossy().to_string(),
             resolved_music_dir: m_dir.to_string_lossy().to_string(),
@@ -580,7 +605,10 @@ impl InnerState {
             overall_label,
             logs: self.logs.clone(),
             toast: self.toast.clone(),
-            music_library: self.music_library.clone(),
+            music_library: self.music_library.iter().filter(|t| {
+                !self.config.merged_tracks.get(&t.path).is_some_and(|(main,size,time)|
+                    *size==t.size_bytes && *time==t.modified_epoch && self.music_library.iter().any(|m|m.path==*main))
+            }).cloned().collect(),
             video_library: self.video_library.clone(),
             download_history: self.download_history.clone(),
             lan_sync: self.lan_sync.snapshot(),
@@ -598,6 +626,8 @@ pub struct SharedBackend {
     pub minimize_to_tray_flag: Arc<AtomicBool>,
     pub media_keys_flag: Arc<AtomicBool>,
     pub exit_requested_flag: Arc<AtomicBool>,
+    pub active_cancels: Arc<std::sync::Mutex<HashMap<u64, (Arc<Notify>, Arc<AtomicBool>)>>>,
+    pub active_workers_atomic: Arc<AtomicUsize>,
     pub media_bridge: Arc<std::sync::RwLock<Option<MediaControlsBridge>>>,
     pub compact_restore_bounds: Arc<Mutex<Option<(f64, f64, i32, i32, bool)>>>,
 }
@@ -636,12 +666,24 @@ impl SharedBackend {
     pub fn trigger_shutdown_nonblocking(&self) {
         self.exit_requested_flag.store(true, Ordering::SeqCst);
         remove_single_instance_port_file();
+        if let Ok(cancels) = self.active_cancels.lock() {
+            for (_, (notify, flag)) in cancels.iter() {
+                flag.store(true, Ordering::Relaxed);
+                notify.notify_one();
+            }
+        }
         if let Ok(mut st) = self.inner.try_lock() {
             st.cancelling_all = st.active_workers > 0;
             for (_, (notify, flag)) in &st.cancel_tokens {
                 flag.store(true, Ordering::Relaxed);
                 notify.notify_one();
             }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        while self.active_workers_atomic.load(Ordering::Relaxed) > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(40));
         }
         self.media_server.cleanup_hls_dir();
         if let Ok(g) = self.media_bridge.read() {
@@ -668,6 +710,7 @@ fn apply_worker_finished_state(
     file_path: Option<PathBuf>,
     error_message: Option<String>,
 ) {
+    st.queue_dirty = true;
     st.cancel_tokens.remove(&iid);
     if st.active_workers > 0 {
         st.active_workers -= 1;
@@ -752,9 +795,15 @@ fn apply_worker_finished_state(
 
 impl SharedBackend {
     pub async fn new() -> Result<Self, String> {
-        let cfg_path = default_config_path();
+        #[cfg(test)]
+        let (cfg_path, history_path) = {
+            let td = std::env::temp_dir().join(format!("ytdl_test_backend_{}", uuid::Uuid::new_v4()));
+            let _ = std::fs::create_dir_all(&td);
+            (td.join("config.json"), td.join("download_history.json"))
+        };
+        #[cfg(not(test))]
+        let (cfg_path, history_path) = (default_config_path(), default_history_path());
         let (cfg, warn) = load_config(Some(&cfg_path));
-        let history_path = default_history_path();
         let download_history = load_history(Some(&history_path));
         let deps = check_dependencies();
 
@@ -778,6 +827,9 @@ impl SharedBackend {
         let m_lib = scan_music_library(&m_dir, &media_server);
         let v_lib = scan_video_library(&v_dir, &media_server);
 
+        let mut restored = crate::recovery::load(&cfg_path.with_file_name("pending-v1.json"));
+        restored.retain(|q| validate_download_url(&q.url).is_ok());
+        let next_id = restored.iter().map(|q|q.item_id).max().unwrap_or(0)+1;
         let mut inner = InnerState {
             version: 1,
             config: cfg,
@@ -792,8 +844,10 @@ impl SharedBackend {
             subscriptions: SubscriptionsState::default(),
             player: PlayerModalState::default(),
             updates: UpdatesState::default(),
-            queue: Vec::new(),
-            next_item_id: 1,
+            queue: restored,
+            next_item_id: next_id,
+            queue_dirty: false,
+            checking_music:false,
             active_workers: 0,
             cancelling_all: false,
             cancel_tokens: HashMap::new(),
@@ -839,13 +893,18 @@ impl SharedBackend {
             minimize_to_tray_flag,
             media_keys_flag,
             exit_requested_flag,
+            active_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_workers_atomic: Arc::new(AtomicUsize::new(0)),
             media_bridge: Arc::new(std::sync::RwLock::new(None)),
             compact_restore_bounds: Arc::new(Mutex::new(None)),
         };
 
         backend.spawn_queue_dispatcher();
-        backend.spawn_subscription_scheduler();
-        backend.spawn_auto_update_checker();
+        #[cfg(not(test))]
+        {
+            backend.spawn_subscription_scheduler();
+            backend.spawn_auto_update_checker();
+        }
         Ok(backend)
     }
 
@@ -855,10 +914,11 @@ impl SharedBackend {
             loop {
                 this.queue_kick.notified().await;
                 loop {
+                    if this.exit_requested_flag.load(Ordering::SeqCst) { return; }
                     let mut next_job: Option<(QueueItem, String, String, Option<String>, Arc<Notify>, Arc<AtomicBool>)> = None;
                     {
                         let mut st = this.inner.lock().await;
-                        if st.cancelling_all {
+                        if st.cancelling_all || st.updates.updating_ytdlp {
                             break;
                         }
                         let max_c = st.config.max_concurrent.clamp(1, 4);
@@ -874,6 +934,10 @@ impl SharedBackend {
                             let cancel_flag = Arc::new(AtomicBool::new(false));
                             st.cancel_tokens
                                 .insert(item.item_id, (cancel_notify.clone(), cancel_flag.clone()));
+                            this.active_workers_atomic.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(mut ac) = this.active_cancels.lock() {
+                                ac.insert(item.item_id, (cancel_notify.clone(), cancel_flag.clone()));
+                            }
                             let px = st.config.proxy.clone();
                             let cb = st.config.cookies_browser.clone();
                             let cf = st.config.cookies_file.clone();
@@ -985,6 +1049,23 @@ impl SharedBackend {
                                                         resolved_cover = t0.thumbnail_url.clone();
                                                     }
                                                     expected_dur = t0.duration_seconds;
+                                                    if col.tracks.len() > 1 {
+                                                        let mut st = worker_this.inner.lock().await;
+                                                        if let Some(q0) = st.queue.iter_mut().find(|q| q.item_id == iid) {
+                                                            q0.url = t0.url.clone();
+                                                            q0.title = Some(t0.title.clone());
+                                                            q0.artist = if t0.artist.is_empty() {
+                                                                None
+                                                            } else {
+                                                                Some(t0.artist.clone())
+                                                            };
+                                                            if q0.thumbnail_url.is_none() {
+                                                                q0.thumbnail_url = t0.thumbnail_url.clone();
+                                                            }
+                                                            st.queue_dirty = true;
+                                                            st.bump();
+                                                        }
+                                                    }
                                                 }
                                             }
                                             Err(e) => {
@@ -1060,6 +1141,7 @@ impl SharedBackend {
                                 cf,
                                 cancel_notify,
                                 cancel_flag,
+                                worker_this.exit_requested_flag.clone(),
                                 move |ev| match ev {
                                     DownloadProgressEvent::Progress {
                                         percent,
@@ -1130,13 +1212,16 @@ impl SharedBackend {
                             })
                         };
 
+                        if let Ok(mut ac) = worker_this.active_cancels.lock() {
+                            ac.remove(&iid);
+                        }
                         let (v_dir, m_dir, scan_seq) = {
                             let mut st = worker_this.inner.lock().await;
                             apply_worker_finished_state(
                                 &mut st,
                                 iid,
                                 success,
-                                cancelled,
+                                cancelled && !worker_this.exit_requested_flag.load(Ordering::SeqCst),
                                 file_path,
                                 error_message,
                             );
@@ -1147,6 +1232,11 @@ impl SharedBackend {
                             };
                             (resolve_video_dir(&st.config).0, resolve_music_dir(&st.config).0, seq)
                         };
+                        let _ = worker_this.active_workers_atomic.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |v| Some(v.saturating_sub(1)),
+                        );
 
                         let srv_scan = worker_this.media_server.clone();
                         let scanned = tokio::task::spawn_blocking(move || {
@@ -1182,6 +1272,7 @@ impl SharedBackend {
     pub fn spawn_subscription_scheduler(&self) {
         let this = self.clone();
         tokio::spawn(async move {
+            let mut last_music:Option<std::time::Instant>=None;
             let mut last_check: Option<std::time::Instant> = None;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -1193,6 +1284,19 @@ impl SharedBackend {
                         && !st.subscriptions.checking;
                     (ready, iv)
                 };
+                if this.exit_requested_flag.load(Ordering::SeqCst) { return; }
+                let should_update={
+                    let st=this.inner.lock().await;
+                    st.config.auto_engine && st.active_workers==0 && !st.updates.updating_ytdlp
+                        && epoch_now().saturating_sub(st.config.engine_checked)>=86400
+                };
+                if should_update { start_engine_update(&this,true).await.ok(); }
+                if last_music.map_or(true,|t|t.elapsed().as_secs()>=interval_secs) {
+                    if !this.inner.lock().await.config.watched_music.is_empty(){
+                        last_music=Some(std::time::Instant::now());
+                        if let Err(e)=sync_watched(&this).await { this.inner.lock().await.add_log(e,"warn"); }
+                    }
+                }
                 if should_run
                     && last_check
                         .map(|t| t.elapsed().as_secs() >= interval_secs)
@@ -1243,7 +1347,10 @@ impl SharedBackend {
                 if let Some(first) = prof.latest_videos.first() {
                     if ch.last_seen_video_id.is_some() {
                         let new_vids =
-                            find_new_videos_since(&prof.latest_videos, ch.last_seen_video_id.as_deref(), 3);
+                            find_new_videos_since(&prof.latest_videos, ch.last_seen_video_id.as_deref(),
+                                    if prof.latest_videos.iter().any(|v| Some(&v.id)==ch.last_seen_video_id.as_ref()) {
+                                        prof.latest_videos.len()
+                                    } else { 3 });
                         if !new_vids.is_empty() {
                             total_new += new_vids.len();
                             new_counts.insert(ch.channel_id.clone(), new_vids.len());
@@ -1279,7 +1386,6 @@ impl SharedBackend {
                     }
                 }
             }
-            let _ = save_config(&st.config, Some(&st.config_path));
             st.subscriptions.checking = false;
             st.subscriptions.new_counts = new_counts;
             st.subscriptions.last_checked = Some(chrono::Local::now().format("%H:%M").to_string());
@@ -1297,6 +1403,8 @@ impl SharedBackend {
             for v in to_enqueue {
                 let out_dir = resolve_item_output_dir(&v_dir, &def_v_quality);
                 let item = QueueItem {
+                    resume_id: String::new(),
+                    album_group: String::new(),
                     item_id: 0,
                     url: v.url,
                     section: "video".into(),
@@ -1331,6 +1439,8 @@ impl SharedBackend {
                 st.notify(&summary, "success");
             }
             st.bump();
+            // The marker is durable only once the new work has been checkpointed.
+            if !st.queue_dirty { let _=save_config(&st.config,Some(&st.config_path)); }
         }
         self.queue_kick.notify_one();
         Ok(summary)
@@ -1407,6 +1517,9 @@ pub async fn save_settings(
     }
     if let Some(v) = payload.get("auto_check_interval_hours").and_then(|x| x.as_u64()) {
         st.config.auto_check_interval_hours = if v == 24 { 24 } else { 12 };
+    }
+    if let Some(v) = payload.get("auto_engine").and_then(|x| x.as_bool()) {
+        st.config.auto_engine = v;
     }
     let old_auto_update = st.config.auto_update;
     if let Some(v) = payload.get("auto_download_subscriptions").and_then(|x| x.as_bool()) {
@@ -1619,9 +1732,11 @@ pub async fn schedule_preview(raw_text: String, state: State<'_, SharedBackend>)
                             "audio_flac".into(),
                             "audio_m4a".into(),
                             "audio_opus".into(),
+                            "audio_source".into(),
                         ],
                         video_format_notes: HashMap::new(),
                         music_format_notes: HashMap::new(),
+                        source_kbps: 0,
                         formats_probed: true,
                         thumbnail_url: col.cover_url.clone(),
                     };
@@ -1777,9 +1892,11 @@ pub async fn open_download_prompt(
                             "audio_flac".into(),
                             "audio_m4a".into(),
                             "audio_opus".into(),
+                            "audio_source".into(),
                         ],
                         video_format_notes: HashMap::new(),
                         music_format_notes: HashMap::new(),
+                        source_kbps: 0,
                         formats_probed: true,
                         thumbnail_url: col.cover_url.clone(),
                     };
@@ -1919,9 +2036,18 @@ fn resolve_confirm_download_urls(
     match selected_playlist_urls {
         Some(list) if list.is_empty() => Err("Выберите хотя бы один элемент плейлиста!".into()),
         Some(list) => {
-            let mut validated = Vec::with_capacity(list.len());
+            let mut validated = Vec::with_capacity(list.len() + prompt_urls.len().saturating_sub(1));
             for raw in list {
                 validated.push(validate_download_url(&raw)?);
+            }
+            if prompt_urls.len() > 1 {
+                for extra in &prompt_urls[1..] {
+                    if let Ok(u) = validate_download_url(extra) {
+                        if !validated.contains(&u) {
+                            validated.push(u);
+                        }
+                    }
+                }
             }
             Ok(validated)
         }
@@ -2037,6 +2163,8 @@ pub async fn confirm_download(
                     None
                 };
                 let item = QueueItem {
+                    resume_id: String::new(),
+                    album_group: sp_track.map(|t|t.album.clone()).or_else(|| if st.prompt.is_playlist {meta_title.clone()}else{None}).unwrap_or_default(),
                     item_id: 0,
                     url: url.clone(),
                     section: if is_aud { "music".into() } else { "video".into() },
@@ -2070,7 +2198,7 @@ pub async fn confirm_download(
                     filename: None,
                     error: None,
                     download_subtitles: download_subtitles && !is_aud,
-                    sponsorblock: sponsorblock && (!is_aud || st.config.sponsorblock_categories.contains("music_offtopic")),
+                    sponsorblock: sponsorblock && (!is_aud || audio_sponsorblock_enabled(&st.config.sponsorblock_categories)),
                     auto_fetch_lyrics: st.config.auto_fetch_lyrics && is_aud,
                     metadata_overrides: item_overrides,
                     smart_folders: is_aud && st.config.smart_folders,
@@ -2115,6 +2243,7 @@ pub async fn cancel_all_downloads(
         }
         for q in &mut st.queue {
             if q.status == "pending" {
+                crate::recovery::discard(q);
                 q.status = "cancelled".into();
                 q.stage_label = "Отменено".into();
             }
@@ -2127,6 +2256,7 @@ pub async fn cancel_all_downloads(
                 if q.status == "downloading" {
                     target_ids.insert(q.item_id);
                 } else if q.status == "pending" {
+                    crate::recovery::discard(q);
                     q.status = "cancelled".into();
                     q.stage_label = "Отменено".into();
                 }
@@ -2145,8 +2275,70 @@ pub async fn cancel_all_downloads(
         };
         st.add_log(lbl, "warn");
     }
+    st.queue_dirty = true;
     st.bump();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn retry_incomplete(
+    section: String,
+    item_id: Option<u64>,
+    album: Option<String>,
+    state: State<'_, SharedBackend>,
+) -> Result<usize, String> {
+    let mut st = state.inner.lock().await;
+    if st.cancelling_all {
+        return Err("Дождитесь остановки очереди".into());
+    }
+    let token = st.config.po_token.clone();
+    let count = retry_failed_jobs(&mut st.queue, &section, item_id, album.as_deref(), token);
+    if count == 0 {
+        return Ok(0);
+    }
+    st.queue_dirty = true;
+    st.bump();
+    drop(st);
+    state.queue_kick.notify_one();
+    Ok(count)
+}
+
+fn retry_failed_jobs(
+    queue: &mut [QueueItem],
+    section: &str,
+    item_id: Option<u64>,
+    album: Option<&str>,
+    token: Option<String>,
+) -> usize {
+    let mut keys = HashSet::new();
+    let key = |q: &QueueItem| {
+        (
+            extract_canonical_media_key(&q.url, q.title.as_deref(), q.artist.as_deref()),
+            q.quality.clone(),
+            q.audio.clone(),
+        )
+    };
+    for q in queue.iter() {
+        if q.section == section && matches!(q.status.as_str(), "pending" | "downloading") {
+            keys.insert(key(q));
+        }
+    }
+    let mut count = 0;
+    for q in queue.iter_mut() {
+        if q.section == section
+            && q.status == "error"
+            && album.map_or(true, |name| name == q.album_group)
+            && item_id.map_or(true, |id| q.item_id == id)
+            && keys.insert(key(q))
+        {
+            q.status = "pending".into();
+            q.stage_label = "В очереди".into();
+            q.error = None;
+            q.po_token = token.clone();
+            count += 1;
+        }
+    }
+    count
 }
 
 #[tauri::command]
@@ -2156,7 +2348,9 @@ pub async fn clear_finished(
 ) -> Result<(), String> {
     let mut st = state.inner.lock().await;
     let target_filter = section.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    st.queue_dirty=true;
     st.queue.retain(|q| {
+        if q.status=="error" && section_matches(&q.section,target_filter){ crate::recovery::discard(q); }
         q.status == "pending"
             || q.status == "downloading"
             || !section_matches(&q.section, target_filter)
@@ -2643,7 +2837,7 @@ pub async fn open_online_player(
             Ok(bundle) => {
                 let v_proxy = backend
                     .media_server
-                    .register_remote(bundle.stream_url, bundle.headers);
+                    .register_remote_media(bundle.stream_url, bundle.headers, true);
                 let a_proxy = bundle
                     .audio_stream_url
                     .map(|au| backend.media_server.register_remote(au, bundle.audio_headers));
@@ -2832,6 +3026,31 @@ pub async fn close_music_artist(state: State<'_, SharedBackend>) -> Result<(), S
 }
 
 #[tauri::command]
+pub async fn discography_release(
+    artist_id: String,
+    browse_id: String,
+    state: State<'_, SharedBackend>,
+) -> Result<Vec<SearchResultEntry>, String> {
+    let (album, proxy) = {
+        let st = state.inner.lock().await;
+        let p = st
+            .music_artist
+            .profile
+            .as_ref()
+            .filter(|p| p.summary.id == artist_id)
+            .ok_or("Профиль закрыт")?;
+        let album = p
+            .albums
+            .iter()
+            .chain(&p.latest_releases)
+            .find(|a| a.browse_id == browse_id)
+            .ok_or("Релиз не найден")?;
+        (album.clone(), st.config.proxy.clone())
+    };
+    Ok(fetch_album_profile(&album, &proxy).await?.tracks)
+}
+
+#[tauri::command]
 pub async fn open_music_album(
     album: MusicAlbumSummary,
     state: State<'_, SharedBackend>,
@@ -2907,7 +3126,7 @@ pub async fn probe_music_sources(
     track: SearchResultEntry,
     state: State<'_, SharedBackend>,
 ) -> Result<(), String> {
-    let (pid, proxy, cb, cf) = {
+    let (pid, proxy, cb, cf, token) = {
         let mut st = state.inner.lock().await;
         let next_id = st.music_probe.probe_id + 1;
         st.music_probe = MusicSourceProbeState {
@@ -2924,11 +3143,55 @@ pub async fn probe_music_sources(
             st.config.proxy.clone(),
             st.config.cookies_browser.clone(),
             st.config.cookies_file.clone(),
+            st.config.po_token.clone(),
         )
     };
     let backend = state.inner().clone();
     tokio::spawn(async move {
-        let (candidates, sp_meta) = probe_track_sources(&track, &proxy, &cb, cf.as_deref()).await;
+        let (mut candidates, sp_meta) =
+            probe_track_sources(&track, &proxy, &cb, cf.as_deref()).await;
+        let mut platforms = HashSet::new();
+        let top = candidates.first().map_or(0, |t| t.match_score);
+        let short: Vec<_> = candidates
+            .iter()
+            .filter(|c| {
+                c.match_score >= 65.max(top.saturating_sub(8))
+                    && watchable(&c.entry.url)
+                    && (track.duration_seconds == 0
+                        || c.entry.duration_seconds == 0
+                        || track.duration_seconds.abs_diff(c.entry.duration_seconds) <= 10)
+                    && platforms.insert(c.platform.clone())
+            })
+            .take(2)
+            .map(|c| c.entry.url.clone())
+            .collect();
+        let mut rates = HashMap::new();
+        if short.len() == 2 {
+            let probes = short.iter().map(|url| {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(9),
+                    fetch_metadata_with_po_token(url, &proxy, &cb, cf.as_deref(), token.as_deref()),
+                )
+            });
+            for (url, outcome) in short
+                .iter()
+                .zip(futures_util::future::join_all(probes).await)
+            {
+                if let Ok(Ok(meta)) = outcome {
+                    if meta.formats_probed && !meta.available_music_qualities.is_empty() {
+                        rates.insert(url.clone(), meta.source_kbps);
+                    }
+                }
+            }
+        }
+        for item in &mut candidates {
+            item.quality_badge = match rates.get(&item.entry.url) {
+                Some(0) => "Аудио доступно".into(),
+                Some(v) => format!("{v} кбит/с"),
+                None => format!("Совпадение {}%", item.match_score),
+            };
+        }
+        candidates.sort_by_key(|item| std::cmp::Reverse(rates.get(&item.entry.url).copied()));
         let mut st = backend.inner.lock().await;
         if st.music_probe.probe_id != pid || !st.music_probe.open {
             return;
@@ -3480,33 +3743,39 @@ impl SharedBackend {
         match res {
             Ok(info) => {
                 st.updates.error = None;
-                if info.is_newer_than_current {
-                    if let Some((staged, Some(size))) = cached_check {
-                        st.updates.ready_version = Some(info.tag_name.clone());
-                        st.updates.staged_path = Some(staged.to_string_lossy().to_string());
-                        st.updates.download_percent = 100.0;
-                        st.updates.downloaded_bytes = size;
-                        st.updates.total_bytes = size;
-                        if quiet {
-                            st.updates.restart_prompt_open = true;
-                            st.notify(
-                                format!("Обновление {} готово к установке", info.tag_name),
-                                "success",
-                            );
+                let keep_existing_transfer = st.updates.downloading
+                    || st.updates.applying
+                    || (info.is_newer_than_current
+                        && st.updates.ready_version.as_deref() == Some(info.tag_name.as_str()));
+                if !keep_existing_transfer {
+                    if info.is_newer_than_current {
+                        if let Some((staged, Some(size))) = cached_check {
+                            st.updates.ready_version = Some(info.tag_name.clone());
+                            st.updates.staged_path = Some(staged.to_string_lossy().to_string());
+                            st.updates.download_percent = 100.0;
+                            st.updates.downloaded_bytes = size;
+                            st.updates.total_bytes = size;
+                            if quiet {
+                                st.updates.restart_prompt_open = true;
+                                st.notify(
+                                    format!("Обновление {} готово к установке", info.tag_name),
+                                    "success",
+                                );
+                            }
+                        } else {
+                            st.updates.ready_version = None;
+                            st.updates.staged_path = None;
+                            st.updates.download_percent = 0.0;
+                            st.updates.downloaded_bytes = 0;
+                            st.updates.total_bytes = info.asset_size_bytes;
+                            st.updates.restart_prompt_open = false;
                         }
                     } else {
                         st.updates.ready_version = None;
                         st.updates.staged_path = None;
                         st.updates.download_percent = 0.0;
-                        st.updates.downloaded_bytes = 0;
-                        st.updates.total_bytes = info.asset_size_bytes;
                         st.updates.restart_prompt_open = false;
                     }
-                } else {
-                    st.updates.ready_version = None;
-                    st.updates.staged_path = None;
-                    st.updates.download_percent = 0.0;
-                    st.updates.restart_prompt_open = false;
                 }
                 st.updates.info = Some(info.clone());
                 st.bump();
@@ -3857,29 +4126,53 @@ pub async fn apply_downloaded_update(state: State<'_, SharedBackend>) -> Result<
 
 #[tauri::command]
 pub async fn update_ytdlp_now(state: State<'_, SharedBackend>) -> Result<(), String> {
+    start_engine_update(state.inner(), false).await
+}
+
+fn epoch_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+async fn start_engine_update(state: &SharedBackend, automatic: bool) -> Result<(), String> {
     let proxy = {
         let mut st = state.inner.lock().await;
         if st.updates.updating_ytdlp {
             return Ok(());
         }
+        if st.active_workers > 0 || st.queue.iter().any(|q| q.status == "pending") {
+            return Err("Дождитесь завершения загрузок".into());
+        }
+        if automatic && !st.config.auto_engine {
+            return Ok(());
+        }
+        st.config.engine_checked = epoch_now();
+        let _ = save_config(&st.config, Some(&st.config_path));
         st.updates.updating_ytdlp = true;
         st.updates.ytdlp_message = None;
         st.bump();
         st.config.proxy.clone()
     };
-    let backend = state.inner().clone();
+    let backend = state.clone();
     tokio::spawn(async move {
         let res = update_ytdlp_binary(&proxy).await;
         let mut st = backend.inner.lock().await;
         st.updates.updating_ytdlp = false;
+        backend.queue_kick.notify_one();
         match res {
             Ok(msg) => {
                 st.updates.ytdlp_message = Some(msg.clone());
-                st.notify(msg, "success");
+                if !automatic {
+                    st.notify(msg, "success");
+                }
             }
             Err(e) => {
                 st.updates.ytdlp_message = Some(e.clone());
-                st.notify(e, "error");
+                if !automatic {
+                    st.notify(e, "error");
+                }
             }
         }
         st.bump();
@@ -3918,9 +4211,11 @@ pub async fn retry_history_download(
         };
         let dl_subs = !is_aud && st.config.download_subtitles;
         let sb = st.config.sponsorblock_enabled
-            && (!is_aud || st.config.sponsorblock_categories.contains("music_offtopic"));
+            && (!is_aud || audio_sponsorblock_enabled(&st.config.sponsorblock_categories));
         let auto_lrc = is_aud && st.config.auto_fetch_lyrics;
         let item = QueueItem {
+            resume_id: String::new(),
+            album_group: String::new(),
             item_id: 0,
             url: validated_url,
             section: if is_aud { "music".into() } else { "video".into() },
@@ -4195,7 +4490,7 @@ pub async fn start_lan_sync_selective(
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
     let inc_vid = include_videos.unwrap_or(false);
-    let (m_dir, v_dir, m_scan_seq, v_scan_seq) = {
+    let (m_dir, v_dir, m_scan_seq, v_scan_seq, gen_before_scan) = {
         let mut st = state.inner.lock().await;
         let m_seq = st.next_music_scan_seq();
         let v_seq = if inc_vid {
@@ -4203,7 +4498,13 @@ pub async fn start_lan_sync_selective(
         } else {
             None
         };
-        (resolve_music_dir(&st.config).0, resolve_video_dir(&st.config).0, m_seq, v_seq)
+        (
+            resolve_music_dir(&st.config).0,
+            resolve_video_dir(&st.config).0,
+            m_seq,
+            v_seq,
+            st.lan_sync.current_generation(),
+        )
     };
     let srv_m = state.media_server.clone();
     let srv_v = state.media_server.clone();
@@ -4253,6 +4554,10 @@ pub async fn start_lan_sync_selective(
             profile,
         )
     };
+    if mgr.current_generation() != gen_before_scan {
+        let st = state.inner.lock().await;
+        return Ok(st.snapshot());
+    }
     let snap = mgr.start(&tracks, &playlists, &favorites, profile).await?;
     let mut st = state.inner.lock().await;
     st.add_log(format!("Wi-Fi передача запущена: {} (PIN {}, файлов: {})", snap.http_url, snap.token, snap.track_count), "info");
@@ -4376,10 +4681,59 @@ pub async fn fetch_radio_tracks(
         &lib_seeds,
     );
 
+    let mood_queries: &[&str] = match mood_clean.as_str() {
+        "energy" => &[
+            "phonk electronic workout hits",
+            "bass house edm hype mix",
+            "drum and bass energetic tracks",
+            "trap rock workout anthem",
+        ],
+        "chill" => &[
+            "chill lofi beats indie",
+            "downtempo ambient chillhop",
+            "indie bedroom pop relaxing",
+            "acoustic chill evening songs",
+        ],
+        "night" => &[
+            "synthwave dark ambient night drive",
+            "retrowave midnight electronic",
+            "dream pop moody late night",
+            "darkwave atmospheric synth",
+        ],
+        _ => &[],
+    };
+    let excl_len = exclude_ids.as_deref().map(|v| v.len()).unwrap_or(0);
+    if has_explicit_mood && !mood_queries.is_empty() && excl_len > 0 {
+        seed_query = mood_queries[(excl_len / 10) % mood_queries.len()].to_string();
+    }
+    let excluded_seed_set: HashSet<String> = exclude_ids
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     if seed_id.is_empty() && !seed_query.trim().is_empty() {
         if let Ok(found) =
             search_ytmusic(&seed_query, &proxy, &cookies_browser, cookies_file.as_deref()).await
         {
+            let fresh_found: Vec<SearchResultEntry> = found
+                .iter()
+                .filter(|c| {
+                    let vid = extract_youtube_video_id(&c.id)
+                        .or_else(|| extract_youtube_video_id(&c.url))
+                        .unwrap_or_else(|| c.id.clone())
+                        .to_lowercase();
+                    !excluded_seed_set.contains(&vid)
+                })
+                .cloned()
+                .collect();
+            let pool = if !fresh_found.is_empty() {
+                &fresh_found
+            } else {
+                &found
+            };
             let (cand_artist, cand_title, cand_dur) = if has_explicit_mood || seedless.unwrap_or(false) {
                 ("", seed_query.as_str(), 0)
             } else {
@@ -4390,7 +4744,7 @@ pub async fn fetch_radio_tracks(
                 )
             };
             if let Some(best) = pick_best_potok_seed_candidate(
-                &found,
+                pool,
                 cand_artist,
                 cand_title,
                 cand_dur,
@@ -4463,8 +4817,14 @@ pub async fn reorganize_music_library_cmd(
     .await
     .map_err(|e| e.to_string())??;
 
+    let live_new_paths: HashSet<String> = moved_map
+        .values()
+        .map(|p| crate::library::norm_path_key(p))
+        .collect();
     for old_path in moved_map.keys() {
-        state.media_server.remove_path(std::path::Path::new(old_path));
+        if !live_new_paths.contains(&crate::library::norm_path_key(old_path)) {
+            state.media_server.remove_path(std::path::Path::new(old_path));
+        }
     }
 
     let mut st = state.inner.lock().await;
@@ -4484,8 +4844,15 @@ pub async fn reorganize_music_library_cmd(
     st.config.play_stats = play_stats;
     st.download_history = history;
     if !moved_map.is_empty() {
+        let moved_norm: HashMap<String, &String> = moved_map
+            .iter()
+            .map(|(k, v)| (crate::library::norm_path_key(k), v))
+            .collect();
         for target in st.last_moved_paths.values_mut() {
-            if let Some(next_path) = moved_map.get(target.as_str()) {
+            if let Some(next_path) = moved_map
+                .get(target.as_str())
+                .or_else(|| moved_norm.get(&crate::library::norm_path_key(target)).copied())
+            {
                 *target = next_path.clone();
             }
         }
@@ -4551,7 +4918,11 @@ pub async fn pull_phone_lan_sync(
             let fname_low = t.filename.to_lowercase();
             v_names.insert(fname_low.clone());
             let art_low = t.artist.trim().to_lowercase();
-            if !art_low.is_empty() && art_low != "локальная медиатека" {
+            let is_quality_dir = matches!(
+                art_low.as_str(),
+                "360p" | "480p" | "640x480" | "720p" | "1080p" | "1440p" | "2160p" | "max"
+            );
+            if !art_low.is_empty() && art_low != "локальная медиатека" && !is_quality_dir {
                 v_names.insert(format!("{art_low}::{fname_low}"));
             }
         }
@@ -4615,6 +4986,27 @@ pub async fn pull_phone_lan_sync(
         let mut cfg_clone = st.config.clone();
         let mut hist_clone = st.download_history.clone();
         let mut prof = manifest.profile.clone();
+        // Remap incoming phone history paths to local Desktop library paths so anti-duplicate works.
+        if !prof.download_history.is_empty() {
+            let local_by_name: HashMap<String, String> = st
+                .music_library
+                .iter()
+                .chain(st.video_library.iter())
+                .map(|t| (t.filename.to_lowercase(), t.path.clone()))
+                .collect();
+            for h in &mut prof.download_history {
+                let leaf = std::path::Path::new(&h.file_path.replace('\\', "/"))
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if let Some(mapped) = local_by_name.get(&leaf) {
+                    h.file_path = mapped.clone();
+                } else {
+                    h.file_path.clear();
+                }
+            }
+        }
         if !want_playlists {
             prof.playlists.clear();
             prof.favorite_filenames.clear();
@@ -4892,6 +5284,11 @@ pub async fn record_play_stat(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut st = state.inner.lock().await;
+    let today = now_epoch / 86_400;
+    st.config.listening_days.retain(|d,_| (today.saturating_sub(364)..=today).contains(d));
+    let counts = st.config.listening_days.entry(today).or_default();
+    counts[0] = counts[0].saturating_add(u64::from(increment_play));
+    counts[1] = counts[1].saturating_add(added_seconds);
     if let Some(stat) = st.config.play_stats.iter_mut().find(|s| s.key == clean_key) {
         if increment_play {
             stat.play_count += 1;
@@ -4925,6 +5322,7 @@ pub async fn record_play_stat(
 pub async fn clear_play_stats(state: State<'_, SharedBackend>) -> Result<RuntimeSnapshot, String> {
     let mut st = state.inner.lock().await;
     st.config.play_stats.clear();
+    st.config.listening_days.clear();
     save_config(&st.config, Some(&st.config_path))?;
     st.notify("Статистика прослушиваний очищена", "info");
     st.bump();
@@ -5134,6 +5532,8 @@ mod tests {
         st.active_workers = 1;
         st.cancelling_all = true;
         st.queue.push(QueueItem {
+            resume_id: String::new(),
+            album_group: String::new(),
             item_id: 42,
             url: "https://example.com/v".into(),
             title: Some("Sample".into()),
@@ -5199,6 +5599,8 @@ mod tests {
         record_completed_download(&mut st.download_history, url, "Clip", "Author", "", "video", "720p", "original", &f720);
 
         let mk_item = |quality: &str| QueueItem {
+            resume_id: String::new(),
+            album_group: String::new(),
             item_id: 0,
             url: url.into(),
             section: "video".into(),
@@ -5335,5 +5737,449 @@ mod tests {
         assert!(!staged.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_confirm_download_urls_keeps_trailing_urls_after_playlist() {
+        let prompt = vec![
+            "https://www.youtube.com/playlist?list=PL123456".to_string(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+        ];
+        let sel = Some(vec!["https://www.youtube.com/watch?v=jNQXAC9IVRw".to_string()]);
+        let out = resolve_confirm_download_urls(sel, &prompt).unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().any(|u| u.contains("jNQXAC9IVRw")));
+        assert!(out.iter().any(|u| u.contains("dQw4w9WgXcQ")));
+    }
+}
+
+fn watchable(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    u.scheme() == "https"
+        && u.username().is_empty()
+        && u.password().is_none()
+        && ["youtube.com", "youtu.be", "soundcloud.com", "spotify.com"]
+            .iter()
+            .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+        && !u.query_pairs().any(|(k, _)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "token" | "key" | "secret_token" | "sig" | "signature" | "auth" | "access_token"
+            )
+        })
+}
+
+fn list_key(row: &PlaylistEntry) -> String {
+    if row.entry_id.is_empty() {
+        extract_canonical_media_key(&row.url, None, None)
+    } else {
+        row.entry_id.clone()
+    }
+}
+
+#[tauri::command]
+pub async fn music_automation(
+    action: String,
+    value: String,
+    state: State<'_, SharedBackend>,
+) -> Result<String, String> {
+    if action == "sync" {
+        return sync_watched(state.inner()).await;
+    }
+    let mut st = state.inner.lock().await;
+    match action.as_str() {
+        "remove" => st.config.watched_music.retain(|p| p.id != value),
+        "add" => {
+            let p = &st.prompt;
+            if !p.is_playlist
+                || p.urls.first() != Some(&value)
+                || p.playlist_entries.is_empty()
+                || !watchable(&value)
+            {
+                return Err("Откройте список треков публичного плейлиста".into());
+            }
+            if st.config.watched_music.iter().any(|l| l.url == value) {
+                return Ok("Подписка уже включена".into());
+            }
+            let list = crate::config::WatchedMusic {
+                id: uuid::Uuid::new_v4().to_string(),
+                url: value.clone(),
+                title: p
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(value),
+                seen: p.playlist_entries.iter().map(list_key).collect(),
+            };
+            st.config.watched_music.push(list);
+            st.notify("Автозагрузка только новых треков включена", "info");
+        }
+        _ => return Err("Неизвестная команда".into()),
+    }
+    save_config(&st.config, Some(&st.config_path))?;
+    st.bump();
+    Ok(String::new())
+}
+
+async fn sync_watched(state: &SharedBackend) -> Result<String, String> {
+    let (lists, proxy, cb, cf, token) = {
+        let mut st = state.inner.lock().await;
+        if st.checking_music {
+            return Err("Проверка уже запущена".into());
+        }
+        st.checking_music = true;
+        let c = &st.config;
+        (
+            c.watched_music.clone(),
+            c.proxy.clone(),
+            c.cookies_browser.clone(),
+            c.cookies_file.clone(),
+            c.po_token.clone(),
+        )
+    };
+    let mut failed = 0usize;
+    let mut added = 0usize;
+    for list in lists {
+        if state.exit_requested_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        if !watchable(&list.url) {
+            failed += 1;
+            continue;
+        }
+        let spotify = classify_url(&list.url) == MediaUrlKind::Spotify;
+        let rows = if spotify {
+            fetch_spotify_collection(&list.url, &proxy).await.map(|c| {
+                c.tracks
+                    .into_iter()
+                    .map(|t| PlaylistEntry {
+                        entry_id: t.id,
+                        url: t.url,
+                        title: t.title,
+                        channel: t.artist,
+                        duration_str: t.duration_label,
+                    })
+                    .collect()
+            })
+        } else {
+            fetch_playlist_entries_with_po_token(
+                &list.url,
+                &proxy,
+                &cb,
+                cf.as_deref(),
+                token.as_deref(),
+            )
+            .await
+        };
+        let Ok(rows) = rows else {
+            failed += 1;
+            continue;
+        };
+        let mut st = state.inner.lock().await;
+        let Some(idx) = st.config.watched_music.iter().position(|v| v.id == list.id) else {
+            continue;
+        };
+        let mut seen = list.seen;
+        let fmt = st.config.default_music_format.clone();
+        for row in rows {
+            let key = list_key(&row);
+            if key.is_empty() || seen.contains(&key) || validate_download_url(&row.url).is_err() {
+                continue;
+            }
+            // An uncompleted task already has a Retry action in the queue.
+            if st
+                .queue
+                .iter()
+                .any(|q| q.url == row.url && q.section == "music" && q.status == "error")
+            {
+                continue;
+            }
+            let source = if spotify {
+                "spotify"
+            } else if row.url.contains("soundcloud.com") {
+                "soundcloud"
+            } else {
+                "ytmusic"
+            };
+            let item = SearchResultEntry {
+                id: row.entry_id,
+                url: row.url,
+                title: row.title,
+                artist: row.channel,
+                album: String::new(),
+                duration_seconds: 0,
+                duration_label: row.duration_str,
+                thumbnail_url: None,
+                view_count_text: String::new(),
+                published_ago: String::new(),
+                is_music: true,
+                source: source.into(),
+                stream_hint: None,
+            };
+            if st.enqueue_single_music_item(item, &fmt, None) {
+                added += 1
+            }
+            seen.insert(key);
+        }
+        st.bump();
+        if !st.queue_dirty {
+            st.config.watched_music[idx].seen = seen;
+            if save_config(&st.config, Some(&st.config_path)).is_err() {
+                failed += 1
+            }
+        } else {
+            failed += 1
+        }
+        drop(st);
+        state.queue_kick.notify_one();
+    }
+    let mut st = state.inner.lock().await;
+    st.checking_music = false;
+    if added > 0 || failed > 0 {
+        st.notify(
+            format!("Плейлисты · добавлено {added} · ошибок {failed}"),
+            if failed > 0 { "warn" } else { "success" },
+        );
+    } else {
+        st.add_log("Плейлисты проверены, новых треков нет", "info");
+    }
+    st.bump();
+    Ok(format!(
+        "Проверка завершена · добавлено {added} · ошибок {failed}"
+    ))
+}
+
+#[tauri::command]
+pub async fn studio_task(
+    operation: String,
+    path: String,
+    other: String,
+    start_ms: u64,
+    end_ms: u64,
+    state: State<'_, SharedBackend>,
+) -> Result<serde_json::Value, String> {
+    if operation == "show" {
+        let mut st = state.inner.lock().await;
+        st.config.merged_tracks.clear();
+        save_config(&st.config, Some(&st.config_path))?;
+        st.bump();
+        return Ok(serde_json::Value::Null);
+    }
+    let video = matches!(operation.as_str(), "extract" | "clip" | "chapters");
+    let (src, track, out, proxy, secondary) = {
+        let st = state.inner.lock().await;
+        let library = if video {
+            &st.video_library
+        } else {
+            &st.music_library
+        };
+        let track = library
+            .iter()
+            .find(|t| t.path == path)
+            .ok_or("Выберите файл медиатеки")?
+            .clone();
+        let src = resolve_contained_library_path(&path, &st.config)?.0;
+        let out = if operation == "clip" {
+            resolve_video_dir(&st.config).0
+        } else {
+            resolve_music_dir(&st.config).0
+        };
+        let secondary = if operation == "merge" {
+            let item = st
+                .music_library
+                .iter()
+                .find(|m| m.path == other && other != path)
+                .ok_or("Копия не найдена")?;
+            Some((
+                resolve_contained_library_path(&other, &st.config)?.0,
+                item.clone(),
+            ))
+        } else {
+            None
+        };
+        (src, track, out, st.config.proxy.clone(), secondary)
+    };
+    match operation.as_str() {
+        "chapters" => crate::studio::inspect(&src).await,
+        "extract" | "clip" => {
+            let file =
+                crate::studio::export(&src, &out, operation == "extract", start_ms, end_ms).await?;
+            Ok(serde_json::json!({"name":file.file_name().unwrap_or_default().to_string_lossy()}))
+        }
+        "hash" => Ok(serde_json::Value::String(
+            crate::studio::fingerprint(&src).await?,
+        )),
+        "tags" => {
+            let seed = SearchResultEntry {
+                id: String::new(),
+                url: String::new(),
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: track.album.clone(),
+                duration_seconds: track.duration_seconds,
+                duration_label: track.duration_label,
+                thumbnail_url: None,
+                view_count_text: String::new(),
+                published_ago: String::new(),
+                is_music: true,
+                source: "local".into(),
+                stream_hint: None,
+            };
+            let (matches, catalog) = probe_track_sources(&seed, &proxy, "none", None).await;
+            let candidate = catalog
+                .or_else(|| {
+                    matches
+                        .into_iter()
+                        .find(|m| m.match_score >= 65)
+                        .map(|m| m.entry)
+                })
+                .filter(|m| {
+                    seed.duration_seconds == 0
+                        || m.duration_seconds == 0
+                        || m.duration_seconds.abs_diff(seed.duration_seconds) <= 10
+                })
+                .ok_or("Уверенное совпадение не найдено")?;
+            Ok(
+                serde_json::json!({"title":candidate.title,"artist":candidate.artist,"album":candidate.album,"cover":candidate.thumbnail_url}),
+            )
+        }
+        "merge" => {
+            let (dup, copy) = secondary.ok_or("Копия не найдена")?;
+            if crate::studio::fingerprint(&src).await? != crate::studio::fingerprint(&dup).await? {
+                return Err("Аудиодорожки различаются".into());
+            }
+            let path_norm = crate::library::norm_path_key(&path);
+            let other_norm = crate::library::norm_path_key(&other);
+            let mut st = state.inner.lock().await;
+            if st.config.merged_tracks.keys().any(|k| crate::library::norm_path_key(k) == path_norm)
+                || !st.music_library.iter().any(|t| crate::library::norm_path_key(&t.path) == path_norm)
+            {
+                return Err("Основная запись изменилась".into());
+            }
+            let redirect = |paths: &mut Vec<String>| {
+                let mut changed = false;
+                for p in paths.iter_mut() {
+                    if crate::library::norm_path_key(p) == other_norm {
+                        *p = path.clone();
+                        changed = true
+                    }
+                }
+                if changed {
+                    let mut seen = false;
+                    paths.retain(|p| crate::library::norm_path_key(p) != path_norm || !std::mem::replace(&mut seen, true));
+                }
+            };
+            let mut config = st.config.clone();
+            redirect(&mut config.music_favorites);
+            for pl in &mut config.music_playlists {
+                redirect(&mut pl.track_paths)
+            }
+            for (main, _, _) in config.merged_tracks.values_mut() {
+                if crate::library::norm_path_key(main) == other_norm {
+                    *main = path.clone()
+                }
+            }
+            config
+                .merged_tracks
+                .insert(other, (path, copy.size_bytes, copy.modified_epoch));
+            save_config(&config, Some(&st.config_path))?;
+            st.config = config;
+            st.bump();
+            Ok(serde_json::Value::Null)
+        }
+        _ => Err("Неизвестная операция".into()),
+    }
+}
+
+#[cfg(test)]
+mod automation_tests {
+    use super::*;
+    #[test]
+    fn album_retry_excludes_done_cancelled_and_other_albums() {
+        let job = |id: u64, name: &str, status: &str| QueueItem {
+            item_id: id,
+            url: format!("https://music.youtube.com/watch?v={id:011}"),
+            quality: "audio_source".into(),
+            section: "music".into(),
+            album_group: name.into(),
+            status: status.into(),
+            ..Default::default()
+        };
+        let mut jobs = [
+            job(1, "a", "error"),
+            job(2, "a", "done"),
+            job(3, "a", "cancelled"),
+            job(4, "b", "error"),
+            job(5, "a", "error"),
+            job(6, "a", "pending"),
+        ];
+        jobs[4].url = jobs[5].url.clone();
+        assert_eq!(
+            retry_failed_jobs(&mut jobs, "music", None, Some("a"), None),
+            1
+        );
+        assert_eq!(
+            jobs.iter().map(|q| q.status.as_str()).collect::<Vec<_>>(),
+            vec!["pending", "done", "cancelled", "error", "error", "pending"]
+        );
+        assert_eq!(
+            retry_failed_jobs(&mut jobs, "music", None, Some("a"), None),
+            0
+        );
+        assert_eq!(
+            retry_failed_jobs(&mut jobs, "music", Some(4), None, None),
+            1
+        );
+    }
+    #[test]
+    fn subscription_uses_public_url_and_persistent_ids() {
+        assert!(watchable("https://music.youtube.com/playlist?list=abc"));
+        for u in [
+            "http://youtube.com/playlist",
+            "https://youtube.com.evil.example/playlist",
+            "https://soundcloud.com/artist?secret_token=private",
+            "https://user@example.com/",
+        ] {
+            assert!(!watchable(u));
+        }
+        let item = |id: &str| PlaylistEntry {
+            entry_id: id.into(),
+            url: format!("https://youtu.be/{id}"),
+            title: String::new(),
+            duration_str: String::new(),
+            channel: String::new(),
+        };
+        let mut list = crate::config::WatchedMusic {
+            id: "1".into(),
+            url: "https://music.youtube.com/playlist?list=abc".into(),
+            title: "Test".into(),
+            seen: [list_key(&item("old"))].into_iter().collect(),
+        };
+        let mut ids = Vec::new();
+        for row in [item("new"), item("old"), item("new")] {
+            if list.seen.insert(list_key(&row)) {
+                ids.push(row.entry_id);
+            }
+        }
+        assert_eq!(ids, vec!["new"]);
+        let restored: crate::config::WatchedMusic =
+            serde_json::from_slice(&serde_json::to_vec(&list).unwrap()).unwrap();
+        assert_eq!(restored, list);
+    }
+
+    #[test]
+    fn audio_sponsorblock_enabled_supports_all_and_music_offtopic() {
+        assert!(audio_sponsorblock_enabled("all"));
+        assert!(audio_sponsorblock_enabled("music_offtopic"));
+        assert!(audio_sponsorblock_enabled("sponsor,music_offtopic"));
+        assert!(!audio_sponsorblock_enabled("sponsor"));
+        assert!(!audio_sponsorblock_enabled("intro,outro"));
+        assert!(!audio_sponsorblock_enabled(""));
     }
 }

@@ -347,7 +347,7 @@ class LanSyncServer(
                     return
                 }
 
-                val reqToken = queryMap["token"].orEmpty().ifBlank { headers["x-sync-token"].orEmpty() }
+                val reqToken = extractRequestToken(queryMap, headers)
                 val tokOk = currentToken.isNotBlank() &&
                     MessageDigest.isEqual(reqToken.toByteArray(Charsets.UTF_8), currentToken.toByteArray(Charsets.UTF_8))
                 if (!tokOk) {
@@ -538,6 +538,20 @@ class LanSyncServer(
     }.getOrNull()
 
     companion object {
+        internal fun extractRequestToken(
+            queryMap: Map<String, String>,
+            headers: Map<String, String>,
+        ): String {
+            val bearerToken = headers["authorization"]
+                ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+                ?.substring(7)
+                ?.trim()
+                .orEmpty()
+            return queryMap["token"].orEmpty()
+                .ifBlank { headers["x-sync-token"].orEmpty() }
+                .ifBlank { bearerToken }
+        }
+
         fun detectLanIpv4Addresses(): List<String> {
             val wifiLan = mutableListOf<String>()
             val otherPrivate = mutableListOf<String>()

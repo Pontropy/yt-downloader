@@ -35,6 +35,7 @@ data class SubscriptionCheckSummary(
     val newVideosCount: Int,
     val autoEnqueuedCount: Int,
     val channelNames: List<String>,
+    val failedChannels: Int = 0,
 )
 
 object SubscriptionSyncScheduler {
@@ -42,7 +43,8 @@ object SubscriptionSyncScheduler {
 
     fun syncSchedule(context: Context, settings: AppSettings) {
         val wm = WorkManager.getInstance(context)
-        if (!settings.autoCheckSubscriptions || settings.subscribedChannels.isEmpty()) {
+        if ((!settings.autoCheckSubscriptions || settings.subscribedChannels.isEmpty()) &&
+            !SmartLists.enabled(context) && SmartLists.all(context).isEmpty()) {
             wm.cancelUniqueWork(PERIODIC_WORK_NAME)
             return
         }
@@ -76,7 +78,18 @@ class ChannelSubscriptionWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? YTPlayerApplication ?: return Result.failure()
         return try {
-            runSubscriptionSync(
+            if (SmartLists.enabled(app) || SmartLists.all(app).isNotEmpty()) {
+                SmartLists.sync(app, true) { title ->
+                    try {
+                        setForeground(createWorkerForegroundInfo(title))
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            if (!app.settingsRepository.settingsFlow.first().autoCheckSubscriptions) return Result.success()
+            val summary = runSubscriptionSync(
                 context = applicationContext,
                 app = app,
                 isBackgroundWorker = true,
@@ -89,7 +102,11 @@ class ChannelSubscriptionWorker(
                     }
                 },
             )
-            Result.success()
+            if (summary.checkedChannels == 0 && summary.failedChannels > 0) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -135,6 +152,8 @@ class ChannelSubscriptionWorker(
 
             val foundPairs = mutableListOf<Pair<SubscribedChannel, List<SearchResultEntry>>>()
             val pendingSnapshots = mutableListOf<Triple<SubscribedChannel, ChannelProfile, String?>>()
+            var checkedCount = 0
+            var failedCount = 0
 
             channels.chunked(3).forEach { batch ->
                 coroutineScope {
@@ -144,7 +163,12 @@ class ChannelSubscriptionWorker(
                         }
                     }
                     for ((ch, def) in profiles) {
-                        val profile = def.await() ?: continue
+                        val profile = def.await()
+                        if (profile == null) {
+                            failedCount++
+                            continue
+                        }
+                        checkedCount++
                         val latest = profile.latestVideos
                         val newestId = latest.firstOrNull()?.id
                         app.settingsRepository.updateChannelSnapshot(
@@ -158,7 +182,7 @@ class ChannelSubscriptionWorker(
                         val newItems = SubscriptionDiff.findNewVideosSince(
                             latestVideos = latest,
                             lastSeenVideoId = ch.lastSeenVideoId,
-                            maxItems = 3,
+                            maxItems = if (latest.any { it.id==ch.lastSeenVideoId }) latest.size else 3,
                         )
                         pendingSnapshots.add(Triple(ch, profile, newestId))
                         if (newItems.isNotEmpty()) {
@@ -256,20 +280,22 @@ class ChannelSubscriptionWorker(
                 }
 
                 return@withContext SubscriptionCheckSummary(
-                    checkedChannels = channels.size,
+                    checkedChannels = checkedCount,
                     newVideosCount = totalNew,
                     autoEnqueuedCount = specs.size,
                     channelNames = names,
+                    failedChannels = failedCount,
                 )
             }
 
             persistLastSeenSnapshots()
 
             SubscriptionCheckSummary(
-                checkedChannels = channels.size,
+                checkedChannels = checkedCount,
                 newVideosCount = 0,
                 autoEnqueuedCount = 0,
                 channelNames = emptyList(),
+                failedChannels = failedCount,
             )
         }
 

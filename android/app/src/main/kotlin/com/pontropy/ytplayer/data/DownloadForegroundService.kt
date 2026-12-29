@@ -41,8 +41,8 @@ class DownloadForegroundService : Service() {
         isForegroundActive = true
         val app = application as YTPlayerApplication
         if (intent?.action == actionCancel(this)) {
-            app.downloadController.cancelAllActive()
             stopForegroundAndNotification(startId)
+            app.downloadController.cancelAllActive()
             return START_NOT_STICKY
         }
 
@@ -226,10 +226,11 @@ class DownloadForegroundService : Service() {
             "${context.packageName}.ACTION_STOP_IF_IDLE"
 
         fun ensureStarted(context: Context) {
-            isForegroundActive = true
             runCatching {
                 val intent = Intent(context, DownloadForegroundService::class.java)
                 ContextCompat.startForegroundService(context, intent)
+            }.onSuccess {
+                isForegroundActive = true
             }
         }
 

@@ -19,6 +19,14 @@ pub const QUALITY_AUDIO_FLAC: &str = "audio_flac";
 pub const QUALITY_AUDIO_M4A: &str = "audio_m4a";
 pub const QUALITY_AUDIO_OPUS: &str = "audio_opus";
 
+pub const CODEC_MODES: &[(&str,&str,u32)] = &[
+    ("h264_30", "avc", 30),
+    ("h264_60", "avc", 60),
+    ("vp9_30", "vp9", 30),
+    ("vp9_60", "vp9", 60),
+    ("av1_30", "av01", 30),
+    ("av1_60", "av01", 60),
+];
 pub const VIDEO_QUALITIES: &[&str] = &[
     QUALITY_360P,
     QUALITY_640X480,
@@ -27,6 +35,12 @@ pub const VIDEO_QUALITIES: &[&str] = &[
     QUALITY_1440P,
     QUALITY_2160P,
     QUALITY_MAX,
+    "h264_30",
+    "h264_60",
+    "vp9_30",
+    "vp9_60",
+    "av1_30",
+    "av1_60",
 ];
 
 pub const MUSIC_QUALITIES: &[&str] = &[
@@ -34,6 +48,7 @@ pub const MUSIC_QUALITIES: &[&str] = &[
     QUALITY_AUDIO_FLAC,
     QUALITY_AUDIO_M4A,
     QUALITY_AUDIO_OPUS,
+    "audio_source",
 ];
 
 pub const AUDIO_ORIGINAL: &str = "original";
@@ -70,6 +85,13 @@ pub fn quality_short_label(q: &str) -> &'static str {
         QUALITY_AUDIO_FLAC => "FLAC",
         QUALITY_AUDIO_M4A => "M4A",
         QUALITY_AUDIO_OPUS => "OPUS",
+        "h264_30" => "H.264 · ≤30 FPS",
+        "h264_60" => "H.264 · 48–60 FPS",
+        "vp9_30" => "VP9 · ≤30 FPS",
+        "vp9_60" => "VP9 · 48–60 FPS",
+        "av1_30" => "AV1 · ≤30 FPS",
+        "av1_60" => "AV1 · 48–60 FPS",
+        "audio_source" => "Исходный",
         _ => "Видео",
     }
 }
@@ -87,7 +109,8 @@ pub fn quality_description(q: &str) -> &'static str {
         QUALITY_AUDIO_FLAC => "FLAC — lossless + обложка и теги",
         QUALITY_AUDIO_M4A => "M4A (AAC) — лучший поток + теги",
         QUALITY_AUDIO_OPUS => "OPUS — макс. эффективность + теги",
-        _ => "Формат",
+        "audio_source" => "Исходный кодек, когда он поддерживается",
+        _ => quality_short_label(q),
     }
 }
 
@@ -240,7 +263,15 @@ pub fn get_ytdlp_preset_args(
             "--embed-metadata".into(),
             "--embed-thumbnail".into(),
         ],
-        other => return Err(format!("Unsupported quality preset: {other}")),
+        "audio_source" => vec!["-f".into(),format!("{aud}/b"),"-x".into(),"--audio-format".into(),"best".into(),"--embed-metadata".into()],
+        other => {
+            let Some((_,codec,fps))=CODEC_MODES.iter().find(|(q,_,_)| *q==other) else {
+                return Err(format!("Unsupported quality preset: {other}"));
+            };
+            let range = if *fps==30 {"[fps<=30]"} else {"[fps>=48][fps<=60]"};
+            let limits=format!("[vcodec^={codec}]{range}");
+            vec!["-f".into(),format!("bv{limits}+{aud}/b{limits}"),"--merge-output-format".into(),"mp4".into()]
+        },
     };
 
     if download_subtitles && !is_audio_quality(quality) {
@@ -264,7 +295,26 @@ pub fn normalize_sponsorblock_categories(raw: &str) -> String {
     if trimmed.is_empty() {
         return "sponsor".to_string();
     }
-    trimmed
+    let (prefix, body) = if let Some(rest) = trimmed.strip_prefix("mark:") {
+        ("mark:", rest)
+    } else {
+        ("", trimmed.as_str())
+    };
+    let clean: Vec<&str> = body
+        .split(',')
+        .map(str::trim)
+        .filter(|tok| {
+            !tok.is_empty()
+                && tok
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .collect();
+    if clean.is_empty() {
+        format!("{prefix}sponsor")
+    } else {
+        format!("{prefix}{}", clean.join(","))
+    }
 }
 
 pub fn get_ytdlp_preset_args_ext(
@@ -286,13 +336,17 @@ pub fn get_ytdlp_preset_args_ext(
             (false, norm_sb.as_str())
         };
         let cats = if cats_raw == "all" {
-            "sponsor,selfpromo,interaction,intro,outro"
+            if is_audio {
+                "sponsor,selfpromo,interaction,intro,outro,music_offtopic"
+            } else {
+                "sponsor,selfpromo,interaction,intro,outro"
+            }
         } else if cats_raw == "music" {
             "music_offtopic"
         } else {
             cats_raw
         };
-        if !is_audio || cats.contains("music_offtopic") {
+        if !cats.is_empty() && (!is_audio || cats.contains("music_offtopic")) {
             let flag = if mark_only {
                 "--sponsorblock-mark"
             } else {
@@ -318,7 +372,8 @@ pub fn parse_netscape_cookies_header(cookies_file: Option<&str>) -> Option<Strin
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut by_name: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut by_name: std::collections::HashMap<String, ((u8, bool), String)> =
+        std::collections::HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut has_socs = false;
     for line in content.lines() {
@@ -335,18 +390,14 @@ pub fn parse_netscape_cookies_header(cookies_file: Option<&str>) -> Option<Strin
             continue;
         }
         let domain = cols[0].trim().to_ascii_lowercase();
-        let allowed_domain = matches!(
-            domain.as_str(),
-            "youtube.com"
-                | ".youtube.com"
-                | "music.youtube.com"
-                | ".music.youtube.com"
-                | "google.com"
-                | ".google.com"
-        );
-        if !allowed_domain {
-            continue;
-        }
+        let priority: u8 = match domain.as_str() {
+            "music.youtube.com" | ".music.youtube.com" => 3,
+            "www.youtube.com" | "youtube.com" | ".youtube.com" => 2,
+            "google.com" | ".google.com" => 1,
+            _ => continue,
+        };
+        let cookie_path = cols[2].trim();
+        let is_root_path = cookie_path.is_empty() || cookie_path == "/";
         if let Ok(exp) = cols[4].trim().parse::<u64>() {
             if exp > 0 && exp < now_epoch {
                 continue;
@@ -354,6 +405,20 @@ pub fn parse_netscape_cookies_header(cookies_file: Option<&str>) -> Option<Strin
         }
         let name = cols[5].trim();
         let val = cols[6].trim();
+        if matches!(
+            name,
+            "LSID"
+                | "ACCOUNT_CHOOSER"
+                | "__Host-GAPS"
+                | "__Host-1PLSID"
+                | "__Host-3PLSID"
+                | "SMSV"
+                | "OSID"
+                | "__Host-OSID"
+                | "GAPS"
+        ) {
+            continue;
+        }
         if name.is_empty()
             || name.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';' || b == b'=')
             || val.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -366,15 +431,25 @@ pub fn parse_netscape_cookies_header(cookies_file: Option<&str>) -> Option<Strin
         if name == "SOCS" {
             has_socs = true;
         }
-        if !by_name.contains_key(name) {
-            order.push(name.to_string());
+        let rank = (priority, is_root_path);
+        match by_name.get(name) {
+            None => {
+                order.push(name.to_string());
+                by_name.insert(name.to_string(), (rank, format!("{name}={val}")));
+            }
+            Some((prev_rank, _)) if rank.0 > prev_rank.0 || (rank.0 == prev_rank.0 && (rank.1 || !prev_rank.1)) => {
+                by_name.insert(name.to_string(), (rank, format!("{name}={val}")));
+            }
+            _ => {}
         }
-        by_name.insert(name.to_string(), format!("{name}={val}"));
     }
     if order.is_empty() {
         return None;
     }
-    let mut pairs: Vec<String> = order.into_iter().filter_map(|k| by_name.remove(&k)).collect();
+    let mut pairs: Vec<String> = order
+        .into_iter()
+        .filter_map(|k| by_name.remove(&k).map(|(_, v)| v))
+        .collect();
     if !has_socs {
         pairs.push("SOCS=CAI".into());
     }
@@ -583,9 +658,9 @@ pub fn classify_url(raw: &str) -> MediaUrlKind {
         MediaUrlKind::YouTubeMusic
     } else if host == "youtu.be" || host.ends_with(".youtube.com") || host == "youtube.com" {
         MediaUrlKind::YouTube
-    } else if host.ends_with("soundcloud.com") || host == "snd.sc" {
+    } else if host == "soundcloud.com" || host.ends_with(".soundcloud.com") || host == "snd.sc" {
         MediaUrlKind::SoundCloud
-    } else if host.ends_with("spotify.com") || host == "spotify.link" {
+    } else if host == "spotify.com" || host.ends_with(".spotify.com") || host == "spotify.link" {
         MediaUrlKind::Spotify
     } else {
         MediaUrlKind::OtherHttp
@@ -731,4 +806,43 @@ mod tests {
             "socks5://127.0.0.1:1080"
         );
     }
+
+    #[test]
+    fn security_cookies_priority_sponsorblock_and_host_spoofing() {
+        assert_eq!(classify_url("https://evilspotify.com/track/1"), MediaUrlKind::OtherHttp);
+        assert_eq!(classify_url("https://notsoundcloud.com/a/b"), MediaUrlKind::OtherHttp);
+        assert_eq!(classify_url("https://open.spotify.com/track/1"), MediaUrlKind::Spotify);
+        assert_eq!(normalize_sponsorblock_categories("mark:"), "mark:sponsor");
+        assert_eq!(normalize_sponsorblock_categories("sponsor, outro"), "sponsor,outro");
+        let all_audio = get_ytdlp_preset_args_ext(QUALITY_AUDIO_MP3, AUDIO_ORIGINAL, false, true, "all", false, false).unwrap();
+        assert!(all_audio.contains(&"music_offtopic".to_string()) || all_audio.iter().any(|a| a.contains("music_offtopic")));
+
+        let tmp = std::env::temp_dir().join(format!("ytdl_ck_prio_{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &tmp,
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tyt_ok\n.google.com\tTRUE\t/\tTRUE\t0\tSAPISID\tgoogle_bad\n.google.com\tTRUE\t/\tTRUE\t0\tLSID\tblocked_lsid\n.google.com\tTRUE\t/\tTRUE\t0\t__Host-GAPS\tblocked_gaps\n",
+        ).unwrap();
+        let hdr = parse_netscape_cookies_header(tmp.to_str()).unwrap();
+        assert!(hdr.contains("SAPISID=yt_ok"));
+        assert!(!hdr.contains("google_bad"));
+        assert!(!hdr.contains("LSID="));
+        assert!(!hdr.contains("__Host-GAPS="));
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[test]
+fn original_and_codec_modes_have_strict_filters() {
+    let source = get_ytdlp_preset_args("audio_source", "original", false, false).unwrap();
+    assert!(source.windows(2).any(|p| p == ["--audio-format", "best"]));
+    let args = get_ytdlp_preset_args("av1_60", "original", false, false).unwrap();
+    assert!(args[1].contains("[vcodec^=av01][fps>=48][fps<=60]"));
+    assert!(!args[1].ends_with("/b"));
+    let m=crate::downloader::parse_metadata_json(
+        r#"{"duration":100,"formats":[{"vcodec":"vp9","height":1080,"fps":59.94,"tbr":3840,"acodec":"none"},{"vcodec":"none","acodec":"opus","abr":160}]}"#,
+        "https://youtu.be/01234567890"
+    ).unwrap();
+    assert!(m.video_format_notes["vp9_60"].contains("≈50 МБ"));
+    assert!(!m.video_format_notes.contains_key("av1_60"));
+    assert!(m.music_format_notes["audio_source"].contains("≈2 МБ"));
 }

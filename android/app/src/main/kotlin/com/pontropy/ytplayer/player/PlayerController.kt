@@ -208,6 +208,7 @@ class PlayerController(
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            mediaController?.let { persistCurrentPosition(it, _positionMs.value) }
             flushPlayStats()
             if (sleepAfterTrack &&
                 (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
@@ -257,6 +258,7 @@ class PlayerController(
                             else -> return@withLock
                         }
                         if (targetIdx < mc.mediaItemCount) {
+                            lastPlayerError = null
                             playlistEntries[targetIdx] = resolved
                             mc.replaceMediaItem(targetIdx, built)
                             mc.prepare()
@@ -310,10 +312,18 @@ class PlayerController(
                 positionTickerJob?.cancel()
                 positionTickerJob = null
                 _visualizerBars.value = List(14) { 0.08f }
+                mediaController?.let {
+                    if (it.playbackState != Player.STATE_ENDED) {
+                        persistCurrentPosition(it)
+                    }
+                }
             }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_ENDED) {
+                mediaController?.let { persistCurrentPosition(it, explicitPosMs = 0L) }
+            }
             if (sleepAfterTrack && playbackState == Player.STATE_ENDED) {
                 sleepAfterTrack = false
                 mediaController?.pause()
@@ -328,6 +338,15 @@ class PlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val active = _state.value.currentEntry
+            val isUnresolvedLazyRemote = active != null &&
+                active.isRemoteStream &&
+                active.streamUrl.isNullOrBlank() &&
+                active.filePath.isBlank() &&
+                lazyResolveJob?.isActive == true
+            if (isUnresolvedLazyRemote) {
+                return
+            }
             flushPlayStats()
             PlaybackService.activeService?.stopOutgoingCrossfade()
             restoreFullVolume()
@@ -458,9 +477,8 @@ class PlayerController(
         preferredSubPath: String? = null,
         loadEmbeddedArtwork: Boolean = true,
     ): MediaItem = withContext(Dispatchers.IO) {
-        val extras = Bundle().apply {
-            PlaybackService.putEntryStreamExtras(this, entry)
-        }
+        // Keep stream headers and secondary audio URL strictly process-private (never exported in MediaMetadata.extras).
+        PlaybackService.registerPrivateStreamConfig(entry.id, entry)
         val artworkBytes: ByteArray? = if (loadEmbeddedArtwork) {
             runCatching {
                 val thumb = entry.thumbnailUrl.orEmpty()
@@ -489,9 +507,6 @@ class PlayerController(
                 if (artworkBytes != null) {
                     setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                 }
-                if (!extras.isEmpty) {
-                    setExtras(extras)
-                }
             }
             .build()
 
@@ -503,16 +518,6 @@ class PlayerController(
             .setMediaId(entry.id)
             .setUri(mediaUri)
             .setMediaMetadata(metadata)
-            .apply {
-                if (!extras.isEmpty) {
-                    setRequestMetadata(
-                        MediaItem.RequestMetadata.Builder()
-                            .setMediaUri(mediaUri)
-                            .setExtras(extras)
-                            .build()
-                    )
-                }
-            }
 
         val subConfigs = PlaybackService.buildSubtitleConfigurations(entry, preferredPath = preferredSubPath)
         if (subConfigs.isNotEmpty()) {
@@ -561,6 +566,7 @@ class PlayerController(
                     0L
                 }
                 flushPlayStats()
+                persistCurrentPosition(controller)
                 PlaybackService.activeService?.stopOutgoingCrossfade()
                 crossfadeTriggeredForEntryId = null
                 crossfadeIncomingEntryId = null
@@ -724,6 +730,15 @@ class PlayerController(
                         }
                     }
                     syncStateFromPlayer(mc)
+                } else if (updatedIndices.isNotEmpty()) {
+                    val curId = _state.value.currentEntry?.id
+                    val updatedCur = curId?.let { id -> playlistEntries.firstOrNull { it.id == id } }
+                    _state.update {
+                        it.copy(
+                            currentEntry = updatedCur ?: it.currentEntry,
+                            queueEntries = playlistEntries.toList(),
+                        )
+                    }
                 }
             }
         }
@@ -760,8 +775,17 @@ class PlayerController(
         scope.launch(Dispatchers.Main.immediate) {
             queueOpMutex.withLock {
                 val matched = mutableListOf<Int>()
+                var lyricsChangedForActive = false
+                val activeId = _state.value.currentEntry?.id
                 for (i in playlistEntries.indices) {
                     if (playlistEntries[i].id == updated.id) {
+                        val oldLyricsPath = playlistEntries[i].lyricsPath
+                        if (updated.id == activeId &&
+                            (updated.lyricsPath != oldLyricsPath ||
+                                (currentSubtitleCues.isEmpty() && !updated.lyricsPath.isNullOrBlank()))
+                        ) {
+                            lyricsChangedForActive = true
+                        }
                         playlistEntries[i] = updated
                         matched.add(i)
                     }
@@ -780,6 +804,10 @@ class PlayerController(
                 } else if (_state.value.currentEntry?.id == updated.id) {
                     _state.update { it.copy(currentEntry = updated, queueEntries = playlistEntries.toList()) }
                     pushWidgetUpdateIfNeeded(_positionMs.value)
+                }
+                if (lyricsChangedForActive) {
+                    loadedSubtitleEntryId = null
+                    loadSubtitlesForEntry(updated)
                 }
             }
         }
@@ -810,6 +838,7 @@ class PlayerController(
                         playlistEntries.indexOfFirst { it.id == target.id }
                     }
                     if (curIdx !in playlistEntries.indices || curIdx >= curMc.mediaItemCount) return@withLock
+                    lastPlayerError = null
                     playlistEntries[curIdx] = resolved
                     curMc.replaceMediaItem(curIdx, builtItem)
                     flushPlayStats()
@@ -1770,10 +1799,8 @@ class PlayerController(
         lyricsSynced = false
 
         if (entry.isAudioOnly) {
-            val lrcCandidate = entry.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)
-                ?: entry.filePath.takeIf { it.isNotBlank() && !entry.isRemoteStream }
-                    ?.let { LyricsClient.lrcSidecarForAudio(File(it)) }
-            if (lrcCandidate == null || !lrcCandidate.isFile) {
+            val lrcCandidate = resolveAudioLrcCandidate(entry)
+            if (lrcCandidate == null) {
                 currentSubtitleCues = emptyList()
                 _state.value = _state.value.copy(
                     subtitleCues = emptyList(),
@@ -2086,6 +2113,12 @@ class PlayerController(
 
     companion object {
         private val FALLBACK_BAND_FREQS_HZ = listOf(60, 230, 910, 3600, 14000)
+
+        internal fun resolveAudioLrcCandidate(entry: MediaEntry): File? =
+            entry.lyricsPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                ?: entry.filePath.takeIf { it.isNotBlank() && !entry.isRemoteStream }
+                    ?.let { LyricsClient.lrcSidecarForAudio(File(it)) }
+                    ?.takeIf { it.isFile }
 
         fun presetBandLevelMb(
             preset: EqPresetMode,

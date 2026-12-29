@@ -24,7 +24,16 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
       - name: Fetch latest yt-dlp bundle into res/raw
-        run: curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o app/src/main/res/raw/ytdlp || true
+        run: |
+          tmp="app/src/main/res/raw/ytdlp.tmp"
+          if curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp" -o "$tmp" \
+            && [ -s "$tmp" ] \
+            && [ "$(wc -c < "$tmp")" -ge 500000 ] \
+            && [ "$(head -c 2 "$tmp")" = "#!" ]; then
+            mv -f "$tmp" app/src/main/res/raw/ytdlp
+          else
+            rm -f "$tmp"
+          fi
       - name: Run unit tests & build Debug APK
         run: ./gradlew testDebugUnitTest assembleDebug
       - name: Upload Debug APK

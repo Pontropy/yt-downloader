@@ -84,7 +84,8 @@ pub async fn search_soundcloud(query: &str, proxy_setting: &str) -> Result<Vec<S
     Ok(Vec::new())
 }
 
-/// Picks an unencrypted SoundCloud transcoding URL (progressive preferred, open hls fallback).
+/// Picks an unencrypted SoundCloud transcoding URL (progressive preferred, open audio/mpeg HLS next, other open HLS fallback).
+/// Appends `track_authorization` from the track object when available and missing from the URL.
 /// Returns `None` when the track is blocked or DRM-only (`cbc-encrypted-hls` / `ctr-encrypted-hls`).
 fn pick_open_transcoding_url(item: &Value) -> Option<String> {
     if item
@@ -95,11 +96,26 @@ fn pick_open_transcoding_url(item: &Value) -> Option<String> {
     {
         return None;
     }
+    let track_auth = item
+        .get("track_authorization")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let attach_auth = |url: String| -> String {
+        if let Some(auth) = track_auth {
+            if !url.contains("track_authorization=") {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                return format!("{url}{sep}track_authorization={}", urlencoding::encode(auth));
+            }
+        }
+        url
+    };
     let arr = item
         .get("media")
         .and_then(|m| m.get("transcodings"))
         .and_then(|t| t.as_array())?;
-    let mut open_hls: Option<String> = None;
+    let mut mpeg_hls: Option<String> = None;
+    let mut other_hls: Option<String> = None;
     for tc in arr {
         if tc.get("snipped").and_then(|v| v.as_bool()).unwrap_or(false) {
             continue;
@@ -107,23 +123,34 @@ fn pick_open_transcoding_url(item: &Value) -> Option<String> {
         let Some(url) = tc.get("url").and_then(|u| u.as_str()).filter(|s| s.starts_with("http")) else {
             continue;
         };
-        let proto = tc
-            .get("format")
+        let fmt_obj = tc.get("format");
+        let proto = fmt_obj
             .and_then(|f| f.get("protocol"))
             .and_then(|p| p.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mime = fmt_obj
+            .and_then(|f| f.get("mime_type"))
+            .and_then(|m| m.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
         if proto.contains("encrypted") || proto.contains("drm") {
             continue;
         }
         if proto == "progressive" {
-            return Some(url.to_string());
+            return Some(attach_auth(url.to_string()));
         }
-        if proto == "hls" && open_hls.is_none() {
-            open_hls = Some(url.to_string());
+        if proto == "hls" {
+            if mime.contains("audio/mpeg") {
+                if mpeg_hls.is_none() {
+                    mpeg_hls = Some(url.to_string());
+                }
+            } else if other_hls.is_none() {
+                other_hls = Some(url.to_string());
+            }
         }
     }
-    open_hls
+    mpeg_hls.or(other_hls).map(attach_auth)
 }
 
 pub fn parse_soundcloud_collection(root: &Value) -> Vec<SearchResultEntry> {
@@ -242,9 +269,13 @@ pub async fn resolve_soundcloud_stream(
             }
         }
 
-        // 2. Lookup by numeric track ID on SoundCloud API v2
+        // 2. Lookup by numeric track ID on SoundCloud API v2 (skip when step 1 already returned a playable open HLS fallback)
         let numeric_id = track_id.strip_prefix("sc_").unwrap_or("");
-        if !unauthorized && !numeric_id.is_empty() && numeric_id.chars().all(|c| c.is_ascii_digit()) {
+        if !unauthorized
+            && hls_fallback.is_none()
+            && !numeric_id.is_empty()
+            && numeric_id.chars().all(|c| c.is_ascii_digit())
+        {
             let info_url = format!(
                 "https://api-v2.soundcloud.com/tracks/{numeric_id}?client_id={}",
                 urlencoding::encode(&cid)
@@ -403,5 +434,24 @@ mod tests {
             append_client_id_param("https://api-v2.soundcloud.com/media/1/stream/hls?track_authorization=xyz", "abc"),
             "https://api-v2.soundcloud.com/media/1/stream/hls?track_authorization=xyz&client_id=abc"
         );
+    }
+
+    #[test]
+    fn pick_open_transcoding_prefers_mpeg_hls_over_opus_and_appends_track_auth() {
+        let item: Value = serde_json::from_str(
+            r#"{
+              "track_authorization": "tok+123",
+              "media": {
+                "transcodings": [
+                  {"url": "https://api-v2.soundcloud.com/media/opus/stream/hls", "snipped": false, "format": {"protocol": "hls", "mime_type": "audio/ogg; codecs=\"opus\""}},
+                  {"url": "https://api-v2.soundcloud.com/media/mp3/stream/hls", "snipped": false, "format": {"protocol": "hls", "mime_type": "audio/mpeg"}}
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        let picked = pick_open_transcoding_url(&item).expect("expected open HLS");
+        assert!(picked.contains("/media/mp3/stream/hls"), "expected audio/mpeg HLS, got {picked}");
+        assert!(picked.contains("track_authorization=tok%2B123"), "expected encoded track_authorization, got {picked}");
     }
 }

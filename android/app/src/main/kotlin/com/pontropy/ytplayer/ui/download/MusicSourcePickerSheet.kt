@@ -218,7 +218,7 @@ fun MusicSourcePickerSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = "Доступные источники (${candidates.size})",
+                                text = if (selectedCandidate == candidates.firstOrNull()) "Автовыбор · лучшее совпадение" else "Источник выбран вручную",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                             )

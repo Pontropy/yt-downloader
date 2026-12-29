@@ -54,10 +54,17 @@ impl<V> BoundedCache<V> {
     }
 }
 
+#[derive(Debug, Default)]
+struct FileRegistry {
+    by_token: HashMap<String, PathBuf>,
+    by_path: HashMap<PathBuf, String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteTarget {
     pub url: String,
     pub headers: HashMap<String, String>,
+    pub is_video: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -70,8 +77,7 @@ pub struct CoverBlob {
 pub struct LocalMediaServer {
     port: u16,
     remote_map: Arc<RwLock<BoundedCache<RemoteTarget>>>,
-    file_map: Arc<RwLock<HashMap<String, PathBuf>>>,
-    file_rev_map: Arc<RwLock<HashMap<PathBuf, String>>>,
+    file_registry: Arc<RwLock<FileRegistry>>,
     cover_map: Arc<RwLock<BoundedCache<CoverBlob>>>,
     proxy_getter: Arc<dyn Fn() -> String + Send + Sync>,
     cached_client: Arc<RwLock<Option<(Option<String>, reqwest::Client)>>>,
@@ -123,8 +129,7 @@ impl LocalMediaServer {
         let srv = Self {
             port,
             remote_map: Arc::new(RwLock::new(BoundedCache::new(256))),
-            file_map: Arc::new(RwLock::new(HashMap::new())),
-            file_rev_map: Arc::new(RwLock::new(HashMap::new())),
+            file_registry: Arc::new(RwLock::new(FileRegistry::default())),
             cover_map: Arc::new(RwLock::new(BoundedCache::new(2000))),
             proxy_getter: Arc::new(proxy_getter),
             cached_client: Arc::new(RwLock::new(None)),
@@ -153,9 +158,25 @@ impl LocalMediaServer {
     }
 
     pub fn register_remote(&self, url: String, headers: HashMap<String, String>) -> String {
+        self.register_remote_media(url, headers, false)
+    }
+
+    pub fn register_remote_media(
+        &self,
+        url: String,
+        headers: HashMap<String, String>,
+        is_video: bool,
+    ) -> String {
         let token = uuid::Uuid::new_v4().simple().to_string();
         if let Ok(mut map) = self.remote_map.write() {
-            map.insert(token.clone(), RemoteTarget { url, headers });
+            map.insert(
+                token.clone(),
+                RemoteTarget {
+                    url,
+                    headers,
+                    is_video,
+                },
+            );
         }
         format!("{}/stream/{token}", self.base_url())
     }
@@ -171,38 +192,31 @@ impl LocalMediaServer {
     }
 
     pub fn register_file(&self, path: PathBuf) -> String {
-        if let Ok(rev) = self.file_rev_map.read() {
-            if let Some(existing) = rev.get(&path) {
+        if let Ok(mut reg) = self.file_registry.write() {
+            if let Some(existing) = reg.by_path.get(&path) {
                 return format!("{}/file/{existing}", self.base_url());
             }
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            reg.by_token.insert(token.clone(), path.clone());
+            reg.by_path.insert(path, token.clone());
+            return format!("{}/file/{token}", self.base_url());
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
-        if let Ok(mut fmap) = self.file_map.write() {
-            fmap.insert(token.clone(), path.clone());
-        }
-        if let Ok(mut rev) = self.file_rev_map.write() {
-            rev.insert(path, token.clone());
-        }
         format!("{}/file/{token}", self.base_url())
     }
 
     pub fn remove_path(&self, path: &std::path::Path) {
-        let token = self
-            .file_rev_map
-            .write()
-            .ok()
-            .and_then(|mut rev| rev.remove(path));
-        if let Some(tok) = token {
-            if let Ok(mut fmap) = self.file_map.write() {
-                fmap.remove(&tok);
+        if let Ok(mut reg) = self.file_registry.write() {
+            if let Some(tok) = reg.by_path.remove(path) {
+                reg.by_token.remove(&tok);
             }
         }
     }
 
     pub fn retain_paths(&self, keep: &std::collections::HashSet<PathBuf>) {
-        let mut stale_tokens = Vec::new();
-        if let Ok(mut rev) = self.file_rev_map.write() {
-            rev.retain(|path, tok| {
+        if let Ok(mut reg) = self.file_registry.write() {
+            let mut stale_tokens = Vec::new();
+            reg.by_path.retain(|path, tok| {
                 let is_live_sub = path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -215,12 +229,8 @@ impl LocalMediaServer {
                 }
                 keep_entry
             });
-        }
-        if !stale_tokens.is_empty() {
-            if let Ok(mut fmap) = self.file_map.write() {
-                for tok in stale_tokens {
-                    fmap.remove(&tok);
-                }
+            for tok in stale_tokens {
+                reg.by_token.remove(&tok);
             }
         }
     }
@@ -254,6 +264,7 @@ fn mime_for_path(path: &std::path::Path) -> &'static str {
         "m4a" => "audio/mp4",
         "opus" | "ogg" => "audio/ogg",
         "wav" => "audio/wav",
+        "ts" => "video/mp2t",
         "srt" | "lrc" => "text/plain; charset=utf-8",
         "vtt" => "text/vtt; charset=utf-8",
         "jpg" | "jpeg" => "image/jpeg",
@@ -261,6 +272,25 @@ fn mime_for_path(path: &std::path::Path) -> &'static str {
         "webp" => "image/webp",
         _ => "application/octet-stream",
     }
+}
+
+async fn write_head_resp(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    content_len: usize,
+) -> Result<(), std::io::Error> {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {content_len}\r\n\
+         Cache-Control: no-store, no-cache\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+         Access-Control-Allow-Headers: *\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(hdr.as_bytes()).await
 }
 
 async fn write_simple_resp(
@@ -349,7 +379,7 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
             return Ok(());
         };
         if method == "HEAD" {
-            let _ = write_simple_resp(&mut stream, "200 OK", &c.mime, b"").await;
+            let _ = write_head_resp(&mut stream, "200 OK", &c.mime, c.bytes.len()).await;
         } else {
             let _ = write_simple_resp(&mut stream, "200 OK", &c.mime, &c.bytes).await;
         }
@@ -357,7 +387,11 @@ async fn handle_connection(srv: LocalMediaServer, mut stream: TcpStream) -> Resu
     }
 
     if let Some(file_tok) = path.strip_prefix("/file/") {
-        let fpath = srv.file_map.read().ok().and_then(|m| m.get(file_tok).cloned());
+        let fpath = srv
+            .file_registry
+            .read()
+            .ok()
+            .and_then(|r| r.by_token.get(file_tok).cloned());
         let Some(p) = fpath else {
             let _ = write_simple_resp(&mut stream, "404 Not Found", "text/plain", b"").await;
             return Ok(());
@@ -555,7 +589,107 @@ fn build_remote_header_map(headers: &HashMap<String, String>, range_hdr: Option<
     hdr_map
 }
 
-fn parse_hls_playlist_urls(m3u_text: &str, base_url: &str) -> (bool, Vec<String>) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HlsSegment {
+    url: String,
+    byte_range: Option<String>,
+}
+
+fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ssrf_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_disallowed_ssrf_url(url: &url::Url) -> bool {
+    let scheme = url.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return true;
+    }
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let host_low = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_low.is_empty() || host_low == "localhost" || host_low.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host_low.parse::<std::net::IpAddr>() {
+        return is_disallowed_ssrf_ip(ip);
+    }
+    false
+}
+
+async fn validate_public_http_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("Некорректный URL HLS: {e}"))?;
+    if is_disallowed_ssrf_url(&parsed) {
+        return Err("Запрещён локальный или приватный адрес в HLS-плейлисте.".into());
+    }
+    let host = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
+    if host.parse::<std::net::IpAddr>().is_err() {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+            for sa in addrs {
+                if is_disallowed_ssrf_ip(sa.ip()) {
+                    return Err("Домен HLS-плейлиста указывает на приватный/локальный IP.".into());
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn headers_for_hls_hop(
+    origin_url: &str,
+    hop_url: &str,
+    base_headers: &HashMap<String, String>,
+    range: Option<&str>,
+) -> HeaderMap {
+    let same_origin = match (url::Url::parse(origin_url), url::Url::parse(hop_url)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme().eq_ignore_ascii_case(b.scheme())
+                && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    };
+    if same_origin {
+        return build_remote_header_map(base_headers, range);
+    }
+    let safe_headers: HashMap<String, String> = base_headers
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.to_ascii_lowercase().as_str(),
+                "cookie" | "authorization" | "proxy-authorization" | "referer"
+            )
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    build_remote_header_map(&safe_headers, range)
+}
+
+fn parse_hls_segments(m3u_text: &str, base_url: &str) -> (bool, Vec<HlsSegment>) {
     let parsed_base = url::Url::parse(base_url).ok();
     let resolve = |raw: &str| -> Option<String> {
         let tr = raw.trim();
@@ -569,17 +703,43 @@ fn parse_hls_playlist_urls(m3u_text: &str, base_url: &str) -> (bool, Vec<String>
         }
     };
     let mut has_init_map = false;
-    let mut urls = Vec::new();
+    let mut segs = Vec::new();
+    let mut pending_range: Option<String> = None;
+    let mut last_range_end: u64 = 0;
+
     for line in m3u_text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("#EXT-X-MAP:") {
-            if let Some(pos) = rest.find("URI=\"") {
+            let map_uri = rest.find("URI=\"").and_then(|pos| {
                 let after = &rest[pos + 5..];
-                if let Some(end_q) = after.find('"') {
-                    if let Some(u) = resolve(&after[..end_q]) {
-                        urls.push(u);
-                        has_init_map = true;
-                    }
+                after.find('"').map(|end_q| &after[..end_q])
+            });
+            let map_range = rest.find("BYTERANGE=\"").and_then(|pos| {
+                let after = &rest[pos + 11..];
+                after.find('"').map(|end_q| &after[..end_q])
+            }).and_then(|br| {
+                let (len_s, off_s) = br.split_once('@').unwrap_or((br, "0"));
+                let len = len_s.trim().parse::<u64>().ok().filter(|&l| l > 0)?;
+                let start = off_s.trim().parse::<u64>().ok()?;
+                Some(format!("bytes={start}-{}", start + len - 1))
+            });
+            if let Some(u) = map_uri.and_then(resolve) {
+                segs.push(HlsSegment { url: u, byte_range: map_range });
+                has_init_map = true;
+            }
+            continue;
+        }
+        if let Some(br_raw) = trimmed.strip_prefix("#EXT-X-BYTERANGE:") {
+            let br = br_raw.trim();
+            let (len_s, off_opt) = match br.split_once('@') {
+                Some((l, o)) => (l.trim(), o.trim().parse::<u64>().ok()),
+                None => (br, Some(last_range_end)),
+            };
+            if let (Ok(len), Some(start)) = (len_s.parse::<u64>(), off_opt) {
+                if len > 0 {
+                    let end = start + len - 1;
+                    pending_range = Some(format!("bytes={start}-{end}"));
+                    last_range_end = start + len;
                 }
             }
             continue;
@@ -588,10 +748,20 @@ fn parse_hls_playlist_urls(m3u_text: &str, base_url: &str) -> (bool, Vec<String>
             continue;
         }
         if let Some(u) = resolve(trimmed) {
-            urls.push(u);
+            segs.push(HlsSegment {
+                url: u,
+                byte_range: pending_range.take(),
+            });
+        } else {
+            pending_range = None;
         }
     }
-    (has_init_map, urls)
+    (has_init_map, segs)
+}
+
+fn parse_hls_playlist_urls(m3u_text: &str, base_url: &str) -> (bool, Vec<String>) {
+    let (has_init_map, segs) = parse_hls_segments(m3u_text, base_url);
+    (has_init_map, segs.into_iter().map(|s| s.url).collect())
 }
 
 async fn get_or_materialize_hls(
@@ -626,12 +796,14 @@ async fn get_or_materialize_hls(
         .get_or_try_init(|| async {
             let root = &srv.hls_dir.0;
             let _ = tokio::fs::create_dir_all(root).await;
-            let hdr_map = build_remote_header_map(&target.headers, None);
+            let origin_url = target.url.clone();
+            validate_public_http_url(&origin_url).await?;
+            let origin_hdr_map = headers_for_hls_hop(&origin_url, &origin_url, &target.headers, None);
 
-            let mut playlist_url = target.url.clone();
+            let mut playlist_url = origin_url.clone();
             let mut m3u_text = tokio::time::timeout(
                 std::time::Duration::from_secs(12),
-                client.get(&playlist_url).headers(hdr_map.clone()).send(),
+                client.get(&playlist_url).headers(origin_hdr_map).send(),
             )
             .await
             .map_err(|_| "Таймаут загрузки m3u8.".to_string())?
@@ -643,11 +815,13 @@ async fn get_or_materialize_hls(
             .map_err(|e| format!("Ошибка чтения m3u8: {e}"))?;
 
             if m3u_text.contains("#EXT-X-STREAM-INF") {
-                if let Some(child_url) = parse_hls_playlist_urls(&m3u_text, &playlist_url).1.into_iter().next() {
+                if let Some(child_url) = parse_hls_segments(&m3u_text, &playlist_url).1.into_iter().next().map(|s| s.url) {
+                    validate_public_http_url(&child_url).await?;
+                    let child_hdr_map = headers_for_hls_hop(&origin_url, &child_url, &target.headers, None);
                     playlist_url = child_url;
                     m3u_text = tokio::time::timeout(
                         std::time::Duration::from_secs(12),
-                        client.get(&playlist_url).headers(hdr_map.clone()).send(),
+                        client.get(&playlist_url).headers(child_hdr_map).send(),
                     )
                     .await
                     .map_err(|_| "Таймаут загрузки variant m3u8.".to_string())?
@@ -660,20 +834,24 @@ async fn get_or_materialize_hls(
                 }
             }
 
-            let (has_init_map, seg_urls) = parse_hls_playlist_urls(&m3u_text, &playlist_url);
-            if seg_urls.is_empty() || seg_urls.len() > 400 {
+            let (has_init_map, segs) = parse_hls_segments(&m3u_text, &playlist_url);
+            if segs.is_empty() || segs.len() > 2000 {
                 return Err("Пустой или некорректный HLS-плейлист.".into());
             }
 
-            let total_segs = seg_urls.len();
-            let fetched: Vec<Result<(usize, bytes::Bytes), String>> = futures_util::stream::iter(seg_urls.into_iter().enumerate())
-                .map(|(idx, seg_url)| {
+            let total_segs = segs.len();
+            let base_hdrs = target.headers.clone();
+            let fetched: Vec<Result<(usize, bytes::Bytes), String>> = futures_util::stream::iter(segs.into_iter().enumerate())
+                .map(|(idx, seg)| {
                     let c = client.clone();
-                    let h = hdr_map.clone();
+                    let orig = origin_url.clone();
+                    let hdrs = base_hdrs.clone();
                     async move {
+                        validate_public_http_url(&seg.url).await?;
+                        let h = headers_for_hls_hop(&orig, &seg.url, &hdrs, seg.byte_range.as_deref());
                         let resp = tokio::time::timeout(
                             std::time::Duration::from_secs(12),
-                            c.get(&seg_url).headers(h).send(),
+                            c.get(&seg.url).headers(h).send(),
                         )
                         .await
                         .map_err(|_| format!("Таймаут сегмента #{idx}"))?
@@ -701,7 +879,8 @@ async fn get_or_materialize_hls(
             }
 
             let url_low = playlist_url.to_ascii_lowercase();
-            let prefer_mp3 = !has_init_map && (url_low.contains("/mp3") || url_low.contains("mp3_"));
+            let is_video = target.is_video;
+            let prefer_mp3 = !is_video && !has_init_map && (url_low.contains("/mp3") || url_low.contains("mp3_"));
             let raw_ext = if has_init_map { "mp4" } else if prefer_mp3 { "mp3" } else { "ts" };
             let raw_path = root.join(format!("{tok}_raw.{raw_ext}"));
             {
@@ -717,7 +896,7 @@ async fn get_or_materialize_hls(
             }
 
             if let Some(ffmpeg_bin) = find_ffmpeg_bin() {
-                let final_ext = if prefer_mp3 { "mp3" } else { "m4a" };
+                let final_ext = if is_video { "mp4" } else if prefer_mp3 { "mp3" } else { "m4a" };
                 let out_path = root.join(format!("{tok}.{final_ext}"));
                 let run_local_ff = |out_file: &PathBuf, copy_only: bool| {
                     let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
@@ -729,24 +908,38 @@ async fn get_or_materialize_hls(
                         "error".into(),
                         "-i".into(),
                         raw_path.to_string_lossy().to_string(),
-                        "-vn".into(),
                     ];
-                    if copy_only {
-                        args.extend(["-c:a".into(), "copy".into()]);
-                        if prefer_mp3 {
-                            args.extend(["-f".into(), "mp3".into()]);
+                    if is_video {
+                        if copy_only {
+                            args.extend(["-c".into(), "copy".into(), "-movflags".into(), "+faststart".into()]);
                         } else {
-                            args.extend(["-movflags".into(), "+faststart".into()]);
+                            args.extend([
+                                "-c:v".into(), "libx264".into(),
+                                "-preset".into(), "veryfast".into(),
+                                "-c:a".into(), "aac".into(),
+                                "-b:a".into(), "160k".into(),
+                                "-movflags".into(), "+faststart".into(),
+                            ]);
                         }
                     } else {
-                        args.extend([
-                            "-c:a".into(),
-                            "aac".into(),
-                            "-b:a".into(),
-                            "160k".into(),
-                            "-movflags".into(),
-                            "+faststart".into(),
-                        ]);
+                        args.push("-vn".into());
+                        if copy_only {
+                            args.extend(["-c:a".into(), "copy".into()]);
+                            if prefer_mp3 {
+                                args.extend(["-f".into(), "mp3".into()]);
+                            } else {
+                                args.extend(["-movflags".into(), "+faststart".into()]);
+                            }
+                        } else {
+                            args.extend([
+                                "-c:a".into(),
+                                "aac".into(),
+                                "-b:a".into(),
+                                "160k".into(),
+                                "-movflags".into(),
+                                "+faststart".into(),
+                            ]);
+                        }
                     }
                     args.push(out_file.to_string_lossy().to_string());
                     cmd.args(&args)
@@ -1056,5 +1249,52 @@ mod tests {
                 "https://cdn.example.com/hls/aac_160k/seg1.m4s?tok=1",
             ]
         );
+    }
+
+    #[test]
+    fn ssrf_guard_and_cross_origin_header_stripping() {
+        let local = url::Url::parse("http://127.0.0.1:8765/api/manifest").unwrap();
+        let priv10 = url::Url::parse("http://10.0.0.1/secret").unwrap();
+        let v6 = url::Url::parse("http://[::1]:8080/x").unwrap();
+        let pub_u = url::Url::parse("https://cdn.example.com/seg.m4s").unwrap();
+        assert!(is_disallowed_ssrf_url(&local));
+        assert!(is_disallowed_ssrf_url(&priv10));
+        assert!(is_disallowed_ssrf_url(&v6));
+        assert!(!is_disallowed_ssrf_url(&pub_u));
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Cookie".into(), "SID=secret".into());
+        hdrs.insert("Authorization".into(), "Bearer secret".into());
+        hdrs.insert("User-Agent".into(), "YTTest/1.0".into());
+        let same = headers_for_hls_hop(
+            "https://origin.example/master.m3u8",
+            "https://origin.example/seg0.m4s",
+            &hdrs,
+            Some("bytes=0-99"),
+        );
+        assert!(same.contains_key("cookie"));
+        assert!(same.contains_key("authorization"));
+        assert_eq!(same.get("range").unwrap().to_str().unwrap(), "bytes=0-99");
+
+        let cross = headers_for_hls_hop(
+            "https://origin.example/master.m3u8",
+            "https://other.example/seg0.m4s",
+            &hdrs,
+            None,
+        );
+        assert!(!cross.contains_key("cookie"));
+        assert!(!cross.contains_key("authorization"));
+        assert!(cross.contains_key("user-agent"));
+    }
+
+    #[test]
+    fn parse_hls_segments_handles_byterange() {
+        let m3u = "#EXTM3U\n#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE=\"100@0\"\n#EXT-X-BYTERANGE:200@100\nmedia.mp4\n#EXT-X-BYTERANGE:50\nmedia.mp4\n";
+        let (has_map, segs) = parse_hls_segments(m3u, "https://cdn.example/p.m3u8");
+        assert!(has_map);
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].byte_range.as_deref(), Some("bytes=0-99"));
+        assert_eq!(segs[1].byte_range.as_deref(), Some("bytes=100-299"));
+        assert_eq!(segs[2].byte_range.as_deref(), Some("bytes=300-349"));
     }
 }

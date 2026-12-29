@@ -275,6 +275,9 @@ fn parse_music_card_artist(card: &Value) -> Option<MusicArtistSummary> {
 }
 
 fn parse_music_artist_list_item(item: &Value, browse_id: &str) -> Option<MusicArtistSummary> {
+    if browse_id.trim().is_empty() {
+        return None;
+    }
     let cols = flex_col_texts(item);
     let name = cols.first()?.trim().to_string();
     if name.is_empty() {
@@ -298,6 +301,9 @@ fn parse_music_artist_list_item(item: &Value, browse_id: &str) -> Option<MusicAr
 }
 
 fn parse_music_album_list_item(item: &Value, browse_id: &str) -> Option<MusicAlbumSummary> {
+    if browse_id.trim().is_empty() {
+        return None;
+    }
     let cols = flex_col_texts(item);
     let title = cols.first()?.trim().to_string();
     if title.is_empty() {
@@ -348,6 +354,9 @@ fn parse_music_album_two_row(
     fallback_artist: &str,
     force_single_or_ep: bool,
 ) -> Option<MusicAlbumSummary> {
+    if browse_id.trim().is_empty() {
+        return None;
+    }
     let title = extract_runs_or_simple(two_row.get("title"));
     if title.is_empty() {
         return None;
@@ -755,6 +764,19 @@ pub(crate) fn parse_artist_browse_json(
 
     for shelf in shelves {
         let shelf_title = extract_runs_or_simple(shelf.get("title")).to_lowercase();
+        let is_non_song_shelf = shelf_title.contains("видео")
+            || shelf_title.contains("video")
+            || shelf_title.contains("подкаст")
+            || shelf_title.contains("podcast")
+            || shelf_title.contains("плейлист")
+            || shelf_title.contains("playlist")
+            || shelf_title.contains("сообществ")
+            || shelf_title.contains("community")
+            || shelf_title.contains("выступлен")
+            || shelf_title.contains("live");
+        if is_non_song_shelf {
+            continue;
+        }
         let is_top_songs = shelf_title.contains("топ")
             || shelf_title.contains("top")
             || shelf_title.contains("песн")
@@ -972,6 +994,19 @@ fn tokenize(text: &str) -> HashSet<String> {
         .collect()
 }
 
+fn tokenize_with_short_fallback(text: &str) -> HashSet<String> {
+    let long = tokenize(text);
+    if !long.is_empty() {
+        return long;
+    }
+    static NON_WORD_RE: OnceLock<Regex> = OnceLock::new();
+    let re = NON_WORD_RE.get_or_init(|| Regex::new(r"[^\p{L}\p{N}]+").unwrap());
+    re.split(&text.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 pub(crate) fn rank_candidates(
     anchor: &SearchResultEntry,
     pool: &[SearchResultEntry],
@@ -980,8 +1015,8 @@ pub(crate) fn rank_candidates(
     if pool.is_empty() {
         return Vec::new();
     }
-    let anchor_title_tokens = tokenize(&anchor.title);
-    let anchor_artist_tokens = tokenize(&anchor.artist);
+    let anchor_title_tokens = tokenize_with_short_fallback(&anchor.title);
+    let anchor_artist_tokens = tokenize_with_short_fallback(&anchor.artist);
     let anchor_low = anchor.title.to_lowercase();
     let junk_kws = [
         "karaoke",
@@ -1005,8 +1040,8 @@ pub(crate) fn rank_candidates(
             }
             continue;
         }
-        let cand_title_toks = tokenize(&cand.title);
-        let cand_artist_toks = tokenize(&cand.artist);
+        let cand_title_toks = tokenize_with_short_fallback(&cand.title);
+        let cand_artist_toks = tokenize_with_short_fallback(&cand.artist);
         let cand_all: HashSet<&String> = cand_title_toks.union(&cand_artist_toks).collect();
 
         let title_hits = anchor_title_tokens
@@ -1081,13 +1116,13 @@ pub(crate) fn pick_best_catalog_metadata(
     anchor: &SearchResultEntry,
     catalog: &[SearchResultEntry],
 ) -> Option<SearchResultEntry> {
-    let anchor_title_tokens = tokenize(&anchor.title);
-    let anchor_artist_tokens = tokenize(&anchor.artist);
+    let anchor_title_tokens = tokenize_with_short_fallback(&anchor.title);
+    let anchor_artist_tokens = tokenize_with_short_fallback(&anchor.artist);
     let verified: Vec<SearchResultEntry> = catalog
         .iter()
         .filter(|cand| {
-            let c_title = tokenize(&cand.title);
-            let c_artist = tokenize(&cand.artist);
+            let c_title = tokenize_with_short_fallback(&cand.title);
+            let c_artist = tokenize_with_short_fallback(&cand.artist);
             let title_match = anchor_title_tokens.is_empty()
                 || anchor_title_tokens.iter().any(|t| c_title.contains(t));
             let artist_match = anchor_artist_tokens.is_empty()
@@ -1624,7 +1659,10 @@ pub async fn probe_track_sources(
     candidates.sort_by(|a, b| {
         let a_eq = a.entry.url == anchor.url;
         let b_eq = b.entry.url == anchor.url;
-        b_eq.cmp(&a_eq).then_with(|| b.match_score.cmp(&a.match_score))
+        let distance = |d:u64| if d==0 || anchor.duration_seconds==0 {u64::MAX}else{d.abs_diff(anchor.duration_seconds)};
+        b.match_score.cmp(&a.match_score)
+            .then_with(|| distance(a.entry.duration_seconds).cmp(&distance(b.entry.duration_seconds)))
+            .then_with(||b_eq.cmp(&a_eq))
     });
 
     (candidates, spotify_meta)
@@ -1733,6 +1771,72 @@ mod tests {
         let exact = mk_track("ok1", "Captain", "Miyagi", 211, "spotify");
         let picked_ok = pick_best_catalog_metadata(&anchor, &[exact]);
         assert!(picked_ok.is_some());
+    }
+
+    #[test]
+    fn batch2_rejects_empty_browse_id_skips_non_song_shelves_and_supports_one_char_titles() {
+        let empty_item: Value = serde_json::from_str(
+            r#"{"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Artist Name"}]}}}]}"#,
+        )
+        .unwrap();
+        assert!(parse_music_artist_list_item(&empty_item, "").is_none());
+        assert!(parse_music_album_list_item(&empty_item, "   ").is_none());
+        let two_row: Value = serde_json::from_str(r#"{"title":{"runs":[{"text":"Album"}]}}"#).unwrap();
+        assert!(parse_music_album_two_row(&two_row, "", "Artist", false).is_none());
+
+        let artist_json = r#"{
+          "contents": {"singleColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [
+            {
+              "musicShelfRenderer": {
+                "title": {"runs": [{"text": "Видео"}]},
+                "contents": [
+                  {"musicResponsiveListItemRenderer": {"playlistItemData": {"videoId": "vid12345678"}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Music Video Clip"}]}}}]}}
+                ]
+              }
+            },
+            {
+              "musicShelfRenderer": {
+                "title": {"runs": [{"text": "Топ песен"}]},
+                "contents": [
+                  {"musicResponsiveListItemRenderer": {"playlistItemData": {"videoId": "sng12345678"}, "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Real Song"}]}}}]}}
+                ]
+              }
+            }
+          ]}}}}]}}
+        }"#;
+        assert!(serde_json::from_str::<Value>(artist_json).is_ok(), "mock artist JSON must be valid");
+        let fallback = MusicArtistSummary {
+            id: "UC1".into(),
+            name: "Demo".into(),
+            subtitle: String::new(),
+            monthly_listeners_text: String::new(),
+            subscriber_count_text: String::new(),
+            avatar_url: None,
+            banner_url: None,
+            spotify_url: None,
+            source: "ytmusic".into(),
+        };
+        let parsed = parse_artist_browse_json(artist_json, &fallback);
+        assert_eq!(parsed.profile.popular_tracks.len(), 1);
+        assert_eq!(parsed.profile.popular_tracks[0].title, "Real Song");
+
+        let mk = |id: &str, title: &str, artist: &str| SearchResultEntry {
+            id: id.into(),
+            url: format!("https://music.youtube.com/watch?v={id}"),
+            title: title.into(),
+            artist: artist.into(),
+            album: String::new(),
+            duration_seconds: 180,
+            duration_label: String::new(),
+            thumbnail_url: None,
+            view_count_text: String::new(),
+            published_ago: String::new(),
+            is_music: true,
+            source: "ytmusic".into(),
+            stream_hint: None,
+        };
+        let ranked = rank_candidates(&mk("a", "X", "Artist"), &[mk("b", "X", "Artist")], false);
+        assert!(!ranked.is_empty(), "1-char title must still match and rank");
     }
 
     #[tokio::test]

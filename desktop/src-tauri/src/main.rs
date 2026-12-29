@@ -10,6 +10,8 @@ mod media_controls;
 mod music_discovery;
 mod presets;
 mod proxy_server;
+mod recovery;
+mod studio;
 mod runtime_bundle;
 mod soundcloud;
 mod spotify;
@@ -93,10 +95,14 @@ fn main() {
             state::confirm_download,
             state::cancel_all_downloads,
             state::clear_finished,
+            state::retry_incomplete,
             state::search_media,
             state::open_music_artist,
             state::close_music_artist,
             state::open_music_album,
+            state::discography_release,
+            state::music_automation,
+            state::studio_task,
             state::close_music_album,
             state::probe_music_sources,
             state::close_music_probe,

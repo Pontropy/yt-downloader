@@ -81,6 +81,13 @@ enum class QualityPreset(
         description = "Лучшее доступное видео без ограничения разрешения (.mp4)",
         isAudioOnly = false,
     ),
+    VIDEO_H264_30("h264_30", "H.264 · ≤30 FPS", "H.264 · ≤30 FPS", "Максимальное разрешение · H.264 · ≤30 FPS", false),
+    VIDEO_H264_60("h264_60", "H.264 · 48–60 FPS", "H.264 · 48–60 FPS", "Максимальное разрешение · H.264 · 48–60 FPS", false),
+    VIDEO_VP9_30("vp9_30", "VP9 · ≤30 FPS", "VP9 · ≤30 FPS", "Максимальное разрешение · VP9 · ≤30 FPS", false),
+    VIDEO_VP9_60("vp9_60", "VP9 · 48–60 FPS", "VP9 · 48–60 FPS", "Максимальное разрешение · VP9 · 48–60 FPS", false),
+    VIDEO_AV1_30("av1_30", "AV1 · ≤30 FPS", "AV1 · ≤30 FPS", "Максимальное разрешение · AV1 · ≤30 FPS", false),
+    VIDEO_AV1_60("av1_60", "AV1 · 48–60 FPS", "AV1 · 48–60 FPS", "Максимальное разрешение · AV1 · 48–60 FPS", false),
+    AUDIO_SOURCE("audio_source", "Исходный звук", "Исходный", "Исходный кодек, когда он поддерживается", true),
     AUDIO_MP3(
         id = "audio_mp3",
         label = "Аудио MP3 (YT Music)",
@@ -111,6 +118,15 @@ enum class QualityPreset(
     );
 
     companion object {
+        val codecModes = mapOf(
+            VIDEO_H264_30 to ("avc" to 30),
+            VIDEO_H264_60 to ("avc" to 60),
+            VIDEO_VP9_30 to ("vp9" to 30),
+            VIDEO_VP9_60 to ("vp9" to 60),
+            VIDEO_AV1_30 to ("av01" to 30),
+            VIDEO_AV1_60 to ("av01" to 60),
+        )
+
         val videoEntries: List<QualityPreset>
             get() = entries.filterNot { it.isAudioOnly }
 
@@ -312,6 +328,23 @@ object PresetFlagBuilder {
                 "--merge-output-format" to "mp4",
             )
 
+            QualityPreset.VIDEO_H264_30,
+            QualityPreset.VIDEO_H264_60,
+            QualityPreset.VIDEO_VP9_30,
+            QualityPreset.VIDEO_VP9_60,
+            QualityPreset.VIDEO_AV1_30,
+            QualityPreset.VIDEO_AV1_60 -> {
+                val (codec, fps) = QualityPreset.codecModes.getValue(quality)
+                val range = if (fps == 30) "[fps<=30]" else "[fps>=48][fps<=60]"
+                val limits = "[vcodec^=$codec]$range"
+                listOf("-f" to "bv$limits+$audioSelector/b$limits", "--merge-output-format" to "mp4")
+            }
+
+            QualityPreset.AUDIO_SOURCE -> listOf(
+                "-f" to "$audioSelector/b", "-x" to null, "--audio-format" to "best",
+                "--embed-metadata" to null,
+            )
+
             QualityPreset.AUDIO_MP3 -> listOf(
                 "-f" to "$audioSelector/b",
                 "-x" to null,
@@ -390,10 +423,23 @@ object PresetFlagBuilder {
 }
 
 object CookiesParser {
+    private val blockedAccountCookieNames = setOf(
+        "LSID",
+        "ACCOUNT_CHOOSER",
+        "__Host-GAPS",
+        "__Host-1PLSID",
+        "__Host-3PLSID",
+        "SMSV",
+        "OSID",
+        "__Host-OSID",
+        "GAPS",
+    )
+
     fun parseNetscapeCookiesHeader(rawText: String): String {
         if (rawText.isBlank()) return ""
         val nowEpoch = System.currentTimeMillis() / 1000L
         val pairs = linkedMapOf<String, String>()
+        val bestRank = hashMapOf<String, Pair<Int, Boolean>>()
         rawText.lineSequence().forEach { line ->
             val trimmed = line.trim()
             if (trimmed.isEmpty()) return@forEach
@@ -405,16 +451,31 @@ object CookiesParser {
             val cols = effective.split('\t')
             if (cols.size >= 7) {
                 val domain = cols[0].trim().lowercase()
-                val allowed = domain == "youtube.com" || domain.endsWith(".youtube.com") ||
-                    domain == "google.com" || domain.endsWith(".google.com") ||
-                    domain == "youtu.be" || domain.endsWith(".youtu.be")
-                if (!allowed) return@forEach
+                val priority = when {
+                    domain == "music.youtube.com" || domain == ".music.youtube.com" -> 3
+                    domain == "www.youtube.com" || domain == "youtube.com" || domain == ".youtube.com" ||
+                        domain == "youtu.be" || domain == ".youtu.be" -> 2
+                    domain == "google.com" || domain == ".google.com" -> 1
+                    else -> 0
+                }
+                if (priority == 0) return@forEach
+                val path = cols[2].trim()
+                val isRootPath = path.isEmpty() || path == "/"
                 val exp = cols[4].trim().toLongOrNull()
                 if (exp != null && exp > 0L && exp < nowEpoch) return@forEach
                 val name = cols[5].trim()
                 val value = cols[6].trim()
+                if (name in blockedAccountCookieNames) return@forEach
+                if (name.startsWith("__Host-") && domain != "music.youtube.com") return@forEach
                 if (name.isNotEmpty() && !name.contains(';') && !name.contains('=') && value.isNotEmpty()) {
-                    pairs[name] = value
+                    val prev = bestRank[name]
+                    val shouldReplace = prev == null ||
+                        priority > prev.first ||
+                        (priority == prev.first && (isRootPath || !prev.second))
+                    if (shouldReplace) {
+                        bestRank[name] = priority to isRootPath
+                        pairs[name] = value
+                    }
                 }
             }
         }

@@ -37,6 +37,12 @@ sealed interface EngineInitState {
     data class Error(val message: String) : EngineInitState
 }
 
+data class ReorgUiState(
+    val busy: Boolean = false,
+    val statusMsg: String? = null,
+    val errorMsg: String? = null,
+)
+
 class YTPlayerApplication : Application() {
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -58,6 +64,10 @@ class YTPlayerApplication : Application() {
 
     private val _engineInitState = MutableStateFlow<EngineInitState>(EngineInitState.Initializing)
     val engineInitState: StateFlow<EngineInitState> = _engineInitState.asStateFlow()
+
+    private val _reorgState = MutableStateFlow(ReorgUiState())
+    val reorgState: StateFlow<ReorgUiState> = _reorgState.asStateFlow()
+    private val reorgLock = Any()
 
     private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
     val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
@@ -166,11 +176,42 @@ class YTPlayerApplication : Application() {
 
         appScope.launch(Dispatchers.IO) {
             delay(2_500L)
-            if (BuildConfig.IS_DEMO) return@launch
+            if (BuildConfig.IS_DEMO || BuildConfig.APPLICATION_ID.endsWith(".preview")) return@launch
             val s = runCatching { settingsRepository.settingsFlow.first() }.getOrNull() ?: return@launch
             if (s.autoCheckAppUpdates) {
                 checkForAppUpdates(quiet = true)
             }
+        }
+    }
+
+    fun startReorganizeMusicLibrary() {
+        synchronized(reorgLock) {
+            if (_reorgState.value.busy) return
+            _reorgState.value = ReorgUiState(busy = true, statusMsg = null, errorMsg = null)
+        }
+        appScope.launch {
+            val res = runCatching {
+                libraryRepository.reorganizeMusicLibraryDetailed { movedMap ->
+                    historyRepository.updateMovedPaths(movedMap)
+                    playerController.updateMovedPaths(movedMap)
+                }
+            }
+            _reorgState.value = res.fold(
+                onSuccess = { rep ->
+                    ReorgUiState(
+                        busy = false,
+                        statusMsg = "Перемещено треков: ${rep.moved} из ${rep.total}",
+                        errorMsg = rep.errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+                    )
+                },
+                onFailure = { e ->
+                    ReorgUiState(
+                        busy = false,
+                        statusMsg = null,
+                        errorMsg = "Ошибка: ${e.message}",
+                    )
+                },
+            )
         }
     }
 

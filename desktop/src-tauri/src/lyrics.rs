@@ -51,7 +51,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let offset_re = OFFSET_RE.get_or_init(|| Regex::new(r"(?i)^\[offset:\s*([+-]?[0-9]+)\s*\]$").unwrap());
 
     let mut offset_ms: i64 = 0;
-    let mut parsed: Vec<LyricLine> = Vec::new();
+    let mut parsed: Vec<(i64, String)> = Vec::new();
 
     for raw_line in raw.lines() {
         let line = raw_line.trim().trim_start_matches('\u{feff}');
@@ -78,17 +78,20 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 2 => frac_raw.parse::<i64>().unwrap_or(0) * 10,
                 _ => frac_raw.chars().take(3).collect::<String>().parse::<i64>().unwrap_or(0),
             };
-            let raw_t = mins * 60_000 + secs * 1_000 + ms_part - offset_ms;
-            let time_ms = raw_t.max(0) as u64;
-            parsed.push(LyricLine {
-                time_ms,
-                text: text.clone(),
-            });
+            let base_t = mins * 60_000 + secs * 1_000 + ms_part;
+            parsed.push((base_t, text.clone()));
         }
     }
 
-    parsed.sort_by_key(|l| l.time_ms);
-    parsed
+    let mut out: Vec<LyricLine> = parsed
+        .into_iter()
+        .map(|(base_t, text)| LyricLine {
+            time_ms: (base_t - offset_ms).max(0) as u64,
+            text,
+        })
+        .collect();
+    out.sort_by_key(|l| l.time_ms);
+    out
 }
 
 pub fn build_plain_lines(plain: &str) -> Vec<LyricLine> {
@@ -146,9 +149,18 @@ pub fn normalize_track_query(raw_title: &str, raw_artist: &str) -> (String, Stri
 }
 
 fn token_set(s: &str) -> HashSet<String> {
-    s.to_lowercase()
+    let lower = s.to_lowercase();
+    let multi: HashSet<String> = lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 2)
+        .map(str::to_string)
+        .collect();
+    if !multi.is_empty() {
+        return multi;
+    }
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
         .map(str::to_string)
         .collect()
 }
@@ -169,10 +181,9 @@ fn score_lrclib_candidate(rec: &LrcLibRecord, target_title: &str, target_artist:
     if !t_want.is_empty() {
         let overlap = t_want.intersection(&t_have).count();
         if overlap == 0 {
-            score -= 80;
-        } else {
-            score += ((overlap as i64 * 45) / (t_want.len() as i64)).min(45);
+            return -10_000;
         }
+        score += ((overlap as i64 * 45) / (t_want.len() as i64)).min(45);
     }
 
     let a_want = token_set(target_artist);
@@ -463,5 +474,21 @@ mod tests {
         };
         let score = score_lrclib_candidate(&rec, "ГРУППА КРОВИ", "Кино", 284);
         assert!(score > 50, "Cyrillic case mismatch must score high, got {score}");
+    }
+
+    #[test]
+    fn lrclib_rejects_zero_title_overlap_and_parse_lrc_applies_trailing_offset() {
+        let wrong = LrcLibRecord {
+            track_name: Some("Группа крови".into()),
+            artist_name: Some("КИНО".into()),
+            duration: Some(284.0),
+            synced_lyrics: Some("[00:10.00]Wrong song".into()),
+            plain_lyrics: None,
+        };
+        assert_eq!(score_lrclib_candidate(&wrong, "Несуществующий трек", "КИНО", 284), -10_000);
+
+        let lines = parse_lrc("[00:10.00]Line\n[offset:1000]\n");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].time_ms, 9_000);
     }
 }

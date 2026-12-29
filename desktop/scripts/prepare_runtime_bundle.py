@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -18,16 +19,36 @@ QJS_URL = f"https://github.com/quickjs-ng/quickjs/releases/download/{QJS_VERSION
 YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization headers whenever a redirect crosses hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            orig_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+            new_host = (urllib.parse.urlparse(newurl).hostname or "").lower()
+            if orig_host != new_host:
+                for key in list(redirected.headers.keys()):
+                    if key.lower() == "authorization":
+                        redirected.headers.pop(key, None)
+                for key in list(redirected.unredirected_hdrs.keys()):
+                    if key.lower() == "authorization":
+                        redirected.unredirected_hdrs.pop(key, None)
+        return redirected
+
+
 def _download_bytes(url: str, *, accept: str = "*/*", timeout: float = 120.0) -> bytes:
     headers = {
         "User-Agent": "YT-Downloader-Builder/2.0",
         "Accept": accept,
     }
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token and "github.com" in url:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if token and host == "api.github.com":
         headers["Authorization"] = f"Bearer {token.strip()}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:
         return resp.read()
 
 

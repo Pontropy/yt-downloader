@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="brand-dot"></span>
         <span class="brand-title">YT DOWNLOADER</span>
-        <span id="app-version-pill" class="version-pill">v1.3.6 · Rust</span>
+        <span id="app-version-pill" class="version-pill">v1.4.0 · Rust</span>
       </div>
       <div class="header-pills">
         <span id="pill-proxy" class="pill" title="Текущие настройки прокси">Прокси: auto</span>
@@ -317,6 +317,7 @@
               <button class="mode-chip" data-lfilter="stats" type="button">📊 Статистика</button>
             </div>
             <div class="spacer"></div>
+            <button id="btn-audio-duplicates" type="button" class="btn btn-secondary btn-mini">Дубликаты</button>
             <button id="btn-play-all-lib" class="btn btn-primary btn-mini" type="button">▶ Воспроизвести всё</button>
           </div>
         </section>
@@ -454,7 +455,8 @@
         </div>
         <div id="prompt-playlist-section" class="playlist-section hidden">
           <div class="playlist-bar">
-            <button id="btn-load-playlist" class="btn btn-accent-outline btn-mini" type="button">≡ Выбрать элементы плейлиста / альбома</button>
+            <button id="btn-watch-music" class="btn btn-secondary btn-mini hidden" type="button">Автозагрузка новых треков</button>
+            <button id="btn-load-playlist" class="btn btn-accent-outline btn-mini" type="button">Выбрать треки или видео</button>
             <button id="btn-pl-all" class="btn btn-ghost btn-mini hidden" type="button">✓ Все</button>
             <button id="btn-pl-none" class="btn btn-ghost btn-mini hidden" type="button">✕ Снять</button>
             <span id="playlist-status" class="playlist-status"></span>
@@ -535,7 +537,8 @@
             <option value="audio_mp3">MP3 (лучший VBR ~V0 + обложка и теги)</option>
             <option value="audio_flac">FLAC (Lossless + обложка и теги)</option>
             <option value="audio_m4a">M4A / AAC (+ обложка и теги)</option>
-            <option value="audio_opus">OPUS (+ обложка и теги)</option>
+            <option value="audio_source">Исходный звук</option>
+          <option value="audio_opus">OPUS (+ обложка и теги)</option>
           </select>
           <label class="field-label">Папка для музыки (пусто = Рабочий стол\YouTube Music)</label>
           <div class="dir-row">
@@ -660,15 +663,26 @@
             <div class="update-row-head">
               <div>
                 <div class="group-title">🚀 Обновления (yt-dlp и GitHub)</div>
-                <div id="ota-current-ver" class="hint-line">Текущая версия: v1.3.6</div>
+                <div id="ota-current-ver" class="hint-line">Текущая версия: v1.4.0</div>
               </div>
               <div class="pane-actions">
                 <button id="btn-update-ytdlp" class="btn btn-secondary btn-mini" type="button">↻ Обновить yt-dlp</button>
                 <button id="btn-check-updates" class="btn btn-accent-outline btn-mini" type="button">Проверить релиз</button>
               </div>
             </div>
-            <label class="switch-row"><span>Автоматически проверять и скачивать обновления</span><input id="cfg-auto-update" type="checkbox" /></label>
+            <label class="switch-row"><span>Автообновление yt-dlp раз в сутки при пустой очереди</span><input id="auto-engine" type="checkbox" /></label>
+            <label class="switch-row"><span>Автоматически проверять и скачивать обновления приложения</span><input id="cfg-auto-update" type="checkbox" /></label>
             <div id="ota-status-box" class="ota-status-box hidden"></div>
+          </div>
+
+          <div class="setting-switch-card">
+            <div class="update-row-head">
+              <div class="group-title">Умные плейлисты</div>
+              <button id="btn-sync-music" type="button" class="btn btn-secondary btn-mini">Проверить плейлисты</button>
+            </div>
+            <div class="hint-line">Проверяются при запущенном приложении с интервалом подписок. Новые треки сохраняются в выбранном формате музыки.</div>
+            <div id="followed-music" class="muted-note"></div>
+            <div id="playlist-report" role="status" class="hint-line"></div>
           </div>
 
           <p id="cfg-path-hint" class="hint-line"></p>
@@ -726,6 +740,14 @@
   </div>
 
   <!-- Edit Track Tags Modal -->
+  <dialog id="media-tools" class="studio-panel">
+    <div class="modal-header">
+      <strong id="studio-title"></strong>
+      <button type="button" id="studio-close" class="modal-close" aria-label="Закрыть">✕</button>
+    </div>
+    <div id="studio-body"></div>
+    <div class="muted-note" id="studio-status" role="status"></div>
+  </dialog>
   <div id="edit-track-backdrop" class="modal-backdrop hidden" aria-hidden="true">
     <div class="modal" role="dialog" aria-modal="true">
       <div class="modal-header">
@@ -763,6 +785,7 @@
       </div>
       <div class="modal-actions">
         <div class="spacer"></div>
+        <button id="btn-auto-tags" type="button" class="btn btn-secondary" title="Поиск по названию и исполнителю в музыкальных каталогах">Найти теги</button>
         <button id="btn-edit-track-cancel" class="btn btn-ghost" type="button">Отмена</button>
         <button id="btn-edit-track-save" class="btn btn-success" type="button">Сохранить теги</button>
       </div>
@@ -854,6 +877,7 @@
           <option value="audio_mp3">MP3</option>
           <option value="audio_flac">FLAC</option>
           <option value="audio_m4a">M4A</option>
+          <option value="audio_source">Исходный звук</option>
           <option value="audio_opus">OPUS</option>
         </select>
       </div>

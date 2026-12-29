@@ -20,7 +20,7 @@ pub struct SpotifyCollection {
 pub fn parse_spotify_target(raw_url: &str) -> Option<(String, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?(track|album|playlist|artist)/([a-zA-Z0-9]+)").unwrap()
+        Regex::new(r"^https?://(?:open\.)?spotify\.com/(?:intl-[a-zA-Z-]+/)?(?:embed/)?(track|album|playlist|artist)/([a-zA-Z0-9]+)(?:[/?#]|$)").unwrap()
     });
     let cap = re.captures(raw_url.trim())?;
     Some((cap[1].to_string(), cap[2].to_string()))
@@ -318,6 +318,72 @@ pub async fn search_spotify_catalog(
     Ok(out)
 }
 
+pub(crate) fn score_audio_candidate(
+    cand: &SearchResultEntry,
+    clean_title: &str,
+    clean_artist: &str,
+    expected_duration_sec: u64,
+) -> Option<u64> {
+    let tok = |s: &str| -> Vec<String> {
+        let low = s.to_lowercase();
+        let all: Vec<String> = low
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        let long: Vec<String> = all.iter().filter(|p| p.chars().count() >= 2).cloned().collect();
+        if long.is_empty() { all } else { long }
+    };
+    let title_toks = tok(clean_title);
+    let artist_toks = if clean_artist.eq_ignore_ascii_case("Spotify") {
+        Vec::new()
+    } else {
+        tok(clean_artist)
+    };
+    let cand_title_low = cand.title.to_lowercase();
+    let cand_artist_low = cand.artist.to_lowercase();
+    let cand_combined = format!("{cand_artist_low} {cand_title_low}");
+    let cand_toks: std::collections::HashSet<String> = tok(&cand_combined).into_iter().collect();
+
+    let title_hits = title_toks
+        .iter()
+        .filter(|t| cand_toks.contains(*t) || cand_title_low.contains(t.as_str()))
+        .count();
+    let artist_hits = artist_toks
+        .iter()
+        .filter(|t| cand_toks.contains(*t) || cand_combined.contains(t.as_str()))
+        .count();
+
+    if !title_toks.is_empty() && title_hits == 0 {
+        return None;
+    }
+    if !artist_toks.is_empty() && artist_hits == 0 && title_hits < title_toks.len() {
+        return None;
+    }
+
+    let title_pen = if title_toks.is_empty() {
+        0u64
+    } else {
+        (((title_toks.len() - title_hits) * 50) / title_toks.len()) as u64
+    };
+    let artist_pen = if artist_toks.is_empty() {
+        0u64
+    } else {
+        (((artist_toks.len() - artist_hits) * 35) / artist_toks.len()) as u64
+    };
+    let dur_pen = if expected_duration_sec > 0 && cand.duration_seconds > 0 {
+        cand.duration_seconds.abs_diff(expected_duration_sec)
+    } else {
+        15
+    };
+    let total = title_pen + artist_pen + dur_pen;
+    if total <= 85 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
 /// Finds the cleanest full-length audio source (YouTube Music primary, SoundCloud fallback)
 /// matching a Spotify/Catalog track's title, artist, and duration.
 pub async fn resolve_matching_audio_source(
@@ -336,40 +402,39 @@ pub async fn resolve_matching_audio_source(
         format!("{clean_artist} - {clean_title}")
     };
 
+    let pick_best_scored = |cands: &[SearchResultEntry]| -> Option<(SearchResultEntry, u64)> {
+        cands
+            .iter()
+            .filter_map(|c| {
+                score_audio_candidate(c, clean_title, clean_artist, expected_duration_sec)
+                    .map(|score| (c.clone(), score))
+            })
+            .min_by_key(|(_, score)| *score)
+    };
+
     let yt_candidates = search_ytmusic(&q, proxy_setting, cookies_browser, cookies_file)
         .await
         .unwrap_or_default();
+    let best_yt = pick_best_scored(&yt_candidates);
 
-    let pick_best = |cands: &[SearchResultEntry]| -> Option<SearchResultEntry> {
-        if cands.is_empty() {
-            return None;
+    let chosen = match best_yt {
+        Some((yt_entry, yt_score)) if yt_score <= 25 => yt_entry,
+        maybe_yt => {
+            let sc_candidates = search_soundcloud(&q, proxy_setting).await.unwrap_or_default();
+            let best_sc = pick_best_scored(&sc_candidates);
+            match (maybe_yt, best_sc) {
+                (Some((yt_entry, yt_score)), Some((sc_entry, sc_score))) => {
+                    if sc_score < yt_score { sc_entry } else { yt_entry }
+                }
+                (Some((yt_entry, _)), None) => yt_entry,
+                (None, Some((sc_entry, _))) => sc_entry,
+                (None, None) => {
+                    return Err(format!(
+                        "Не удалось найти полный аудиопоток для «{q}» на YouTube Music / SoundCloud."
+                    ));
+                }
+            }
         }
-        let target_low = clean_title.to_lowercase();
-        cands
-            .iter()
-            .min_by_key(|c| {
-                let dur_penalty = if expected_duration_sec > 0 && c.duration_seconds > 0 {
-                    c.duration_seconds.abs_diff(expected_duration_sec)
-                } else {
-                    15
-                };
-                let title_bonus: u64 = if c.title.to_lowercase().contains(&target_low) {
-                    0
-                } else {
-                    40
-                };
-                dur_penalty + title_bonus
-            })
-            .cloned()
-    };
-
-    let chosen = if let Some(best_yt) = pick_best(&yt_candidates) {
-        best_yt
-    } else {
-        let sc_candidates = search_soundcloud(&q, proxy_setting).await.unwrap_or_default();
-        pick_best(&sc_candidates).ok_or_else(|| {
-            format!("Не удалось найти полный аудиопоток для «{q}» на YouTube Music / SoundCloud.")
-        })?
     };
 
     let overrides = MetadataOverrides {
@@ -400,6 +465,39 @@ mod tests {
             parse_spotify_target("https://open.spotify.com/intl-ru/playlist/37i9dQZF1DXcBWIGoYBM5M"),
             Some(("playlist".into(), "37i9dQZF1DXcBWIGoYBM5M".into()))
         );
+        assert_eq!(
+            parse_spotify_target("https://open.spotify.com/embed/track/4cOdK2wGLETKBW3PvgPWqT"),
+            Some(("track".into(), "4cOdK2wGLETKBW3PvgPWqT".into()))
+        );
+        assert_eq!(
+            parse_spotify_target("https://evil.com/open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"),
+            None
+        );
+
+        let good_cand = SearchResultEntry {
+            id: "1".into(),
+            url: "https://music.youtube.com/watch?v=abc".into(),
+            title: "One More Time".into(),
+            artist: "Daft Punk".into(),
+            album: String::new(),
+            duration_seconds: 320,
+            duration_label: String::new(),
+            thumbnail_url: None,
+            view_count_text: String::new(),
+            published_ago: String::new(),
+            is_music: true,
+            source: "ytmusic".into(),
+            stream_hint: None,
+        };
+        let unrelated_cand = SearchResultEntry {
+            id: "2".into(),
+            title: "Random Podcast Episode".into(),
+            artist: "Someone Else".into(),
+            duration_seconds: 1800,
+            ..good_cand.clone()
+        };
+        assert!(score_audio_candidate(&good_cand, "One More Time", "Daft Punk", 320).unwrap() <= 25);
+        assert!(score_audio_candidate(&unrelated_cand, "One More Time", "Daft Punk", 320).is_none());
 
         let html = r#"<html><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Rick Astley Hit","artists":[{"name":"Rick Astley"}],"duration":213573}}}}}}</script></html>"#;
         let col = parse_spotify_embed_html("track", "4cOdK2wGLETKBW3PvgPWqT", html, Some("https://img/cover.jpg".into())).unwrap();

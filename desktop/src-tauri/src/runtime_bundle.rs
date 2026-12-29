@@ -21,7 +21,10 @@ const SENTINEL_FILENAME: &str = ".bundle_version";
 const YTDLP_FILENAME: &str = "yt-dlp.exe";
 #[cfg(not(target_os = "windows"))]
 const YTDLP_FILENAME: &str = "yt-dlp";
+#[cfg(target_os = "windows")]
 const REQUIRED_EXECUTABLES: &[&str] = &["yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe"];
+#[cfg(not(target_os = "windows"))]
+const REQUIRED_EXECUTABLES: &[&str] = &["yt-dlp", "ffmpeg", "ffprobe"];
 
 fn read_ytdlp_version_sync(bin_path: &Path) -> Option<String> {
     if !bin_path.is_file() {
@@ -151,6 +154,11 @@ fn extract_tar_xz_bytes<R: std::io::Read>(
             let mut out = File::create(&dest).map_err(|e| format!("Write error {}: {e}", dest.display()))?;
             std::io::copy(&mut entry, &mut out)
                 .map_err(|e| format!("Extract error {}: {e}", dest.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+            }
         }
         fs::write(stage_dir.join(SENTINEL_FILENAME), format!("{version}\n"))
             .map_err(|e| format!("Failed writing version sentinel: {e}"))?;
@@ -203,11 +211,22 @@ fn extract_tar_xz_bytes<R: std::io::Read>(
         } else {
             fs::rename(&stage_dir, target_dir).or_else(|_| {
                 fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+                let mut sentinel_src: Option<PathBuf> = None;
                 for item in fs::read_dir(&stage_dir).map_err(|e| e.to_string())? {
                     let item = item.map_err(|e| e.to_string())?;
-                    let dst = target_dir.join(item.file_name());
+                    let fname = item.file_name();
+                    if fname == std::ffi::OsStr::new(SENTINEL_FILENAME) {
+                        sentinel_src = Some(item.path());
+                        continue;
+                    }
+                    let dst = target_dir.join(&fname);
                     let _ = fs::remove_file(&dst);
                     fs::copy(item.path(), &dst).map_err(|e| e.to_string())?;
+                }
+                if let Some(s_src) = sentinel_src {
+                    let dst = target_dir.join(SENTINEL_FILENAME);
+                    let _ = fs::remove_file(&dst);
+                    fs::copy(s_src, &dst).map_err(|e| e.to_string())?;
                 }
                 let _ = fs::remove_dir_all(&stage_dir);
                 Ok::<(), String>(())
@@ -467,11 +486,11 @@ mod tests {
         let dir = env::temp_dir().join(format!("ytdl_rt_test_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
 
-        // Create tiny valid .tar.xz
+        let qjs_name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
         let mut raw_tar = Vec::new();
         {
             let mut tb = Builder::new(&mut raw_tar);
-            for fname in ["yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "qjs.exe"] {
+            for fname in REQUIRED_EXECUTABLES.iter().copied().chain(std::iter::once(qjs_name)) {
                 let data = b"stub";
                 let mut hdr = tar::Header::new_gnu();
                 hdr.set_size(data.len() as u64);
@@ -488,7 +507,7 @@ mod tests {
         let target = dir.join("bin");
         extract_tar_xz_bytes(Cursor::new(compressed), &target, "3.0.0").unwrap();
         assert!(is_extracted_complete(&target, "3.0.0"));
-        assert!(target.join("qjs.exe").is_file());
+        assert!(target.join(qjs_name).is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

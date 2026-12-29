@@ -64,6 +64,8 @@ data class PortablePlaylistBackup(
     val trackFilenames: List<String> = emptyList(),
     @SerialName("track_paths")
     val trackPaths: List<String> = emptyList(),
+    @SerialName("online_tracks")
+    val onlineTracks: List<OnlineTrackBookmark> = emptyList(),
 )
 
 @Serializable
@@ -169,6 +171,7 @@ object ProfileBackupManager {
                 name = pl.name,
                 trackFilenames = resolved.map { it.fileName },
                 trackPaths = resolved.map { it.filePath },
+                onlineTracks = settings.onlineBookmarks.filter { pl.id in it.playlistIds },
             )
         }
         val favEntries = entries.filter { it.isFavorite }
@@ -270,29 +273,6 @@ object ProfileBackupManager {
             poToken = backup.poToken,
             customEqPresets = backup.customEqPresets,
         )
-        val safeOnlineFavs = backup.onlineFavorites
-            .filter {
-                val u = it.url.trim()
-                u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)
-            }
-            .map {
-                it.copy(
-                    id = it.id.ifBlank { "bm_${it.url.trim().hashCode().toUInt()}" },
-                    isFavorite = true,
-                )
-            }
-        if (safeOnlineFavs.isNotEmpty()) {
-            settingsRepository.mergeOnlineBookmarks(safeOnlineFavs)
-        }
-        backup.savedLanPeers
-            .filter { it.ip.isNotBlank() && it.port in 1..65535 }
-            .forEach { peer ->
-                settingsRepository.upsertSavedLanPeer(peer.ip, peer.port, peer.name)
-            }
-        if (backup.playStats.isNotEmpty()) {
-            settingsRepository.mergePlayStats(backup.playStats)
-        }
-
         val entries = libraryRepository.entries.value
         var favUpdated = 0
         for (favId in collectFavoriteIdsToEnable(entries, backup.favoriteFilenames)) {
@@ -303,14 +283,17 @@ object ProfileBackupManager {
         val entryLookup = MediaEntryLookup.from(entries)
         var playlistsAdded = 0
         val existingPls = libraryRepository.playlists.value.toMutableList()
+        val oldToNewPlaylistId = HashMap<String, String>()
+        val remappedOnlineToMerge = mutableListOf<OnlineTrackBookmark>()
         for (pl in backup.playlists) {
             val plName = pl.name.trim()
             if (plName.isEmpty()) continue
             val matchedIds = pl.trackFilenames.mapNotNull { fname ->
                 entryLookup.findByFilename(fname)?.id
             }.distinct()
+            val safePlOnline = pl.onlineTracks.filter { isAllowedOnlineBookmarkUrl(it.url) }
             var targetPl = existingPls.firstOrNull { it.name.equals(plName, ignoreCase = true) }
-            if (targetPl == null && matchedIds.isNotEmpty()) {
+            if (targetPl == null && (matchedIds.isNotEmpty() || safePlOnline.isNotEmpty())) {
                 targetPl = libraryRepository.createPlaylist(plName)
                 if (targetPl != null) {
                     existingPls.add(targetPl)
@@ -318,10 +301,47 @@ object ProfileBackupManager {
                 }
             }
             if (targetPl != null) {
+                if (pl.id.isNotBlank()) {
+                    oldToNewPlaylistId[pl.id] = targetPl.id
+                }
                 for (eid in matchedIds) {
                     libraryRepository.addEntryToPlaylist(targetPl.id, eid)
                 }
+                for (bm in safePlOnline) {
+                    val trimmedUrl = bm.url.trim()
+                    remappedOnlineToMerge.add(
+                        bm.copy(
+                            id = bm.id.ifBlank { "bm_${trimmedUrl.hashCode().toUInt()}" },
+                            url = trimmedUrl,
+                            playlistIds = listOf(targetPl.id),
+                        ),
+                    )
+                }
             }
+        }
+
+        val safeOnlineFavs = backup.onlineFavorites
+            .filter { isAllowedOnlineBookmarkUrl(it.url) }
+            .map {
+                val trimmedUrl = it.url.trim()
+                it.copy(
+                    id = it.id.ifBlank { "bm_${trimmedUrl.hashCode().toUInt()}" },
+                    url = trimmedUrl,
+                    playlistIds = it.playlistIds.mapNotNull { oldId -> oldToNewPlaylistId[oldId] }.distinct(),
+                    isFavorite = true,
+                )
+            }
+        val allOnlineToMerge = safeOnlineFavs + remappedOnlineToMerge
+        if (allOnlineToMerge.isNotEmpty()) {
+            settingsRepository.mergeOnlineBookmarks(allOnlineToMerge)
+        }
+        backup.savedLanPeers
+            .filter { it.ip.isNotBlank() && it.port in 1..65535 }
+            .forEach { peer ->
+                settingsRepository.upsertSavedLanPeer(peer.ip, peer.port, peer.name)
+            }
+        if (backup.playStats.isNotEmpty()) {
+            settingsRepository.mergePlayStats(backup.playStats)
         }
 
         val histAdded = historyRepository.mergeEntries(backup.downloadHistory)
@@ -331,6 +351,13 @@ object ProfileBackupManager {
             historyAdded = histAdded,
             favoritesUpdated = favUpdated,
         )
+    }
+
+    internal fun isAllowedOnlineBookmarkUrl(raw: String): Boolean {
+        val u = raw.trim()
+        return u.startsWith("http://", ignoreCase = true) ||
+            u.startsWith("https://", ignoreCase = true) ||
+            u.startsWith("spotify-match://", ignoreCase = true)
     }
 
     private class MediaEntryLookup(
@@ -388,31 +415,8 @@ object ProfileBackupManager {
         else -> null
     }
 
-    private fun mapAndroidPresetToDesktop(p: QualityPreset): String = when (p) {
-        QualityPreset.VIDEO_360P -> "360p"
-        QualityPreset.VIDEO_720P -> "720p"
-        QualityPreset.VIDEO_1080P -> "1080p"
-        QualityPreset.VIDEO_1440P -> "1440p"
-        QualityPreset.VIDEO_2160P -> "2160p"
-        QualityPreset.VIDEO_MAX -> "max"
-        QualityPreset.AUDIO_MP3 -> "audio_mp3"
-        QualityPreset.AUDIO_FLAC -> "audio_flac"
-        QualityPreset.AUDIO_M4A -> "audio_m4a"
-        QualityPreset.AUDIO_OPUS -> "audio_opus"
-    }
+    private fun mapAndroidPresetToDesktop(p: QualityPreset): String = p.id
 
-    private fun mapDesktopPresetToAndroid(id: String): QualityPreset? = when (id) {
-        "360p" -> QualityPreset.VIDEO_360P
-        "640x480" -> QualityPreset.VIDEO_720P
-        "720p" -> QualityPreset.VIDEO_720P
-        "1080p" -> QualityPreset.VIDEO_1080P
-        "1440p" -> QualityPreset.VIDEO_1440P
-        "2160p" -> QualityPreset.VIDEO_2160P
-        "max" -> QualityPreset.VIDEO_MAX
-        "audio_mp3" -> QualityPreset.AUDIO_MP3
-        "audio_flac" -> QualityPreset.AUDIO_FLAC
-        "audio_m4a" -> QualityPreset.AUDIO_M4A
-        "audio_opus" -> QualityPreset.AUDIO_OPUS
-        else -> null
-    }
+    private fun mapDesktopPresetToAndroid(id: String): QualityPreset? =
+        if (id == "640x480") QualityPreset.VIDEO_720P else QualityPreset.fromIdOrNull(id)
 }

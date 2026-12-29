@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -572,6 +573,10 @@ private fun ArtistProfileTabsContent(
         }
 
         // Tabs: Популярное | Новое | Альбомы
+        item(key = "discography") {
+            DiscographyAction(profile, onDownloadBatchTracks)
+        }
+
         item(key = "artist_tabs") {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -1065,4 +1070,56 @@ private fun AlbumTracklistView(
             }
         }
     }
+}
+
+@Composable
+private fun DiscographyAction(profile: MusicArtistProfile, enqueue: (List<SearchResultEntry>) -> Unit) {
+    val releases = androidx.compose.runtime.remember(profile) {
+        (profile.albums + profile.latestReleases).filter { it.browseId.isNotBlank() }.distinctBy { it.browseId }
+    }
+    if (releases.isEmpty()) return
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var progress by androidx.compose.runtime.remember(profile) { mutableStateOf("") }
+    var running by androidx.compose.runtime.remember(profile) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var pending by androidx.compose.runtime.remember(profile) { mutableStateOf<List<SearchResultEntry>>(emptyList()) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        OutlinedButton(onClick = {
+            val current = running
+            if (current != null) {
+                current.cancel()
+            } else {
+                running = scope.launch {
+                    val tracks = linkedMapOf<String, SearchResultEntry>()
+                    var failed = 0
+                    try {
+                        for ((index, release) in releases.withIndex()) {
+                            progress = "Проверяю релизы · ${index + 1} / ${releases.size}"
+                            val found = try {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    com.pontropy.ytplayer.data.MusicDiscoveryClient.fetchAlbumProfile(release).tracks
+                                }
+                            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                              catch (_: Exception) { emptyList() }
+                            if (found.isEmpty()) failed++
+                            found.filter { it.url.isNotBlank() }.forEach { tracks.putIfAbsent(it.url, it) }
+                            kotlinx.coroutines.delay(240)
+                        }
+                        progress = "Релизов ${releases.size} · треков ${tracks.size} · недоступно $failed"
+                        pending = tracks.values.toList()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        progress = ""
+                        throw e
+                    } finally { running = null }
+                }
+            }
+        }) { Text(if (running != null) "Отменить поиск" else "Дискография · ${releases.size} релизов") }
+        if (progress.isNotBlank()) Text(progress, style = MaterialTheme.typography.bodySmall)
+    }
+    if (pending.isNotEmpty()) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { pending = emptyList() },
+        title = { Text(profile.summary.name) },
+        text = { Text("$progress\nСовпадающие ссылки объединены. Используется выбранный формат музыки.") },
+        confirmButton = { Button(onClick = { enqueue(pending); pending = emptyList() }) { Text("В очередь") } },
+        dismissButton = { TextButton(onClick = { pending = emptyList() }) { Text("Отмена") } },
+    )
 }

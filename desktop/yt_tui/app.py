@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 import inspect
 from pathlib import Path
 
@@ -662,11 +663,10 @@ class YouTubeDownloaderApp(App[None]):
 
         def _handle_result(result: SettingsResult | None) -> None:
             if result is not None:
-                self._config = AppConfig(
-                    video_formats=self._config.video_formats,
+                self._config = replace(
+                    self._config,
                     video_audio=result.video_audio,
                     video_dir=result.video_dir,
-                    music_formats=self._config.music_formats,
                     music_audio=result.music_audio,
                     music_dir=result.music_dir,
                     max_concurrent=result.max_concurrent,

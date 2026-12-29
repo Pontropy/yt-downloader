@@ -562,7 +562,13 @@ body::before {
 .format-chip.selected { background: var(--primary); color: var(--btn-fg); border-color: var(--primary); }
 .chip-note { font-size: 11px; opacity: 0.78; }
 .playlist-section { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
-.playlist-bar { display: flex; align-items: center; gap: 8px; }
+.playlist-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.playlist-bar button { white-space: nowrap; }
+#prompt-playlist-section { flex: 0 0 auto; }
+#prompt-backdrop .modal-body-scroll > .group-box { flex-shrink: 0; }
+#playlist-status { flex: 1 1 125px; }
+#btn-watch-music { order: 2; flex: 1 0 100%; }
+#prompt-music-chips .format-chip, #prompt-video-chips .format-chip { max-width: 100%; }
 .playlist-list { max-height: 155px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 .pl-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
 .pl-row:hover { background: var(--surface); }
@@ -817,3 +823,21 @@ body.compact-mini-mode .mp-visualizer { display: none; }
 }
 .stat-card-num { font-size: 20px; font-weight: 800; color: var(--primary); }
 .stat-card-lbl { font-size: 11.5px; color: var(--muted); }
+
+/* Local library tools */
+.studio-panel {
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  width: min(515px, 94vw); max-height: 85vh; border-radius: 22px;
+  padding: 22px; box-shadow: 0 24px 96px #0009; margin: auto;
+}
+.studio-panel::backdrop { background: #000a; backdrop-filter: blur(5px); }
+#studio-title { overflow-wrap: anywhere; font-size: 18px; }
+#studio-title::before { content: "●"; color:var(--primary); padding-right: 9px; }
+#studio-body { display:grid; gap:14px; margin:18px 0; min-width:0; overflow-wrap:anywhere; }
+#studio-body .studio-row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+#studio-body .studio-row label { flex:1; min-width:105px; font-size:13px; color:var(--muted); }
+#studio-body input,#studio-body select { width:100%; min-width:0; margin-top:5px; }
+#studio-status { white-space: normal; color:var(--muted); }
+#studio-body .copy-match { border-top: 1px solid var(--border); padding-top:12px; }
+#studio-body .copy-match p { margin: 0 0 9px; font-size: 13px; overflow-wrap: anywhere; }
+#followed-music .switch-row span { overflow-wrap:anywhere; }

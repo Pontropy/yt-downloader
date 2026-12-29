@@ -49,6 +49,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pontropy.ytplayer.data.AppSection
+import com.pontropy.ytplayer.data.SmartLists
+import com.pontropy.ytplayer.data.FollowedList
 import com.pontropy.ytplayer.data.AppSettings
 import com.pontropy.ytplayer.data.AudioLanguages
 import com.pontropy.ytplayer.data.AudioTrackOption
@@ -306,7 +308,7 @@ fun DownloadPickerSheet(
                                 leadingIcon = if (checked) {
                                     { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
                                 } else null,
-                                label = { Text(chipLabel) },
+                                label = { Text(chipLabel + loadedPreview?.estimatedMb?.get(preset)?.let { " · ≈$it МБ" }.orEmpty()) },
                             )
                         }
                     }
@@ -352,7 +354,7 @@ fun DownloadPickerSheet(
                             leadingIcon = if (checked) {
                                 { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
                             } else null,
-                            label = { Text(chipLabel) },
+                            label = { Text(chipLabel + loadedPreview?.estimatedMb?.get(preset)?.let { " · ≈$it МБ" }.orEmpty()) },
                         )
                     }
                 }
@@ -491,6 +493,17 @@ fun DownloadPickerSheet(
                     }
 
                     is PlaylistLoadState.Loaded -> {
+                        val ctx = androidx.compose.ui.platform.LocalContext.current
+                        val url = urls.first()
+                        if (SmartLists.canWatch(url) && playlistState.entries.isNotEmpty()) {
+                            var watching by remember(url) { mutableStateOf(SmartLists.all(ctx).any { it.url==url }) }
+                            androidx.compose.material3.TextButton(onClick = {
+                                val list = if (watching) null else FollowedList(playlistState.playlistTitle,url,
+                                    playlistState.entries.map(SmartLists::key).toSet())
+                                SmartLists.set(ctx,settings,url,list)
+                                watching = !watching
+                            }) { Text(if (watching) "✓ Новая музыка скачивается · отключить" else "Автозагрузка только новых треков") }
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -638,8 +651,8 @@ fun DownloadPickerSheet(
                                             section = if (preset.isAudioOnly) AppSection.MUSIC else AppSection.VIDEO,
                                             metadataLocked = UrlValidator.isSpotifyUrl(t.url),
                                             downloadSubtitles = downloadSubs && !preset.isAudioOnly,
-                                            sponsorBlock = (useSponsorBlock && !preset.isAudioOnly) ||
-                                                (preset.isAudioOnly && "music_offtopic" in settings.sponsorBlockCategories),
+                                            sponsorBlock = useSponsorBlock &&
+                                                (!preset.isAudioOnly || "music_offtopic" in settings.sponsorBlockCategories),
                                             formatSuffix = if (!preset.isAudioOnly && multiVideo) preset.id else null,
                                         )
                                     )

@@ -61,6 +61,8 @@ pub struct VideoMetadata {
     pub available_music_qualities: Vec<String>,
     pub video_format_notes: HashMap<String, String>,
     pub music_format_notes: HashMap<String, String>,
+    #[serde(default)]
+    pub source_kbps: u32,
     pub formats_probed: bool,
     pub thumbnail_url: Option<String>,
 }
@@ -89,6 +91,10 @@ pub struct MetadataOverrides {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct QueueItem {
+    #[serde(default)]
+    pub resume_id: String,
+    #[serde(default)]
+    pub album_group: String,
     pub item_id: u64,
     pub url: String,
     pub section: String, // "video" | "music"
@@ -334,6 +340,7 @@ pub fn parse_metadata_json(raw_json: &str, url: &str) -> Result<VideoMetadata, S
     let mut has_640x480 = false;
     let mut has_audio = false;
     let mut best_by_bucket: HashMap<&'static str, (u32, u32, u32, String)> = HashMap::new();
+    let mut rates = HashMap::<&str,f64>::new();
     let mut best_audio_note: String = String::new();
     let mut best_audio_abr: f64 = 0.0;
     let mut has_ru_audio = false;
@@ -349,6 +356,19 @@ pub fn parse_metadata_json(raw_json: &str, url: &str) -> Result<VideoMetadata, S
 
         if !vcodec.is_empty() && vcodec != "none" && height > 0 {
             let fps_r = obj.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0).round().max(0.0) as u32;
+            let rate = obj.get("tbr").and_then(|v|v.as_f64()).unwrap_or_default();
+            let kbps=if rate > 0. && acodec=="none" {rate + 160.}else{rate};
+            if (height,fps_r)>=(max_height,max_fps_at_max_height){ rates.insert(QUALITY_MAX,kbps); }
+            for &(q,prefix,fps) in crate::presets::CODEC_MODES {
+                let allowed=if fps==30 {(1..=30).contains(&fps_r)}else{(48..=60).contains(&fps_r)};
+                if allowed && vcodec.starts_with(prefix) {
+                    let entry=best_by_bucket.entry(q).or_default();
+                    if (height,fps_r)>(entry.0,entry.2) {
+                        *entry=(height,width,fps_r,format!("{height}p"));
+                        rates.insert(q,kbps);
+                    }
+                }
+            }
             if height > max_height {
                 max_height = height;
                 max_fps_at_max_height = fps_r;
@@ -361,6 +381,7 @@ pub fn parse_metadata_json(raw_json: &str, url: &str) -> Result<VideoMetadata, S
                     .entry(QUALITY_640X480)
                     .or_insert((0, 0, 0, String::new()));
                 if (height, width, fps_r) > (entry.0, entry.1, entry.2) {
+                    rates.insert(QUALITY_640X480,kbps);
                     let note = if fps_r > 0 {
                         format!("{width}×{height} {fps_r}fps")
                     } else {
@@ -380,6 +401,7 @@ pub fn parse_metadata_json(raw_json: &str, url: &str) -> Result<VideoMetadata, S
                 if height >= *lo && height <= *hi {
                     let entry = best_by_bucket.entry(*q).or_insert((0, 0, 0, String::new()));
                     if (height, fps_r, width) > (entry.0, entry.2, entry.1) {
+                        rates.insert(*q,kbps);
                         let note = if fps_r > 0 {
                             format!("{height}p {fps_r}fps")
                         } else {
@@ -411,11 +433,18 @@ pub fn parse_metadata_json(raw_json: &str, url: &str) -> Result<VideoMetadata, S
                     has_orig_audio = true;
                 }
                 if let Some(norm) = normalize_audio_mode(Some(lang)) {
-                    if norm != AUDIO_ORIGINAL && !low_note.contains("dub") && !low_note.contains("dubbed") {
-                        if norm == AUDIO_RU {
+                    let norm_canonical = if norm == "ru" || norm.starts_with("ru-") {
+                        AUDIO_RU.to_string()
+                    } else {
+                        norm
+                    };
+                    if norm_canonical != AUDIO_ORIGINAL {
+                        if norm_canonical == AUDIO_RU {
                             has_ru_audio = true;
                         }
-                        tracks_map.entry(norm.clone()).or_insert_with(|| format_audio_label(&norm, note));
+                        tracks_map
+                            .entry(norm_canonical.clone())
+                            .or_insert_with(|| format_audio_label(&norm_canonical, note));
                     }
                 }
             }
@@ -465,6 +494,17 @@ pub fn parse_metadata_json(raw_json: &str, url: &str) -> Result<VideoMetadata, S
         }
     }
 
+    let seconds = root.get("duration").and_then(|d|d.as_f64()).unwrap_or_default();
+    rates.extend([("audio_mp3",245.),("audio_flac",900.),("audio_opus",160.),("audio_m4a",192.),("audio_source",best_audio_abr)]);
+    if seconds>0. {
+        for (q,kbps) in rates {
+            if kbps>0. {
+                if let Some(note) = video_notes.get_mut(q).or_else(||music_notes.get_mut(q)){
+                    note.push_str(&format!(" · ≈{:.0} МБ",(seconds*kbps/8000.).max(1.)));
+                }
+            }
+        }
+    }
     let mut tracks = vec![AudioTrackOption {
         code: AUDIO_ORIGINAL.into(),
         label: format_audio_label(AUDIO_ORIGINAL, ""),
@@ -501,6 +541,7 @@ pub fn parse_metadata_json(raw_json: &str, url: &str) -> Result<VideoMetadata, S
         available_music_qualities: available_music,
         video_format_notes: video_notes,
         music_format_notes: music_notes,
+        source_kbps: best_audio_abr.round() as u32,
         formats_probed: !formats.is_empty(),
         thumbnail_url: thumb,
     })
@@ -563,7 +604,7 @@ pub async fn fetch_metadata_with_po_token(
         "-J".to_string(),
         "--no-playlist".to_string(),
         "--no-warnings".to_string(),
-        "--no-check-certificates".to_string(),
+        "--socket-timeout".into(), "8".into(),
     ];
     append_net_and_runtime_args(&mut args, proxy_setting, cookies_browser, cookies_file);
     if let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) {
@@ -577,7 +618,7 @@ pub async fn fetch_metadata_with_po_token(
 
     let mut cmd = tokio::process::Command::new(&bin);
     configure_hidden_tokio_command(&mut cmd);
-    cmd.args(&args);
+    cmd.kill_on_drop(true).args(&args);
     let out = run_command_with_timeout(
         &mut cmd,
         22,
@@ -930,15 +971,34 @@ fn move_srt_files_from_stage(
         }
         let ep_name = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let out_name = subtitle_dest_filename(ep_name, expected_src_stem, dest_stem);
-        let srt_dest = target_dir.join(&out_name);
-        if fs::rename(&ep, &srt_dest)
-            .or_else(|_| fs::copy(&ep, &srt_dest).map(|_| ()))
-            .is_ok()
-        {
-            if let Some(suffix) = out_name.strip_prefix(dest_stem) {
-                moved_labels.push(suffix.trim_start_matches('.').to_string());
-            } else {
-                moved_labels.push(out_name);
+        let mut srt_dest = target_dir.join(&out_name);
+        if srt_dest.exists() {
+            let s_stem = Path::new(&out_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(dest_stem);
+            for idx in 2..=999 {
+                let alt = target_dir.join(format!("{s_stem} ({idx}).srt"));
+                if !alt.exists() {
+                    srt_dest = alt;
+                    break;
+                }
+            }
+        }
+        let copy_fallback = || {
+            let res = fs::copy(&ep, &srt_dest).map(|_| ());
+            if res.is_err() {
+                let _ = fs::remove_file(&srt_dest);
+            }
+            res
+        };
+        if !srt_dest.exists() && fs::rename(&ep, &srt_dest).or_else(|_| copy_fallback()).is_ok() {
+            if let Some(final_name) = srt_dest.file_name().and_then(|s| s.to_str()) {
+                if let Some(suffix) = final_name.strip_prefix(dest_stem) {
+                    moved_labels.push(suffix.trim_start_matches('.').to_string());
+                } else {
+                    moved_labels.push(final_name.to_string());
+                }
             }
         }
     }
@@ -1162,14 +1222,22 @@ pub async fn run_download_task<F>(
     cookies_file: Option<String>,
     cancel_notify: Arc<Notify>,
     is_cancelled_flag: Arc<std::sync::atomic::AtomicBool>,
+    exiting: Arc<std::sync::atomic::AtomicBool>,
     mut emit: F,
 ) where
     F: FnMut(DownloadProgressEvent) + Send,
 {
     let target_dir = PathBuf::from(&item.output_dir);
     let _ = fs::create_dir_all(&target_dir);
-    let stage_dir = target_dir.join(format!(".yt_stage_{}", &uuid::Uuid::new_v4().to_string()[..8]));
-    if let Err(e) = fs::create_dir_all(&stage_dir) {
+    let stage_dir = crate::recovery::stage(&item);
+    let prepare = || -> std::io::Result<()> {
+        if stage_dir.is_symlink() || (stage_dir.exists() && !stage_dir.join(".queue-owned").is_file()) {
+            return Err(std::io::Error::other("Некорректная папка очереди"));
+        }
+        fs::create_dir_all(&stage_dir)?;
+        fs::write(stage_dir.join(".queue-owned"), b"v1")
+    };
+    if let Err(e) = prepare() {
         emit(DownloadProgressEvent::Finished {
             success: false,
             cancelled: false,
@@ -1195,7 +1263,6 @@ pub async fn run_download_task<F>(
     ) {
         Ok(a) => a,
         Err(e) => {
-            let _ = fs::remove_dir_all(&stage_dir);
             emit(DownloadProgressEvent::Finished {
                 success: false,
                 cancelled: false,
@@ -1216,14 +1283,18 @@ pub async fn run_download_task<F>(
         "--newline".into(),
         "--no-playlist".into(),
         "--no-warnings".into(),
-        "--no-check-certificates".into(),
+        "--continue".into(),
+        "--retries".into(),
+        "4".into(),
+        "--fragment-retries".into(),
+        "5".into(),
         "-P".into(),
         stage_dir.to_string_lossy().to_string(),
         "-o".into(),
         template.clone(),
         "--progress-template".into(),
         format!(
-            "download:{PROGRESS_PREFIX}%(progress.downloaded_bytes|0)s|%(progress.total_bytes|progress.total_bytes_estimate|0)s|%(progress._percent_str|N/A)s|%(progress.speed|NA)s|%(progress.eta|NA)s"
+            "download:{PROGRESS_PREFIX}%(progress.downloaded_bytes|0)s|%(progress.total_bytes,progress.total_bytes_estimate|0)s|%(progress._percent_str|N/A)s|%(progress.speed|NA)s|%(progress.eta|NA)s"
         ),
         "--progress-template".into(),
         format!("postprocess:{POSTPROCESS_PREFIX}%(progress.status|started)s|%(progress.postprocessor|ffmpeg)s"),
@@ -1255,7 +1326,6 @@ pub async fn run_download_task<F>(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let _ = fs::remove_dir_all(&stage_dir);
             emit(DownloadProgressEvent::Finished {
                 success: false,
                 cancelled: false,
@@ -1420,7 +1490,7 @@ pub async fn run_download_task<F>(
 
     let status = child.wait().await;
     if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
-        let _ = fs::remove_dir_all(&stage_dir);
+        if !exiting.load(std::sync::atomic::Ordering::SeqCst) { crate::recovery::discard(&item); }
         emit(DownloadProgressEvent::Finished {
             success: false,
             cancelled: true,
@@ -1432,7 +1502,7 @@ pub async fn run_download_task<F>(
 
     let ok = status.map(|s| s.success()).unwrap_or(false);
     if !ok {
-        let _ = fs::remove_dir_all(&stage_dir);
+        // Retry keeps the same private staging folder and any .part / .ytdl files.
         let msg = if err_lines.is_empty() {
             "Ошибка скачивания yt-dlp".to_string()
         } else {
@@ -1453,7 +1523,7 @@ pub async fn run_download_task<F>(
         p.is_file()
             && matches!(
                 p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-                "mp4" | "mkv" | "webm" | "mp3" | "flac" | "m4a" | "opus"
+                "mp4" | "mkv" | "webm" | "mp3" | "flac" | "m4a" | "opus" | "ogg" | "wav" | "aac"
             )
     };
     let mut stage_media_files: Vec<PathBuf> = fs::read_dir(&stage_dir)
@@ -1471,11 +1541,40 @@ pub async fn run_download_task<F>(
     );
 
     let mut subs_fetched = false;
+    let mut move_error: Option<String> = None;
+    let multi_chapter_split = has_split_chapters && files_to_move.len() > 1;
     for src_main in files_to_move {
+        if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if !exiting.load(std::sync::atomic::Ordering::SeqCst) { crate::recovery::discard(&item); }
+            emit(DownloadProgressEvent::Finished {
+                success: false,
+                cancelled: true,
+                file_path: None,
+                error_message: None,
+            });
+            return;
+        }
         if src_main.is_file() {
             if is_audio_quality(&item.quality) {
                 if let Some(ref overrides) = item.metadata_overrides {
-                    let _ = apply_audio_tags_and_cover(&src_main, overrides, &proxy_setting).await;
+                    let effective_overrides = if multi_chapter_split {
+                        let mut cloned = overrides.clone();
+                        cloned.title = None;
+                        cloned
+                    } else {
+                        overrides.clone()
+                    };
+                    let _ = apply_audio_tags_and_cover(&src_main, &effective_overrides, &proxy_setting).await;
+                }
+                if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    if !exiting.load(std::sync::atomic::Ordering::SeqCst) { crate::recovery::discard(&item); }
+                    emit(DownloadProgressEvent::Finished {
+                        success: false,
+                        cancelled: true,
+                        file_path: None,
+                        error_message: None,
+                    });
+                    return;
                 }
                 let (mut l_title, mut l_artist, mut l_album, mut l_dur) = (
                     item.title.clone().unwrap_or_default(),
@@ -1532,6 +1631,16 @@ pub async fn run_download_task<F>(
                     )
                     .await;
                 }
+                if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    if !exiting.load(std::sync::atomic::Ordering::SeqCst) { crate::recovery::discard(&item); }
+                    emit(DownloadProgressEvent::Finished {
+                        success: false,
+                        cancelled: true,
+                        file_path: None,
+                        error_message: None,
+                    });
+                    return;
+                }
                 let final_dir = if item.smart_folders {
                     crate::library::smart_music_target_dir(&target_dir, &l_artist, &l_album)
                 } else {
@@ -1543,15 +1652,47 @@ pub async fn run_download_task<F>(
                             moved_main = Some(dest);
                         }
                     }
-                    Err(e) => emit(DownloadProgressEvent::Log {
-                        text: format!("Не удалось перенести аудио с текстом: {e}"),
-                        level: "warn".into(),
-                    }),
+                    Err(e) => {
+                        if move_error.is_none() {
+                            move_error = Some(e.clone());
+                        }
+                        emit(DownloadProgressEvent::Log {
+                            text: format!("Не удалось перенести аудио с текстом: {e}"),
+                            level: "warn".into(),
+                        });
+                    }
                 }
                 continue;
             }
+            if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if !exiting.load(std::sync::atomic::Ordering::SeqCst) { crate::recovery::discard(&item); }
+                emit(DownloadProgressEvent::Finished {
+                    success: false,
+                    cancelled: true,
+                    file_path: None,
+                    error_message: None,
+                });
+                return;
+            }
             let dest = find_unique_target(&target_dir, &src_main);
-            if fs::rename(&src_main, &dest).or_else(|_| fs::copy(&src_main, &dest).map(|_| ())).is_ok() {
+            let moved_ok = if fs::rename(&src_main, &dest).is_ok() {
+                Ok(())
+            } else {
+                match fs::copy(&src_main, &dest) {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        let _ = fs::remove_file(&dest);
+                        Err(e)
+                    }
+                }
+            };
+            if let Err(e) = moved_ok {
+                if move_error.is_none() {
+                    move_error = Some(format!("Не удалось сохранить видео: {e}"));
+                }
+                continue;
+            }
+            if true {
                 let src_stem = src_main.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 if let Some(dest_stem) = dest.file_stem().and_then(|s| s.to_str()) {
                     let _ = move_srt_files_from_stage(&stage_dir, src_stem, &target_dir, dest_stem);
@@ -1592,8 +1733,20 @@ pub async fn run_download_task<F>(
         }
     }
 
-    let _ = fs::remove_dir_all(&stage_dir);
-    if let Some(path) = moved_main {
+    if moved_main.is_some()
+        || (is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed)
+            && !exiting.load(std::sync::atomic::Ordering::SeqCst))
+    {
+        crate::recovery::discard(&item);
+    }
+    if is_cancelled_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        emit(DownloadProgressEvent::Finished {
+            success: false,
+            cancelled: true,
+            file_path: None,
+            error_message: None,
+        });
+    } else if let Some(path) = moved_main {
         emit(DownloadProgressEvent::Finished {
             success: true,
             cancelled: false,
@@ -1605,7 +1758,7 @@ pub async fn run_download_task<F>(
             success: false,
             cancelled: false,
             file_path: None,
-            error_message: Some("Файл не найден после завершения обработки.".into()),
+            error_message: Some(move_error.unwrap_or_else(|| "Файл не найден после завершения обработки.".into())),
         });
     }
 }
@@ -1754,6 +1907,8 @@ mod tests {
         fs::create_dir_all(&out_dir).unwrap();
 
         let item = QueueItem {
+            resume_id: uuid::Uuid::new_v4().to_string(),
+            album_group: String::new(),
             item_id: 1,
             url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".to_string(),
             section: "video".to_string(),
@@ -1791,6 +1946,7 @@ mod tests {
             None,
             cancel_notify,
             cancel_flag,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             |ev| match ev {
                 DownloadProgressEvent::Log { text, level } => {
                     logs.push(format!("[{level}] {text}"));
@@ -1871,5 +2027,21 @@ mod tests {
             format_po_token_arg("android:token123"),
             "android:token123"
         );
+    }
+
+    #[test]
+    fn parse_metadata_includes_russian_dubbed_audio_tracks() {
+        let raw = r#"{
+            "id": "abc12345678",
+            "title": "Multi Lang",
+            "formats": [
+                {"format_id": "137", "vcodec": "avc1", "acodec": "none", "height": 1080, "width": 1920, "fps": 30},
+                {"format_id": "251-1", "vcodec": "none", "acodec": "opus", "abr": 128, "language": "en", "format_note": "English original (default), medium"},
+                {"format_id": "251-2", "vcodec": "none", "acodec": "opus", "abr": 128, "language": "ru-RU", "format_note": "Russian (auto-dubbed), medium"}
+            ]
+        }"#;
+        let meta = parse_metadata_json(raw, "https://youtube.com/watch?v=abc12345678").unwrap();
+        assert!(meta.has_ru_audio, "Russian auto-dubbed ru-RU track must be detected");
+        assert!(meta.available_audio_tracks.iter().any(|t| t.code == AUDIO_RU));
     }
 }

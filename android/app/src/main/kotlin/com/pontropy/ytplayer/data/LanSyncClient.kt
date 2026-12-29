@@ -172,7 +172,17 @@ object LanSyncClient {
         val hostFmt = if (':' in host && !host.startsWith("[")) "[$host]" else host
         val port = uri.port
         val baseUrl = if (port > 0) "$scheme://$hostFmt:$port" else "$scheme://$hostFmt"
-        val token = fallbackPin.trim()
+        val queryToken = (uri.rawQuery ?: "")
+            .split('&')
+            .mapNotNull {
+                val idx = it.indexOf('=')
+                if (idx > 0 && it.substring(0, idx) == "token") {
+                    runCatching { java.net.URLDecoder.decode(it.substring(idx + 1), "UTF-8") }.getOrDefault("")
+                } else null
+            }
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+        val token = fallbackPin.trim().ifBlank { queryToken }
         if (token.isBlank()) return null
         return ParsedLanTarget(baseUrl = baseUrl, token = token)
     }
@@ -241,11 +251,30 @@ object LanSyncClient {
                 }
 
                 val allEntries = libraryRepository.entries.value
-                val entriesByLowerName = allEntries
-                    .associateBy { it.fileName.lowercase(Locale.ROOT) }
+                val entriesByLowerName = allEntries.groupBy { it.fileName.lowercase(Locale.ROOT) }
+                    .mapValues { it.value.toMutableList() }
                     .toMutableMap()
                 val manifestFilenameToEntry = HashMap<String, MediaEntry>()
+                val manifestCompositeToEntry = HashMap<String, MediaEntry>()
                 val manifestPathToLocalPath = HashMap<String, String>()
+                val duplicateLeafNames = manifest.tracks
+                    .groupingBy { it.filename.lowercase(Locale.ROOT) }
+                    .eachCount()
+                    .filterValues { it > 1 }
+                    .keys
+
+                fun trackCompositeKey(artist: String, album: String, lowerName: String): String =
+                    "${artist.trim().lowercase(Locale.ROOT)}::${album.trim().lowercase(Locale.ROOT)}::$lowerName"
+
+                fun recordManifestMatch(tr: LanTrackManifestItem, entry: MediaEntry) {
+                    val lowerName = tr.filename.lowercase(Locale.ROOT)
+                    manifestCompositeToEntry[trackCompositeKey(tr.artist, tr.album, lowerName)] = entry
+                    if (lowerName !in duplicateLeafNames) {
+                        manifestFilenameToEntry[lowerName] = entry
+                        manifestPathToLocalPath[lowerName] = entry.filePath
+                    }
+                    manifestPathToLocalPath[trackCompositeKey(tr.artist, tr.album, lowerName)] = entry.filePath
+                }
 
                 fun sanitizeLeaf(rawName: String, fallbackIdx: Int): String {
                     val leaf = File(rawName.replace('\\', '/')).name
@@ -254,29 +283,66 @@ object LanSyncClient {
                     return if (leaf.isBlank() || leaf == "." || leaf == "..") "track_$fallbackIdx.mp3" else leaf
                 }
 
-                fun findMatchingExisting(tr: LanTrackManifestItem): MediaEntry? {
+                fun isVideoManifestItem(tr: LanTrackManifestItem): Boolean {
+                    val ext = File(sanitizeLeaf(tr.filename, tr.index)).extension.lowercase(Locale.ROOT)
+                    val fmtLow = tr.format.lowercase(Locale.ROOT)
+                    val videoExts = setOf("mp4", "mkv", "webm", "mov")
+                    return tr.isVideo || ext in videoExts || fmtLow in videoExts
+                }
+
+                fun findMatchingExisting(tr: LanTrackManifestItem, isVideoTrack: Boolean): MediaEntry? {
+                    val expectAudio = !isVideoTrack
+                    val remoteExt = File(sanitizeLeaf(tr.filename, tr.index)).extension.lowercase(Locale.ROOT)
                     val lowerName = tr.filename.lowercase(Locale.ROOT)
                     val safeLower = sanitizeLeaf(tr.filename, tr.index).lowercase(Locale.ROOT)
                     val remoteArtist = tr.artist.trim().lowercase(Locale.ROOT)
+                    val remoteAlbum = tr.album.trim().lowercase(Locale.ROOT)
                     val remoteTitle = tr.title.trim().lowercase(Locale.ROOT)
-                    val nameCand = entriesByLowerName[lowerName] ?: entriesByLowerName[safeLower]
-                    if (nameCand != null) {
-                        val localArtist = nameCand.artist.trim().lowercase(Locale.ROOT)
-                        val artistConflict = remoteArtist.isNotEmpty() && localArtist.isNotEmpty() && remoteArtist != localArtist
-                        val durConflict = tr.durationSeconds > 0 && nameCand.durationSeconds > 0 &&
-                            kotlin.math.abs(tr.durationSeconds - nameCand.durationSeconds) > 6
-                        if (!artistConflict && !durConflict) return nameCand
+                    val nameCands = (
+                        entriesByLowerName[lowerName].orEmpty() +
+                            if (safeLower != lowerName) entriesByLowerName[safeLower].orEmpty() else emptyList()
+                        )
+                        .distinctBy { it.id }
+                        .filter { it.isAudioOnly == expectAudio }
+                    val exactMetaNameCand = nameCands.firstOrNull { cand ->
+                        val localArtist = cand.artist.trim().lowercase(Locale.ROOT)
+                        val localAlbum = cand.album.trim().lowercase(Locale.ROOT)
+                        val artistOk = remoteArtist.isEmpty() || localArtist == remoteArtist
+                        val albumOk = remoteAlbum.isEmpty() || localAlbum.isEmpty() || localAlbum == remoteAlbum
+                        val durOk = tr.durationSeconds <= 0 || cand.durationSeconds <= 0 ||
+                            kotlin.math.abs(tr.durationSeconds - cand.durationSeconds) <= 6
+                        artistOk && albumOk && durOk
                     }
+                    if (exactMetaNameCand != null) return exactMetaNameCand
+                    val compatNameCand = nameCands.firstOrNull { cand ->
+                        val localArtist = cand.artist.trim().lowercase(Locale.ROOT)
+                        val artistConflict = remoteArtist.isNotEmpty() && localArtist.isNotEmpty() && remoteArtist != localArtist
+                        val durConflict = tr.durationSeconds > 0 && cand.durationSeconds > 0 &&
+                            kotlin.math.abs(tr.durationSeconds - cand.durationSeconds) > 6
+                        !artistConflict && !durConflict
+                    }
+                    if (compatNameCand != null) return compatNameCand
                     if (remoteTitle.isNotEmpty()) {
                         return allEntries.firstOrNull { cand ->
+                            if (cand.isAudioOnly != expectAudio) return@firstOrNull false
+                            val candExt = File(cand.fileName).extension.lowercase(Locale.ROOT)
+                            val sameFormat = remoteExt.isEmpty() || candExt.isEmpty() || candExt == remoteExt
                             val sameTitle = cand.title.trim().lowercase(Locale.ROOT) == remoteTitle
                             val sameArtist = remoteArtist.isEmpty() || cand.artist.trim().lowercase(Locale.ROOT) == remoteArtist
                             val sameDur = tr.durationSeconds <= 0 || cand.durationSeconds <= 0 ||
                                 kotlin.math.abs(tr.durationSeconds - cand.durationSeconds) <= 2
-                            sameTitle && sameArtist && sameDur
+                            sameFormat && sameTitle && sameArtist && sameDur
                         }
                     }
                     return null
+                }
+
+                // Pre-populate local matches for ALL manifest tracks (even unchecked ones) so history remaps accurately.
+                for (tr in manifest.tracks) {
+                    val existingUnchecked = findMatchingExisting(tr, isVideoManifestItem(tr))
+                    if (existingUnchecked != null) {
+                        recordManifestMatch(tr, existingUnchecked)
+                    }
                 }
 
                 val tracksToDownload = manifest.tracks.filter { it.index in selectedIndices }
@@ -288,7 +354,8 @@ object LanSyncClient {
                 tracksToDownload.forEachIndexed { i, tr ->
                     onProgress(i + 1, tracksToDownload.size.coerceAtLeast(1), tr.title)
                     val lowerName = tr.filename.lowercase(Locale.ROOT)
-                    val existing = findMatchingExisting(tr)
+                    val isVideoTrack = isVideoManifestItem(tr)
+                    val existing = findMatchingExisting(tr, isVideoTrack)
                     if (existing != null) {
                         // Backfill missing .lrc and cover on existing tracks!
                         val existingAudio = File(existing.filePath)
@@ -309,8 +376,7 @@ object LanSyncClient {
                             }
                             tmpLrc.delete()
                         }
-                        manifestFilenameToEntry[lowerName] = existing
-                        manifestPathToLocalPath[lowerName] = existing.filePath
+                        recordManifestMatch(tr, existing)
                         val hasExistingThumb = !existing.thumbnailUrl.isNullOrBlank() &&
                             (!existing.thumbnailUrl.startsWith("file://") ||
                                 runCatching { Uri.parse(existing.thumbnailUrl).path?.let(::File)?.isFile == true }.getOrDefault(false))
@@ -360,7 +426,6 @@ object LanSyncClient {
                     }
 
                     val fmtLow = tr.format.lowercase(Locale.ROOT)
-                    val isVideoTrack = tr.isVideo || fmtLow in setOf("mp4", "mkv", "webm", "mov")
                     val preset = when {
                         isVideoTrack -> QualityPreset.VIDEO_1080P
                         fmtLow == "flac" -> QualityPreset.AUDIO_FLAC
@@ -405,10 +470,11 @@ object LanSyncClient {
                         year = tr.year,
                         trackNumber = tr.trackNumber,
                     )
-                    entriesByLowerName[savedEntry.fileName.lowercase(Locale.ROOT)] = savedEntry
-                    entriesByLowerName[lowerName] = savedEntry
-                    manifestFilenameToEntry[lowerName] = savedEntry
-                    manifestPathToLocalPath[lowerName] = savedEntry.filePath
+                    entriesByLowerName.getOrPut(savedEntry.fileName.lowercase(Locale.ROOT)) { mutableListOf() }.add(savedEntry)
+                    if (savedEntry.fileName.lowercase(Locale.ROOT) != lowerName) {
+                        entriesByLowerName.getOrPut(lowerName) { mutableListOf() }.add(savedEntry)
+                    }
+                    recordManifestMatch(tr, savedEntry)
                     importedCount++
                 }
 
@@ -417,7 +483,8 @@ object LanSyncClient {
                 if (importProfile) {
                     val remappedHistory = manifest.profile.downloadHistory.map { h ->
                         val leafKey = File(h.filePath.replace('\\', '/')).name.lowercase(Locale.ROOT)
-                        val mappedLocal = manifestPathToLocalPath[leafKey]
+                        val compKey = trackCompositeKey(h.artist, h.album, leafKey)
+                        val mappedLocal = manifestPathToLocalPath[compKey] ?: manifestPathToLocalPath[leafKey]
                         if (mappedLocal != null) h.copy(filePath = mappedLocal) else h
                     }
                     val profileWithRemapped = manifest.profile.copy(downloadHistory = remappedHistory)

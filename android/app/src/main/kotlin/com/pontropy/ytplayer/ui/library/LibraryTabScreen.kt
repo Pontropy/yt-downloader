@@ -132,6 +132,7 @@ fun LibraryTabScreen(
     onOpenLanSync: () -> Unit = {},
     onlineBookmarks: List<OnlineTrackBookmark> = emptyList(),
     playStats: List<PlayStatEntry> = emptyList(),
+    listeningDays: Map<Long, List<Long>> = emptyMap(),
     onPlayOnlineBookmark: (OnlineTrackBookmark) -> Unit = {},
     onToggleOnlineFavoriteBookmark: (OnlineTrackBookmark) -> Unit = {},
     onRenamePlaylist: (playlistId: String, newName: String) -> Unit = { _, _ -> },
@@ -316,6 +317,7 @@ fun LibraryTabScreen(
                 )
             }
             if (activeSection == AppSection.MUSIC) {
+                item { DuplicateAction(sectionEntries) }
                 item {
                     FilterChip(
                         selected = false,
@@ -378,6 +380,17 @@ fun LibraryTabScreen(
                         }
                         if (playStats.isNotEmpty()) {
                             TextButton(onClick = onClearPlayStats) { Text("Сброс") }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    for (span in listOf(7, 30, 365)) {
+                        val (plays, seconds) = com.pontropy.ytplayer.data.ListeningDays.totals(
+                            listeningDays, System.currentTimeMillis() / 86400000L, span)
+                        Column {
+                            Text("$span дней", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                            Text("${seconds / 60} мин", fontWeight = FontWeight.Bold)
+                            Text("▶ $plays", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -1194,6 +1207,8 @@ private fun MediaEntryCard(
     deleteLabel: String,
 ) {
     var showMenu by remember { mutableStateOf(false) }
+    var tools by remember(entry.id) { mutableStateOf(false) }
+    if (tools) FileTools(entry, onClose = { tools=false })
 
     Card(
         modifier = Modifier
@@ -1307,7 +1322,7 @@ private fun MediaEntryCard(
                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
                             ) {
                                 Text(
-                                    text = MediaPlatform.fromId(entry.sourcePlatform).badge,
+                                    text = if (entry.sourcePlatform=="local") "Локально" else MediaPlatform.fromId(entry.sourcePlatform).badge,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -1384,7 +1399,11 @@ private fun MediaEntryCard(
                                 onAddToPlaylist()
                             },
                         )
-                        if (onEditTags != null) {
+                        if (!entry.isRemoteStream) DropdownMenuItem(
+                    text = { Text(if (entry.isAudioOnly) "Найти теги и обложку" else "Звук, главы и клипы") },
+                    onClick = { showMenu=false; tools=true },
+                )
+                if (onEditTags != null) {
                             DropdownMenuItem(
                                 text = { Text("Редактировать теги") },
                                 leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },

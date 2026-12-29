@@ -11,21 +11,53 @@ fn finite_clamp(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+pub fn map_eq_bands_to_10(raw: &[f32]) -> Option<Vec<f32>> {
+    match raw.len() {
+        10 => Some(
+            raw.iter()
+                .map(|b| finite_clamp(*b, -12.0, 12.0, 0.0))
+                .collect(),
+        ),
+        5 => {
+            let b: Vec<f32> = raw
+                .iter()
+                .map(|v| finite_clamp(*v, -12.0, 12.0, 0.0))
+                .collect();
+            Some(
+                [
+                    b[0],
+                    b[0],
+                    (b[0] + b[1]) * 0.5,
+                    b[1],
+                    (b[1] + b[2]) * 0.5,
+                    b[2],
+                    (b[2] + b[3]) * 0.5,
+                    b[3],
+                    (b[3] + b[4]) * 0.5,
+                    b[4],
+                ]
+                .into_iter()
+                .map(|v| finite_clamp(v, -12.0, 12.0, 0.0))
+                .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn de_eq_bands_flex<'de, D>(deserializer: D) -> Result<Vec<f32>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let opt: Option<Vec<f32>> = Option::deserialize(deserializer)?;
-    Ok(opt
-        .unwrap_or_default()
+    let vals = opt.unwrap_or_default();
+    // Decide millibels vs decibels across the whole preset so a small band like 15 mB is scaled too.
+    let is_millibels = vals.iter().any(|b| b.is_finite() && b.abs() > 24.0);
+    Ok(vals
         .into_iter()
         .map(|b| {
             let clean = if b.is_finite() {
-                if b.abs() > 24.0 {
-                    b / 100.0
-                } else {
-                    b
-                }
+                if is_millibels { b / 100.0 } else { b }
             } else {
                 0.0
             };
@@ -84,8 +116,17 @@ pub const DEFAULT_CUSTOM_PRESETS: &[&str] = &[
 ];
 
 pub fn default_config_path() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config").join("yt-tui").join("config.json")
+    #[cfg(test)]
+    {
+        return std::env::temp_dir()
+            .join(format!("ytdl_test_config_{}", std::process::id()))
+            .join("config.json");
+    }
+    #[cfg(not(test))]
+    {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        home.join(".config").join("yt-tui").join("config.json")
+    }
 }
 
 pub fn valid_themes() -> &'static [(&'static str, &'static str)] {
@@ -334,7 +375,7 @@ pub struct AppConfig {
     pub music_playlists: Vec<MusicPlaylist>,
     #[serde(default = "default_eq_preset")]
     pub eq_preset: String,
-    #[serde(default = "default_eq_bands")]
+    #[serde(default = "default_eq_bands", deserialize_with = "de_eq_bands_flex")]
     pub eq_bands: Vec<f32>,
     #[serde(default = "default_music_volume")]
     pub music_volume: f32,
@@ -376,6 +417,16 @@ pub struct AppConfig {
     pub online_favorites: Vec<OnlineTrackBookmark>,
     #[serde(default)]
     pub play_stats: Vec<PlayStatEntry>,
+    #[serde(default)]
+    pub listening_days: HashMap<u64, [u64; 2]>,
+    #[serde(default)]
+    pub auto_engine: bool,
+    #[serde(default)]
+    pub engine_checked: u64,
+    #[serde(default)]
+    pub watched_music: Vec<WatchedMusic>,
+    #[serde(default)]
+    pub merged_tracks: HashMap<String, (String, u64, u64)>,
     #[serde(default)]
     pub video_positions: HashMap<String, u64>,
     #[serde(default)]
@@ -430,6 +481,11 @@ impl Default for AppConfig {
             custom_eq_presets: Vec::new(),
             online_favorites: Vec::new(),
             play_stats: Vec::new(),
+            listening_days: HashMap::new(),
+            auto_engine:false,
+            engine_checked:0,
+            watched_music:vec![],
+            merged_tracks:HashMap::new(),
             video_positions: HashMap::new(),
             saved_lan_peers: Vec::new(),
         }
@@ -606,6 +662,11 @@ impl AppConfig {
                 .collect(),
             online_favorites: self.online_favorites.iter().take(500).cloned().collect(),
             play_stats: self.play_stats.iter().take(500).cloned().collect(),
+            listening_days: self.listening_days.clone(),
+            auto_engine:self.auto_engine,
+            engine_checked:self.engine_checked,
+            watched_music:self.watched_music.clone(),
+            merged_tracks:self.merged_tracks.clone(),
             video_positions: self.video_positions.clone(),
             saved_lan_peers: self.saved_lan_peers.iter().take(16).cloned().collect(),
         }
@@ -721,9 +782,16 @@ pub fn save_config(cfg: &AppConfig, path_override: Option<&Path>) -> Result<Path
 }
 
 pub fn get_desktop_dir() -> PathBuf {
-    dirs::desktop_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join("Desktop")))
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(test)]
+    {
+        return std::env::temp_dir().join(format!("ytdl_test_desktop_{}", std::process::id()));
+    }
+    #[cfg(not(test))]
+    {
+        dirs::desktop_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Desktop")))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
 }
 
 fn resolve_custom_or_default(custom: Option<&str>, subfolder: &str) -> (PathBuf, Option<String>) {
@@ -862,7 +930,7 @@ pub struct ProfileBackup {
     pub favorite_paths: Vec<String>,
     #[serde(default = "default_eq_preset")]
     pub eq_preset: String,
-    #[serde(default = "default_eq_bands")]
+    #[serde(default = "default_eq_bands", deserialize_with = "de_eq_bands_flex")]
     pub eq_bands: Vec<f32>,
     #[serde(default)]
     pub download_history: Vec<crate::history::DownloadHistoryEntry>,
@@ -1002,9 +1070,9 @@ pub fn build_profile_backup(
     }
 }
 
-fn is_http_url(raw: &str) -> bool {
+fn is_allowed_bookmark_url(raw: &str) -> bool {
     let t = raw.trim();
-    t.starts_with("http://") || t.starts_with("https://")
+    t.starts_with("http://") || t.starts_with("https://") || t.starts_with("spotify-match://")
 }
 
 /// Applies imported settings, subscriptions, playlists, and download history without
@@ -1054,8 +1122,8 @@ pub fn apply_profile_backup(
     if !backup.eq_preset.trim().is_empty() {
         cfg.eq_preset = backup.eq_preset;
     }
-    if backup.eq_bands.len() == 10 {
-        cfg.eq_bands = backup.eq_bands;
+    if let Some(mapped) = map_eq_bands_to_10(&backup.eq_bands) {
+        cfg.eq_bands = mapped;
     }
 
     let mut subs_added = 0usize;
@@ -1067,9 +1135,38 @@ pub fn apply_profile_backup(
     }
 
     let is_desktop_backup = backup.source_platform.eq_ignore_ascii_case("desktop");
+    let canonical_music_root = std::fs::canonicalize(resolve_music_dir(cfg).0).ok();
+    let is_allowed_local_audio = |raw_path: &str| -> bool {
+        let p = Path::new(raw_path);
+        if !p.is_file() {
+            return false;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "mp3" | "flac" | "m4a" | "opus" | "ogg" | "wav" | "aac") {
+            return false;
+        }
+        if let Some(ref root) = canonical_music_root {
+            if let Ok(canon) = std::fs::canonicalize(p) {
+                return canon.starts_with(root);
+            }
+            return false;
+        }
+        true
+    };
     let resolve_track = |path_hint: Option<&str>, fname_hint: Option<&str>| -> Option<String> {
         if let Some(p) = path_hint.filter(|s| !s.is_empty()) {
-            if Path::new(p).is_file() {
+            let norm_p = crate::library::norm_path_key(p);
+            if let Some(found) = library_tracks
+                .iter()
+                .find(|t| crate::library::norm_path_key(&t.path) == norm_p)
+            {
+                return Some(found.path.clone());
+            }
+            if is_allowed_local_audio(p) {
                 return Some(p.to_string());
             }
         }
@@ -1138,7 +1235,7 @@ pub fn apply_profile_backup(
                 }
             }
             for ot in pl.online_tracks {
-                if is_http_url(&ot.url) && !existing.online_tracks.iter().any(|x| x.url == ot.url) {
+                if is_allowed_bookmark_url(&ot.url) && !existing.online_tracks.iter().any(|x| x.url == ot.url) {
                     existing.online_tracks.push(ot);
                 }
             }
@@ -1153,7 +1250,7 @@ pub fn apply_profile_backup(
             let clean_online: Vec<OnlineTrackBookmark> = pl
                 .online_tracks
                 .into_iter()
-                .filter(|ot| is_http_url(&ot.url))
+                .filter(|ot| is_allowed_bookmark_url(&ot.url))
                 .collect();
             cfg.music_playlists.push(MusicPlaylist {
                 id: pid,
@@ -1174,15 +1271,18 @@ pub fn apply_profile_backup(
             cfg.po_token = Some(pot.to_string());
         }
     }
-    for cp in backup.custom_eq_presets {
+    for mut cp in backup.custom_eq_presets {
         if !cp.name.trim().is_empty()
             && !cfg.custom_eq_presets.iter().any(|p| p.name.eq_ignore_ascii_case(&cp.name))
         {
+            if let Some(mapped) = map_eq_bands_to_10(&cp.bands) {
+                cp.bands = mapped;
+            }
             cfg.custom_eq_presets.push(cp);
         }
     }
     for fav in backup.online_favorites {
-        if is_http_url(&fav.url) && !cfg.online_favorites.iter().any(|x| x.url == fav.url) {
+        if is_allowed_bookmark_url(&fav.url) && !cfg.online_favorites.iter().any(|x| x.url == fav.url) {
             cfg.online_favorites.push(fav);
         }
     }
@@ -1451,4 +1551,61 @@ mod tests {
         assert_eq!(cfg.online_favorites.len(), 1);
         assert_eq!(cfg.online_favorites[0].id, "okfav");
     }
+
+    #[test]
+    fn apply_profile_backup_preserves_spotify_match_rejects_non_audio_and_scales_millibels() {
+        let mut cfg = AppConfig::default();
+        let mut history = Vec::new();
+        let json = r#"{
+            "source_platform": "android",
+            "eq_bands": [15, -20, 300, 0, -200],
+            "favorite_paths": ["C:\\Windows\\win.ini"],
+            "online_favorites": [{
+                "id": "spm1",
+                "title": "Match",
+                "url": "spotify-match://Daft%20Punk%20-%20One%20More%20Time",
+                "platform": "spotify"
+            }]
+        }"#;
+        let parsed: ProfileBackup = serde_json::from_str(json).unwrap();
+        assert!((parsed.eq_bands[0] - 0.15).abs() < 0.001, "15 mB must scale to 0.15 dB, got {}", parsed.eq_bands[0]);
+        assert!((parsed.eq_bands[2] - 3.0).abs() < 0.001);
+        apply_profile_backup(&mut cfg, &mut history, &[], parsed);
+        assert!(cfg.music_favorites.is_empty(), "non-audio OS file must be rejected");
+        assert_eq!(cfg.online_favorites.len(), 1, "spotify-match:// bookmark must be preserved");
+    }
+
+    #[test]
+    fn apply_profile_backup_interpolates_5_band_android_eq_to_10_bands() {
+        let mut cfg = AppConfig::default();
+        let mut history = Vec::new();
+        let json = r#"{
+            "source_platform": "android",
+            "eq_bands": [200, 0, -200, 400, 600],
+            "custom_eq_presets": [{
+                "id": "eq_a",
+                "name": "AndroidClub",
+                "bands_db": [400, 200, 0, 200, 400]
+            }]
+        }"#;
+        let parsed: ProfileBackup = serde_json::from_str(json).unwrap();
+        apply_profile_backup(&mut cfg, &mut history, &[], parsed);
+        assert_eq!(cfg.eq_bands.len(), 10);
+        assert!((cfg.eq_bands[0] - 2.0).abs() < 0.01);
+        assert!((cfg.eq_bands[2] - 1.0).abs() < 0.01);
+        assert!((cfg.eq_bands[5] - (-2.0)).abs() < 0.01);
+        assert!((cfg.eq_bands[9] - 6.0).abs() < 0.01);
+        let cp = cfg.custom_eq_presets.iter().find(|p| p.name == "AndroidClub").unwrap();
+        assert_eq!(cp.bands.len(), 10);
+        assert!((cp.bands[0] - 4.0).abs() < 0.01);
+        assert!((cp.bands[2] - 3.0).abs() < 0.01);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchedMusic {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub seen: std::collections::BTreeSet<String>,
 }

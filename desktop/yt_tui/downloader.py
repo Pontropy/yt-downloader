@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 import uuid
 
 from yt_tui.presets import (
@@ -580,6 +582,29 @@ def parse_playlist_json(raw_json: str) -> tuple[str, list[PlaylistEntry]] | None
     return playlist_title, entries
 
 
+def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """Terminate a subprocess and its child processes cleanly across platforms."""
+    if proc.returncode is not None:
+        return
+    if sys.platform == "win32" and proc.pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+                **_win_no_window_kwargs(),
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        pass
+
+
 async def _run_ytdlp_json(
     cmd: list[str], timeout: float
 ) -> tuple[str | None, str | None]:
@@ -595,16 +620,24 @@ async def _run_ytdlp_json(
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         if proc is not None and proc.returncode is None:
-            proc.kill()
+            _terminate_process_tree(proc)
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
             await proc.wait()
         return None, "Таймаут получения данных"
     except asyncio.CancelledError:
         if proc is not None and proc.returncode is None:
-            proc.terminate()
+            _terminate_process_tree(proc)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=1.5)
             except asyncio.TimeoutError:
-                proc.kill()
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
                 await proc.wait()
         raise
     except OSError as exc:
@@ -988,15 +1021,12 @@ class VideoDownloader:
         return self._process is not None and self._process.returncode is None
 
     async def cancel(self) -> None:
-        """Terminate an active yt-dlp process cleanly if running."""
+        """Terminate an active yt-dlp process tree cleanly if running."""
         self._cancel_requested = True
         proc = self._process
         if proc is None or proc.returncode is not None:
             return
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            return
+        _terminate_process_tree(proc)
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except asyncio.TimeoutError:

@@ -167,12 +167,60 @@ class MainActivity : ComponentActivity() {
     private var pickedCoverResult by mutableStateOf<Pair<String, String>?>(null)
     private var pendingExportM3uPlaylistId: String? = null
     private var pendingUnknownSourcesInstall: Pair<File, com.pontropy.ytplayer.data.ReleaseUpdateInfo>? = null
+    private var isPreparingApkInstall = false
+
+    private fun savePendingUnknownSourcesInstall(
+        apkFile: File,
+        release: com.pontropy.ytplayer.data.ReleaseUpdateInfo,
+    ) {
+        getSharedPreferences("pending_apk_install", MODE_PRIVATE)
+            .edit()
+            .putString("apk_path", apkFile.absolutePath)
+            .putLong("apk_size", release.apkSizeBytes)
+            .putString("apk_sha256", release.apkSha256)
+            .putString("tag_name", release.tagName)
+            .putString("release_name", release.releaseName)
+            .putString("apk_url", release.apkUrl)
+            .putString("apk_name", release.apkName)
+            .apply()
+    }
+
+    private fun consumePersistedUnknownSourcesInstall(): Pair<File, com.pontropy.ytplayer.data.ReleaseUpdateInfo>? {
+        val prefs = getSharedPreferences("pending_apk_install", MODE_PRIVATE)
+        val path = prefs.getString("apk_path", null)?.takeIf { it.isNotBlank() } ?: return null
+        val size = prefs.getLong("apk_size", 0L)
+        val sha = prefs.getString("apk_sha256", null)
+        val tag = prefs.getString("tag_name", "") ?: ""
+        val relName = prefs.getString("release_name", tag) ?: tag
+        val apkUrl = prefs.getString("apk_url", null)
+        val apkName = prefs.getString("apk_name", null)
+        prefs.edit().clear().apply()
+        val f = File(path)
+        if (!f.isFile) return null
+        val rel = com.pontropy.ytplayer.data.ReleaseUpdateInfo(
+            tagName = tag,
+            releaseName = relName,
+            notes = "",
+            htmlUrl = "",
+            apkUrl = apkUrl,
+            apkName = apkName,
+            apkSizeBytes = size,
+            isNewerThanCurrent = true,
+            apkSha256 = sha,
+        )
+        return f to rel
+    }
+
+    private fun clearPersistedUnknownSourcesInstall() {
+        getSharedPreferences("pending_apk_install", MODE_PRIVATE).edit().clear().apply()
+    }
 
     private val unknownSourcesLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        val pending = pendingUnknownSourcesInstall
+        val pending = pendingUnknownSourcesInstall ?: consumePersistedUnknownSourcesInstall()
         pendingUnknownSourcesInstall = null
+        clearPersistedUnknownSourcesInstall()
         if (pending != null &&
             (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())
         ) {
@@ -204,7 +252,11 @@ class MainActivity : ComponentActivity() {
                     "webp" in mime -> "webp"
                     else -> "jpg"
                 }
-                val dest = File(cacheDir, "picked_cover_${System.currentTimeMillis()}.$ext")
+                val now = System.currentTimeMillis()
+                cacheDir.listFiles { f ->
+                    f.isFile && f.name.startsWith("picked_cover_") && (now - f.lastModified() > 10 * 60_000L)
+                }?.forEach { it.delete() }
+                val dest = File(cacheDir, "picked_cover_${now}.$ext")
                 val ok = runCatching {
                     contentResolver.openInputStream(uri)?.use { input ->
                         dest.outputStream().use { out -> input.copyTo(out) }
@@ -449,15 +501,21 @@ class MainActivity : ComponentActivity() {
             val isCheckingSubscriptions by app.downloadController.isCheckingSubscriptions.collectAsStateWithLifecycle()
             val progressState by app.downloadController.progress.collectAsStateWithLifecycle()
             val queue by app.downloadController.queue.collectAsStateWithLifecycle()
-            val libraryEntries by app.libraryRepository.entries.collectAsStateWithLifecycle()
+            val allLibraryEntries by app.libraryRepository.entries.collectAsStateWithLifecycle()
+            val libraryEntries = remember(allLibraryEntries) {
+                val existing = allLibraryEntries.map { it.id }.toSet()
+                allLibraryEntries.filter { it.mergedInto !in existing }
+            }
             val userPlaylists by app.libraryRepository.playlists.collectAsStateWithLifecycle()
             val historyEntries by app.historyRepository.entries.collectAsStateWithLifecycle()
             val enqueueNotice by app.downloadController.enqueueNotice.collectAsStateWithLifecycle()
             val retryingExportIds by app.downloadController.retryingExportIds.collectAsStateWithLifecycle()
+            val retryingLyricsIds by app.downloadController.retryingLyricsIds.collectAsStateWithLifecycle()
             val playerState by app.playerController.state.collectAsStateWithLifecycle()
             val playerInstance by app.playerController.playerInstance.collectAsStateWithLifecycle()
             val updateState by app.updateState.collectAsStateWithLifecycle()
             val pendingUpdateInstall by app.pendingUpdateInstall.collectAsStateWithLifecycle()
+            val reorgState by app.reorgState.collectAsStateWithLifecycle()
 
             var currentTab by rememberSaveable { mutableStateOf(AppTab.DOWNLOAD) }
             var urlInput by rememberSaveable { mutableStateOf("") }
@@ -954,6 +1012,7 @@ class MainActivity : ComponentActivity() {
                                                     app.downloadController.retryLyricsImport(id)
                                                 },
                                                 retryingExportIds = retryingExportIds,
+                                                retryingLyricsIds = retryingLyricsIds,
                                                 onClearQueue = { section ->
                                                     app.downloadController.clearFinished(section)
                                                 },
@@ -1011,7 +1070,8 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onDownloadAllCollection = { tracks ->
                                                     val preset = settings.defaultMusicPreset
-                                                    val useAudioSponsorBlock = "music_offtopic" in settings.sponsorBlockCategories
+                                                    val useAudioSponsorBlock = settings.sponsorBlockEnabled &&
+                                                        "music_offtopic" in settings.sponsorBlockCategories
                                                     val specs = tracks.map { entry ->
                                                         PendingDownloadSpec(
                                                             url = entry.url,
@@ -1043,10 +1103,15 @@ class MainActivity : ComponentActivity() {
                                                         val res = app.downloadController.checkSubscriptionsNow()
                                                         val msg = res.fold(
                                                             onSuccess = { sum ->
-                                                                if (sum.newVideosCount > 0) {
-                                                                    "Найдено новых видео: ${sum.newVideosCount} (${sum.channelNames.joinToString()})"
-                                                                } else {
-                                                                    "Проверено каналов: ${sum.checkedChannels}. Новых видео пока нет"
+                                                                when {
+                                                                    sum.checkedChannels == 0 && sum.failedChannels > 0 ->
+                                                                        "Не удалось проверить подписки (ошибок: ${sum.failedChannels}) — проверьте сеть"
+                                                                    sum.newVideosCount > 0 ->
+                                                                        "Найдено новых видео: ${sum.newVideosCount} (${sum.channelNames.joinToString()})"
+                                                                    sum.failedChannels > 0 ->
+                                                                        "Проверено каналов: ${sum.checkedChannels} (ошибок: ${sum.failedChannels}). Новых видео пока нет"
+                                                                    else ->
+                                                                        "Проверено каналов: ${sum.checkedChannels}. Новых видео пока нет"
                                                                 }
                                                             },
                                                             onFailure = { err ->
@@ -1264,7 +1329,10 @@ class MainActivity : ComponentActivity() {
                                                     scope.launch { app.libraryRepository.createPlaylist(name) }
                                                 },
                                                 onDeletePlaylist = { plId ->
-                                                    scope.launch { app.libraryRepository.deletePlaylist(plId) }
+                                                    scope.launch {
+                                                        app.libraryRepository.deletePlaylist(plId)
+                                                        app.settingsRepository.removePlaylistFromBookmarks(plId)
+                                                    }
                                                 },
                                                 onRenamePlaylist = { plId, name ->
                                                     scope.launch { app.libraryRepository.renamePlaylist(plId, name) }
@@ -1293,6 +1361,7 @@ class MainActivity : ComponentActivity() {
                                                 onOpenLanSync = { isLanSyncDialogOpen = true },
                                                 onlineBookmarks = settings.onlineBookmarks,
                                                 playStats = settings.playStats,
+                                                listeningDays = settings.listeningDays,
                                                 onPlayOnlineBookmark = { bm ->
                                                     val sr = SearchResultEntry(
                                                         id = bm.id,
@@ -1433,15 +1502,9 @@ class MainActivity : ComponentActivity() {
                                                     scope.launch { app.settingsRepository.setSmartMusicFolders(enabled) }
                                                 },
                                                 onReorganizeMusicLibrary = {
-                                                    app.appScope.async {
-                                                        runCatching {
-                                                            app.libraryRepository.reorganizeMusicLibraryDetailed { movedMap ->
-                                                                app.historyRepository.updateMovedPaths(movedMap)
-                                                                app.playerController.updateMovedPaths(movedMap)
-                                                            }
-                                                        }
-                                                    }.await()
+                                                    app.startReorganizeMusicLibrary()
                                                 },
+                                                reorgState = reorgState,
                                                 onClipboardPromptToggle = { enabled ->
                                                     scope.launch { app.settingsRepository.setClipboardQuickPrompt(enabled) }
                                                 },
@@ -1837,6 +1900,7 @@ class MainActivity : ComponentActivity() {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             pendingUnknownSourcesInstall = apkFile to release
+            savePendingUnknownSourcesInstall(apkFile, release)
             pendingSnackbarMessage = System.currentTimeMillis() to "Разрешите установку из этого источника в настройках"
             runCatching {
                 unknownSourcesLauncher.launch(
@@ -1848,18 +1912,33 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        runCatching {
-            startActivity(
-                app.appUpdateManager.createInstallIntent(
-                    apkFile = apkFile,
-                    expectedSize = release.apkSizeBytes,
-                    expectedSha256 = release.apkSha256,
-                ),
-            )
-        }.onFailure { err ->
-            val msg = "Не удалось открыть установщик: ${err.message ?: err.javaClass.simpleName}"
-            app.clearFailedReadyUpdate(msg)
-            pendingSnackbarMessage = System.currentTimeMillis() to msg
+        if (isPreparingApkInstall) return
+        isPreparingApkInstall = true
+        lifecycleScope.launch {
+            try {
+                val intentRes = withContext(Dispatchers.IO) {
+                    runCatching {
+                        app.appUpdateManager.createInstallIntent(
+                            apkFile = apkFile,
+                            expectedSize = release.apkSizeBytes,
+                            expectedSha256 = release.apkSha256,
+                        )
+                    }
+                }
+                intentRes.onSuccess { intent ->
+                    runCatching { startActivity(intent) }.onFailure { err ->
+                        val msg = "Не удалось открыть установщик: ${err.message ?: err.javaClass.simpleName}"
+                        app.clearFailedReadyUpdate(msg)
+                        pendingSnackbarMessage = System.currentTimeMillis() to msg
+                    }
+                }.onFailure { err ->
+                    val msg = "Не удалось открыть установщик: ${err.message ?: err.javaClass.simpleName}"
+                    app.clearFailedReadyUpdate(msg)
+                    pendingSnackbarMessage = System.currentTimeMillis() to msg
+                }
+            } finally {
+                isPreparingApkInstall = false
+            }
         }
     }
 

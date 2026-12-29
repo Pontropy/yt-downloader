@@ -23,8 +23,8 @@ android {
     applicationId = "com.pontropy.ytplayer"
     minSdk = 26
     targetSdk = 36
-    versionCode = 16
-    versionName = "0.7.6"
+    versionCode = 17
+    versionName = "0.8.0"
     buildConfigField("String", "GITHUB_REPO", "\"Pontropy/yt-downloader\"")
   }
 
@@ -47,8 +47,16 @@ android {
     }
   }
 
+  if (providers.gradleProperty("standalonePreview").isPresent) {
+    sourceSets.getByName("debug").res.srcDir("src/preview/res")
+  }
+
   buildTypes {
     debug {
+      if (providers.gradleProperty("standalonePreview").isPresent) {
+        applicationIdSuffix = ".preview"
+        versionNameSuffix = "-preview"
+      }
       buildConfigField("boolean", "IS_DEMO", "false")
     }
     release {

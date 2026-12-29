@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,6 +17,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,11 +40,13 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 private class EngineProcessException(cause: Throwable) : Exception(cause.message, cause)
 
+@kotlinx.serialization.Serializable
 enum class QueueItemStatus {
     PENDING,
     DOWNLOADING,
@@ -51,6 +56,7 @@ enum class QueueItemStatus {
     CANCELLED,
 }
 
+@kotlinx.serialization.Serializable
 data class QueueItem(
     val id: String,
     val url: String,
@@ -126,6 +132,8 @@ data class VideoPreview(
     val videoFormatNotes: Map<QualityPreset, String> = emptyMap(),
     val musicFormatNotes: Map<QualityPreset, String> = emptyMap(),
     val formatsProbed: Boolean = false,
+    val estimatedMb: Map<QualityPreset, Int> = emptyMap(),
+    val sourceKbps: Int = 0,
 )
 
 sealed interface PreviewState {
@@ -285,6 +293,7 @@ object MetadataJsonParser {
         var hasFlac = false
         val tracksByCode = linkedMapOf<String, AudioTrackOption>()
         // preset -> (height, fps, width, note)
+        val rates = mutableMapOf<QualityPreset, Float>()
         val bestVideoBucket = mutableMapOf<QualityPreset, Triple<Int, Int, String>>()
 
         val formats = runCatching { root["formats"]?.jsonArray }.getOrNull()
@@ -338,6 +347,21 @@ object MetadataJsonParser {
                 val prevMax = maxH
                 if (h != null && h > 0) {
                     hasAnyVideo = true
+                    val rate = fmt["tbr"]?.jsonPrimitive?.floatOrNull ?: 0f
+                    val bitrate = rate + if (fmt.str("acodec") == "none") 160f else 0f
+                    fun rememberRate(p: QualityPreset) {
+                        if (rate > 0) rates[p] = bitrate
+                    }
+                    if (prevMax == null || h > prevMax || h == prevMax && fpsR >= maxFpsAtMaxH) rememberRate(QualityPreset.VIDEO_MAX)
+                    QualityPreset.codecModes.forEach { (p, mode) ->
+                        if (vcodec.startsWith(mode.first) && (if (mode.second == 30) fpsR in 1..30 else fpsR in 48..60)) {
+                            val old = bestVideoBucket[p]
+                            if (old == null || h > old.first || h == old.first && fpsR > old.second) {
+                                bestVideoBucket[p] = Triple(h, fpsR, "$h" + "p")
+                                rememberRate(p)
+                            }
+                        }
+                    }
                     if (prevMax == null || h > prevMax) {
                         maxH = h
                         maxFpsAtMaxH = fpsR
@@ -357,6 +381,7 @@ object MetadataJsonParser {
                         val prev = bestVideoBucket[targetBucket]
                         if (prev == null || h > prev.first || (h == prev.first && fpsR > prev.second)) {
                             val noteStr = if (fpsR > 0) "${h}p ${fpsR}fps" else "${h}p"
+                            rememberRate(targetBucket)
                             bestVideoBucket[targetBucket] = Triple(h, fpsR, noteStr)
                         }
                     }
@@ -412,6 +437,10 @@ object MetadataJsonParser {
                         videoNotes[preset] = bestVideoBucket[preset]?.third ?: fallbackNote
                     }
                 }
+                for (p in QualityPreset.codecModes.keys) bestVideoBucket[p]?.let {
+                    availVideo += p
+                    videoNotes[p] = it.third
+                }
                 availVideo += QualityPreset.VIDEO_MAX
                 videoNotes[QualityPreset.VIDEO_MAX] = if (maxFpsAtMaxH > 0) {
                     "${h}p ${maxFpsAtMaxH}fps"
@@ -422,6 +451,12 @@ object MetadataJsonParser {
             if (hasAnyAudio) {
                 val srcKbps = if (bestAbr > 0f) "${bestAbr.toInt()}k" else "лучш."
                 availMusic += QualityPreset.musicEntries
+                musicNotes[QualityPreset.AUDIO_SOURCE] = srcKbps
+                rates[QualityPreset.AUDIO_SOURCE] = bestAbr
+                rates[QualityPreset.AUDIO_MP3] = 245f
+                rates[QualityPreset.AUDIO_FLAC] = 900f
+                rates[QualityPreset.AUDIO_M4A] = aacAbr.takeIf { it > 0 } ?: 192f
+                rates[QualityPreset.AUDIO_OPUS] = opusAbr.takeIf { it > 0 } ?: 160f
                 musicNotes[QualityPreset.AUDIO_MP3] = "~V0 ($srcKbps)"
                 musicNotes[QualityPreset.AUDIO_FLAC] = if (hasFlac) "натив" else "из $srcKbps"
                 musicNotes[QualityPreset.AUDIO_M4A] = if (aacAbr > 0f) "AAC ${aacAbr.toInt()}k" else "AAC"
@@ -432,6 +467,13 @@ object MetadataJsonParser {
             availMusic += QualityPreset.musicEntries
         }
 
+        val estimatedMb = mutableMapOf<QualityPreset, Int>()
+        rates.forEach { (p, kbps) ->
+            if (duration > 0 && kbps > 0 && kbps.isFinite()) {
+                val size = (duration.toDouble() * kbps / 8000).roundToInt().coerceAtLeast(1)
+                estimatedMb[p] = size
+            }
+        }
         return VideoPreview(
             url = url,
             title = title,
@@ -449,6 +491,8 @@ object MetadataJsonParser {
             videoFormatNotes = videoNotes,
             musicFormatNotes = musicNotes,
             formatsProbed = formatsProbed,
+            estimatedMb = estimatedMb,
+            sourceKbps = bestAbr.toInt(),
         )
     }
 
@@ -1648,7 +1692,18 @@ class DownloadController(
         get() = storageDirOverride?.let { File(it, "cache").apply { mkdirs() } }
             ?: requireNotNull(context).cacheDir
 
-    private val _queue = MutableStateFlow<List<QueueItem>>(emptyList())
+    private val recovery = (storageDirOverride ?: context?.noBackupFilesDir)?.let(::QueueRecovery)
+    private val _queue = MutableStateFlow(recovery?.load().orEmpty())
+    init {
+        recovery?.let { disk ->
+            appScope.launch(Dispatchers.IO) {
+                _queue.map { disk.snapshot(it) }.distinctUntilChanged().collect { rows ->
+                    runCatching { disk.store(rows) }
+                        .onFailure { android.util.Log.w("YTQueue", "Queue checkpoint failed") }
+                }
+            }
+        }
+    }
     val queue: StateFlow<List<QueueItem>> = _queue.asStateFlow()
 
     private val _enqueueNotice = MutableStateFlow<Pair<Long, String>?>(null)
@@ -1656,6 +1711,8 @@ class DownloadController(
 
     private val _retryingExportIds = MutableStateFlow<Set<String>>(emptySet())
     val retryingExportIds: StateFlow<Set<String>> = _retryingExportIds.asStateFlow()
+    private val _retryingLyricsIds = MutableStateFlow<Set<String>>(emptySet())
+    val retryingLyricsIds: StateFlow<Set<String>> = _retryingLyricsIds.asStateFlow()
 
     fun clearEnqueueNotice() {
         _enqueueNotice.value = null
@@ -1712,8 +1769,14 @@ class DownloadController(
     private var streamResolveJob: Job? = null
     private var dispatcherJob: Job? = null
     private val queueLock = Any()
+    private val queueWakeSignal = Channel<Unit>(Channel.CONFLATED)
     private val activeProcessIds = ConcurrentHashMap.newKeySet<String>()
+    private val activeStagingDirs = ConcurrentHashMap<String, File>()
     private val activeSubJobs = ConcurrentHashMap<String, Job>()
+
+    private fun activeStagingSet(): Set<File> =
+        activeStagingDirs.values.map { runCatching { it.canonicalFile }.getOrDefault(it.absoluteFile) }.toSet()
+    private val activeAttemptTokens = ConcurrentHashMap<String, String>()
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
     private val cachedChannelProfiles = ConcurrentHashMap<String, ChannelProfile>()
     private val cachedMusicArtists = ConcurrentHashMap<String, MusicArtistProfile>()
@@ -1874,7 +1937,39 @@ class DownloadController(
                         } else emptyList(),
                     )
             }
-            _musicSourceProbeState.value = probed
+            val options = probed.candidates
+            val top = options.maxOfOrNull { it.matchScore } ?: 0
+            val shortlist = options.filter {
+                it.matchScore >= maxOf(65,top-8) && SmartLists.canWatch(it.entry.url) &&
+                    (anchor.durationSeconds<=0 || it.entry.durationSeconds<=0 ||
+                        kotlin.math.abs(anchor.durationSeconds-it.entry.durationSeconds)<=10)
+            }.distinctBy { it.platform }.take(2)
+            val measured = if (shortlist.size < 2) emptyMap() else coroutineScope {
+                shortlist.map { candidate ->
+                    async(Dispatchers.IO) {
+                        val url = candidate.entry.url
+                        val kbps = withTimeoutOrNull(9000L) {
+                            runCancellableCatching {
+                                val req = YoutubeDLRequest(url).apply {
+                                    addOption("--dump-single-json")
+                                    addOption("--skip-download")
+                                    addOption("--no-playlist")
+                                    addOption("--socket-timeout","5")
+                                    addOption("--retries","0")
+                                    addOption("--extractor-retries","0")
+                                    addOption("--no-warnings")
+                                    applyCookiesIfPresent(this)
+                                }
+                                val json = executeCancellable(req,"match_" + UUID.randomUUID()).out
+                                val meta = MetadataJsonParser.parseSingleVideo(json,url)
+                                meta?.takeIf { it.formatsProbed && it.availableMusicPresets.isNotEmpty() }?.sourceKbps
+                            }
+                        }
+                        url to kbps
+                    }
+                }.mapNotNull { val (url,rate)=it.await(); rate?.let { url to it } }.toMap()
+            }
+            _musicSourceProbeState.value = probed.copy(candidates=MusicDiscoveryClient.prioritizeMeasured(options,measured))
         }
     }
 
@@ -2726,12 +2821,8 @@ class DownloadController(
         }
     }
 
-    fun loadPlaylistEntries(url: String, ensureReady: suspend () -> Boolean) {
-        val cleaned = UrlValidator.normalizeSpotifyUriToUrl(url)
-        playlistJob?.cancel()
-        playlistJob = appScope.launch {
-            _playlistState.value = PlaylistLoadState.Loading(cleaned)
-            val result = withContext(Dispatchers.IO) {
+    internal suspend fun inspectPlaylist(cleaned: String, ensureReady: suspend () -> Boolean): Pair<String, List<PlaylistTrackEntry>> =
+        withContext(Dispatchers.IO) {
                 runCatching {
                     val resolvedSp = if (UrlValidator.isSpotifyUrl(cleaned)) {
                         SpotifyApiClient.resolveShortSpotifyUrl(cleaned)
@@ -2766,8 +2857,15 @@ class DownloadController(
                     val resp = executeCancellable(req, "pl_${UUID.randomUUID()}")
                     MetadataJsonParser.parsePlaylist(resp.out)
                         ?: throw IllegalStateException("Плейлист пуст или не распознан")
-                }
-            }
+                }.getOrThrow()
+        }
+
+    fun loadPlaylistEntries(url: String, ensureReady: suspend () -> Boolean) {
+        val cleaned = UrlValidator.normalizeSpotifyUriToUrl(url)
+        playlistJob?.cancel()
+        playlistJob = appScope.launch {
+            _playlistState.value = PlaylistLoadState.Loading(cleaned)
+            val result = runCatching { inspectPlaylist(cleaned, ensureReady) }
             result.onSuccess { (title, entries) ->
                 _playlistState.value = PlaylistLoadState.Loaded(title, entries)
             }.onFailure { err ->
@@ -2884,6 +2982,7 @@ class DownloadController(
         }
 
         synchronized(queueLock) {
+            queueWakeSignal.trySend(Unit)
             if (dispatcherJob?.isActive != true) {
                 _isDispatcherActive.value = true
                 dispatcherJob = appScope.launch {
@@ -2934,6 +3033,11 @@ class DownloadController(
         synchronized(queueLock) {
             _queue.update { list ->
                 retriedItem = null
+                val requested = list.firstOrNull { it.id==itemId } ?: return@update list
+                if (list.any { q -> q.id!=itemId && q.status in listOf(QueueItemStatus.PENDING, QueueItemStatus.DOWNLOADING) &&
+                        q.section==requested.section && q.url==requested.url && q.quality==requested.quality && q.audioCode==requested.audioCode }) {
+                    return@update list
+                }
                 list.map { item ->
                     if (item.id == itemId && item.status in setOf(QueueItemStatus.ERROR, QueueItemStatus.CANCELLED)) {
                         val nextItem = item.copy(
@@ -2951,6 +3055,8 @@ class DownloadController(
             }
             if (retriedItem != null) {
                 cancelledIds.remove(itemId)
+                // Invalidate any dying previous attempt so it cannot overwrite this retried item with ERROR/DONE.
+                activeAttemptTokens.remove(itemId)
                 if (!_progress.value.isActive) {
                     batchFloorPercent = 0f
                     batchItemIds = setOf(itemId)
@@ -2965,6 +3071,7 @@ class DownloadController(
             context?.let { DownloadForegroundService.ensureStarted(it) }
         }
         synchronized(queueLock) {
+            queueWakeSignal.trySend(Unit)
             if (dispatcherJob?.isActive != true) {
                 _isDispatcherActive.value = true
                 dispatcherJob = appScope.launch {
@@ -3118,37 +3225,49 @@ class DownloadController(
     }
 
     suspend fun retryLyricsImportSuspend(itemId: String): Result<String> {
-        val item = _queue.value.firstOrNull { it.id == itemId }
-            ?: return Result.failure(IllegalStateException("Задача не найдена"))
-        val lrcSrc = item.pendingLyricsPath
-            ?: return Result.failure(IllegalStateException("Нет сохранённого текста для повтора"))
-        val targetEntryId = item.savedEntryIds.firstOrNull()
-            ?: return Result.failure(IllegalStateException("Трек не найден в медиатеке"))
-        val res = libraryRepository.retryImportLyrics(targetEntryId, lrcSrc)
-        res.onSuccess {
-            _queue.update { list ->
-                list.map { q ->
-                    if (q.id == itemId) {
-                        q.copy(warningMessage = null, pendingLyricsPath = null)
-                    } else {
-                        q
+        var addedGuard = false
+        _retryingLyricsIds.update { cur ->
+            if (itemId in cur) cur else { addedGuard = true; cur + itemId }
+        }
+        if (!addedGuard) {
+            return Result.failure(IllegalStateException("Импорт текста уже выполняется"))
+        }
+        try {
+            val item = _queue.value.firstOrNull { it.id == itemId }
+                ?: return Result.failure(IllegalStateException("Задача не найдена"))
+            val lrcSrc = item.pendingLyricsPath
+                ?: return Result.failure(IllegalStateException("Нет сохранённого текста для повтора"))
+            val targetEntryId = item.savedEntryIds.firstOrNull()
+                ?: return Result.failure(IllegalStateException("Трек не найден в медиатеке"))
+            val res = libraryRepository.retryImportLyrics(targetEntryId, lrcSrc)
+            res.onSuccess {
+                _queue.update { list ->
+                    list.map { q ->
+                        if (q.id == itemId) {
+                            q.copy(warningMessage = null, pendingLyricsPath = null)
+                        } else {
+                            q
+                        }
                     }
                 }
-            }
-            appendLog("Текст песни сохранён для ${item.displayTitle}")
-        }.onFailure { err ->
-            val msg = "Текст песни не сохранён: ${err.message ?: err.javaClass.simpleName}"
-            _queue.update { list ->
-                list.map { q ->
-                    if (q.id == itemId) q.copy(warningMessage = msg) else q
+                appendLog("Текст песни сохранён для ${item.displayTitle}")
+            }.onFailure { err ->
+                val msg = "Текст песни не сохранён: ${err.message ?: err.javaClass.simpleName}"
+                _queue.update { list ->
+                    list.map { q ->
+                        if (q.id == itemId && q.pendingLyricsPath != null) q.copy(warningMessage = msg) else q
+                    }
                 }
+                appendLog("⚠ $msg")
             }
-            appendLog("⚠ $msg")
+            return res
+        } finally {
+            _retryingLyricsIds.update { it - itemId }
         }
-        return res
     }
 
     fun retryLyricsImport(itemId: String) {
+        if (itemId in _retryingLyricsIds.value) return
         appScope.launch {
             val res = retryLyricsImportSuspend(itemId)
             val note = res.fold(
@@ -3159,25 +3278,47 @@ class DownloadController(
         }
     }
 
-    fun removeItem(itemId: String) {
-        synchronized(queueLock) {
-            _queue.update { list ->
-                list.filterNot { it.id == itemId && it.status != QueueItemStatus.DOWNLOADING }
+    private fun cleanupPendingLyricsFile(path: String?) {
+        if (path.isNullOrBlank()) return
+        runCatching {
+            val f = File(path)
+            if (f.isFile && f.parentFile?.name == "pending_lyrics") {
+                f.delete()
             }
         }
     }
 
+    fun removeItem(itemId: String) {
+        val removedPaths = mutableListOf<String?>()
+        synchronized(queueLock) {
+            _queue.update { list ->
+                list.filterNot {
+                    val drop = it.id == itemId && it.status != QueueItemStatus.DOWNLOADING
+                    if (drop) removedPaths.add(it.pendingLyricsPath)
+                    drop
+                }
+            }
+        }
+        removedPaths.forEach(::cleanupPendingLyricsFile)
+        if (removedPaths.isNotEmpty()) DownloadParts.clear(cacheDirSafe, itemId, activeStagingSet())
+    }
+
     fun clearFinished(section: AppSection) {
+        val cleared = mutableSetOf<String>()
         val clearableStatuses = setOf(
             QueueItemStatus.DONE,
             QueueItemStatus.EXPORT_FAILED,
             QueueItemStatus.ERROR,
             QueueItemStatus.CANCELLED,
         )
+        val removedPaths = mutableListOf<String?>()
         synchronized(queueLock) {
             _queue.update { list ->
                 val updated = list.filterNot {
-                    it.section == section && it.status in clearableStatuses
+                    val drop = it.section == section && it.status in clearableStatuses
+                    if (drop) cleared.add(it.id)
+                    if (drop) removedPaths.add(it.pendingLyricsPath)
+                    drop
                 }
                 val remainingIds = updated.map { it.id }.toSet()
                 batchItemIds = batchItemIds.intersect(remainingIds)
@@ -3187,6 +3328,8 @@ class DownloadController(
                 updated
             }
         }
+        removedPaths.forEach(::cleanupPendingLyricsFile)
+        cleared.forEach { DownloadParts.clear(cacheDirSafe, it, activeStagingSet()) }
     }
 
     suspend fun clearHistory(section: AppSection) {
@@ -3196,10 +3339,12 @@ class DownloadController(
     fun cancelAllActive() {
         val activeSnapshot: List<String>
         val subJobsSnapshot: List<Job>
+        val cancelledPending = mutableSetOf<String>()
         synchronized(queueLock) {
             _queue.update { list ->
                 list.map {
                     if (it.status == QueueItemStatus.PENDING || it.status == QueueItemStatus.DOWNLOADING) {
+                        if (it.status==QueueItemStatus.PENDING) cancelledPending.add(it.id)
                         cancelledIds.add(it.id)
                         it.copy(
                             status = QueueItemStatus.CANCELLED,
@@ -3225,8 +3370,16 @@ class DownloadController(
         }
         subJobsSnapshot.forEach { it.cancel() }
         stopForegroundServiceCallback()
-        if (activeSnapshot.isEmpty()) return
+        if (activeSnapshot.isEmpty() && cancelledPending.isEmpty()) return
         appScope.launch(Dispatchers.IO) {
+            cancelledPending.forEach { id ->
+                val stillCancelled = synchronized(queueLock) {
+                    _queue.value.firstOrNull { it.id == id }?.status == QueueItemStatus.CANCELLED
+                }
+                if (stillCancelled) {
+                    DownloadParts.clear(cacheDirSafe, id, activeStagingSet())
+                }
+            }
             activeSnapshot.forEach { pid ->
                 runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
             }
@@ -3234,69 +3387,11 @@ class DownloadController(
     }
 
     suspend fun updateYtDlp(): Result<String> = withContext(Dispatchers.IO) {
-        val ctx = requireNotNull(context) { "Context is required for updateYtDlp" }
-        val libResult = synchronized(com.pontropy.ytplayer.YTPlayerApplication.engineProcessLock) {
-            runCatching {
-                val status = YoutubeDL.getInstance().updateYoutubeDL(
-                    ctx,
-                    YoutubeDL.UpdateChannel.STABLE,
-                )
-                when (status) {
-                    YoutubeDL.UpdateStatus.DONE -> "yt-dlp успешно обновлён до последней версии"
-                    YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Установлена актуальная версия yt-dlp"
-                    null -> "Обновление завершено"
-                }
-            }
-        }
-        if (libResult.isSuccess) return@withContext libResult
-
-        // Fallback direct download bypassing api.github.com JSON API rate limits
         runCatching {
-            val ytdlpDir = File(File(ctx.noBackupFilesDir, "youtubedl-android"), "yt-dlp")
-            ytdlpDir.mkdirs()
-            val tmp = File(ytdlpDir, "yt-dlp.dl")
-            var conn: java.net.HttpURLConnection? = null
-            try {
-                conn = (java.net.URL("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp")
-                    .openConnection() as java.net.HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = 15_000
-                    readTimeout = 30_000
-                    setRequestProperty("User-Agent", "YT-Downloader-Android")
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    error("HTTP $code")
-                }
-                conn.inputStream.use { input ->
-                    tmp.outputStream().use { out -> input.copyTo(out) }
-                }
-                val headerBytes = ByteArray(32)
-                val headerRead = tmp.inputStream().use { input ->
-                    var off = 0
-                    while (off < headerBytes.size) {
-                        val n = input.read(headerBytes, off, headerBytes.size - off)
-                        if (n <= 0) break
-                        off += n
-                    }
-                    off
-                }
-                val header = String(headerBytes, 0, headerRead, Charsets.ISO_8859_1)
-                if (tmp.length() < 500_000L || !header.startsWith("#!")) {
-                    error("Получен повреждённый файл yt-dlp")
-                }
-                synchronized(com.pontropy.ytplayer.YTPlayerApplication.engineProcessLock) {
-                    val target = File(ytdlpDir, "yt-dlp")
-                    tmp.setExecutable(true, false)
-                    if (!tmp.renameTo(target)) {
-                        error("Не удалось заменить бинарник yt-dlp")
-                    }
-                }
-                "yt-dlp успешно обновлён напрямую с GitHub"
-            } finally {
-                tmp.delete()
-                conn?.disconnect()
+            check(queue.value.none { it.status == QueueItemStatus.DOWNLOADING || it.status == QueueItemStatus.PENDING }) {
+                "Сначала дождитесь завершения загрузок"
             }
+            EngineUpdate.stable(requireNotNull(context))
         }
     }
 
@@ -3328,6 +3423,7 @@ class DownloadController(
 
             while (true) {
                 val fatalLaunchError = AtomicReference<String?>(null)
+                val activeWorkers = AtomicInteger(0)
                 val hasPending = synchronized(queueLock) {
                     _queue.value.any { it.status == QueueItemStatus.PENDING }
                 }
@@ -3337,10 +3433,30 @@ class DownloadController(
                     val workerJobs = (0 until maxWorkers).map {
                         launch(Dispatchers.IO) {
                             while (fatalLaunchError.get() == null) {
-                                val claimed = claimNextPendingItem() ?: break
-                                val launchErr = processSingleItem(claimed)
+                                val claimed = claimNextPendingItemAndMarkActive(activeWorkers)
+                                if (claimed == null) {
+                                    val shouldExit = synchronized(queueLock) {
+                                        activeWorkers.get() == 0 &&
+                                            _queue.value.none { it.status == QueueItemStatus.PENDING }
+                                    }
+                                    if (shouldExit || fatalLaunchError.get() != null) {
+                                        queueWakeSignal.trySend(Unit)
+                                        break
+                                    }
+                                    withTimeoutOrNull(150L) {
+                                        queueWakeSignal.receiveCatching()
+                                    }
+                                    continue
+                                }
+                                val launchErr = try {
+                                    processSingleItem(claimed)
+                                } finally {
+                                    activeWorkers.decrementAndGet()
+                                    queueWakeSignal.trySend(Unit)
+                                }
                                 if (launchErr != null) {
                                     fatalLaunchError.compareAndSet(null, launchErr)
+                                    queueWakeSignal.trySend(Unit)
                                 }
                             }
                         }
@@ -3468,52 +3584,78 @@ class DownloadController(
         }
     }
 
-    private fun claimNextPendingItem(): QueueItem? = synchronized(queueLock) {
-        var claimed: QueueItem? = null
-        _queue.update { list ->
-            val idx = list.indexOfFirst { it.status == QueueItemStatus.PENDING }
-            if (idx == -1) {
-                claimed = null
-                list
-            } else {
-                val updatedItem = list[idx].copy(
-                    status = QueueItemStatus.DOWNLOADING,
-                    stageLabel = "Подготовка...",
-                )
-                claimed = updatedItem
-                activeProcessIds.add(updatedItem.id)
-                list.toMutableList().apply { set(idx, updatedItem) }
+    private fun claimNextPendingItemAndMarkActive(activeWorkers: AtomicInteger): QueueItem? =
+        synchronized(queueLock) {
+            var claimed: QueueItem? = null
+            _queue.update { list ->
+                val idx = list.indexOfFirst { it.status == QueueItemStatus.PENDING }
+                if (idx == -1) {
+                    claimed = null
+                    list
+                } else {
+                    val updatedItem = list[idx].copy(
+                        status = QueueItemStatus.DOWNLOADING,
+                        stageLabel = "Подготовка...",
+                    )
+                    claimed = updatedItem
+                    activeProcessIds.add(updatedItem.id)
+                    activeWorkers.incrementAndGet()
+                    list.toMutableList().apply { set(idx, updatedItem) }
+                }
             }
+            claimed
         }
-        claimed
-    }
 
     private suspend fun processSingleItem(next: QueueItem): String? = withContext(Dispatchers.IO) {
         processSingleItemInternal(next)
     }
 
     private suspend fun processSingleItemInternal(next: QueueItem): String? {
-        activeProcessIds.add(next.id)
-        if (next.id in cancelledIds) {
-            activeProcessIds.remove(next.id)
-            cancelledIds.remove(next.id)
-            updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
-            refreshAggregateProgress("Загрузка отменена", -1L)
-            return null
+        val attemptToken = UUID.randomUUID().toString().take(8)
+        val procId = "${next.id}_$attemptToken"
+        synchronized(queueLock) {
+            if (next.id in cancelledIds) {
+                activeProcessIds.remove(next.id)
+                cancelledIds.remove(next.id)
+                updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
+                refreshAggregateProgress("Загрузка отменена", -1L)
+                return null
+            }
+            activeAttemptTokens[next.id] = attemptToken
+            activeProcessIds.add(procId)
         }
+        fun isAttemptStaleOrCancelled(): Boolean =
+            next.id in cancelledIds || procId in cancelledIds || activeAttemptTokens[next.id] != attemptToken
         refreshAggregateProgress("Подготовка: ${next.displayTitle}", -1L)
         appendLog(
             "Старт [${next.quality.shortLabel} / ${AudioLanguages.shortLabel(next.audioCode)}]: ${next.displayTitle}"
         )
 
-        val stagingDir = File(cacheDirSafe, "dl_${next.id}_${UUID.randomUUID().toString().take(8)}").apply {
+        val stagingDir = File(cacheDirSafe, "dl_${next.id}_$attemptToken").apply {
             deleteRecursively()
             mkdirs()
         }
 
-        val subPid = "${next.id}_subs"
+        var retainPartial = false
+        val subPid = "${procId}_subs"
+        fun checkCancelState(): Pair<Boolean, Boolean> = synchronized(queueLock) {
+            val superseded = activeAttemptTokens[next.id] != attemptToken
+            val userCancelled = !superseded && (next.id in cancelledIds || procId in cancelledIds || subPid in cancelledIds)
+            userCancelled to superseded
+        }
+        fun handleEarlyCancel(): Boolean {
+            val (userCancelled, superseded) = checkCancelState()
+            if (!userCancelled && !superseded) return false
+            if (userCancelled) {
+                updateItemStatusIfActive(next.id, attemptToken, QueueItemStatus.CANCELLED, stage = "Отменено")
+                refreshAggregateProgress("Загрузка отменена", -1L)
+                appendLog("Отменено: ${next.displayTitle}")
+            }
+            return true
+        }
+        activeStagingDirs[procId] = stagingDir
+        DownloadParts.resume(cacheDirSafe, next.id, stagingDir, activeStagingSet())
         val subStagingDir = File(stagingDir, "subs").apply { mkdirs() }
-        var cleanedUp = false
 
         try {
             var itemTitle = next.title.orEmpty()
@@ -3577,6 +3719,9 @@ class DownloadController(
                 dlSettings.videoTreeUri
             }
             fun buildMainRequest(fallbackClientArgs: String? = null) = YoutubeDLRequest(effectiveDownloadUrl).apply {
+                addOption("--continue")
+                addOption("--retries", "4")
+                addOption("--fragment-retries", "5")
                 PresetFlagBuilder.buildArgs(
                     quality = next.quality,
                     audioCode = next.audioCode,
@@ -3606,27 +3751,16 @@ class DownloadController(
                 addOption("-o", "%(title)s [%(id)s].%(ext)s")
             }
 
-            if (next.id in cancelledIds) {
-                synchronized(queueLock) {
-                    cancelledIds.remove(next.id)
-                    cancelledIds.remove(subPid)
-                    activeProcessIds.remove(next.id)
-                    activeProcessIds.remove(subPid)
-                }
-                cleanedUp = true
-                updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
-                refreshAggregateProgress("Загрузка отменена", -1L)
-                appendLog("Отменено: ${next.displayTitle}")
+            if (handleEarlyCancel()) {
                 return null
             }
 
             withContext(Dispatchers.IO) {
                 coroutineScope {
-                    val subJob = if (next.downloadSubtitles && !next.quality.isAudioOnly && next.id !in cancelledIds) {
-                        activeProcessIds.add(subPid)
-                        async(Dispatchers.IO) {
+                    val subJob = if (next.downloadSubtitles && !next.quality.isAudioOnly && !isAttemptStaleOrCancelled()) {
+                        val lazyJob = async(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
                             try {
-                                if (next.id in cancelledIds || subPid in cancelledIds) return@async
+                                if (isAttemptStaleOrCancelled()) return@async
                                 runCatching {
                                     val normAudio = AudioLanguages.normalizeCode(next.audioCode)
                                     val subLangs = if (normAudio != AudioLanguages.ORIGINAL && normAudio != AudioLanguages.RUSSIAN) {
@@ -3652,14 +3786,30 @@ class DownloadController(
                                     executeCancellable(subReq, subPid)
                                 }.onFailure { err ->
                                     if (err is CancellationException) throw err
-                                    if (next.id !in cancelledIds && subPid !in cancelledIds) {
+                                    if (!isAttemptStaleOrCancelled() && subPid !in cancelledIds) {
                                         appendLog("[${next.quality.shortLabel}] Субтитры недоступны — продолжаю без .srt")
                                     }
                                 }
                             } finally {
                                 activeSubJobs.remove(subPid)
                             }
-                        }.also { activeSubJobs[subPid] = it }
+                        }
+                        val started = synchronized(queueLock) {
+                            if (isAttemptStaleOrCancelled()) {
+                                false
+                            } else {
+                                activeProcessIds.add(subPid)
+                                activeSubJobs[subPid] = lazyJob
+                                true
+                            }
+                        }
+                        if (started) {
+                            lazyJob.start()
+                            lazyJob
+                        } else {
+                            lazyJob.cancel()
+                            null
+                        }
                     } else {
                         null
                     }
@@ -3667,67 +3817,71 @@ class DownloadController(
                     var streamIndex = 0
                     var highestItemPercent = 0f
                     val progressCallback: (Float, Long, String) -> Unit = { progress: Float, etaInSeconds: Long, line: String ->
-                        if (line.contains("[download] Destination:", ignoreCase = true)) {
-                            streamIndex += 1
-                        }
-                        val cleanedPercent = progress.takeIf { it >= 0f }
-                        val mappedPct: Float? = when {
-                            line.contains("[Merger]", ignoreCase = true) ||
-                                line.contains("[ExtractAudio]", ignoreCase = true) ||
-                                line.contains("Metadata", ignoreCase = true) -> 99f
-                            cleanedPercent == null -> null
-                            next.quality.isAudioOnly -> (cleanedPercent * 0.96f).coerceIn(0f, 96f)
-                            streamIndex <= 1 -> (cleanedPercent * 0.85f).coerceIn(0f, 85f)
-                            else -> (85f + cleanedPercent * 0.13f).coerceIn(85f, 98f)
-                        }
-                        val monotonicPct = mappedPct?.let {
-                            highestItemPercent = maxOf(highestItemPercent, it)
-                            highestItemPercent
-                        }
-                        val stageLabel = when {
-                            line.contains("[Merger]", ignoreCase = true) -> "Склейка MP4..."
-                            line.contains("[ExtractAudio]", ignoreCase = true) -> "Конвертация аудио..."
-                            line.contains("Metadata", ignoreCase = true) -> "Запись тегов..."
-                            line.contains("Thumbnail", ignoreCase = true) -> "Встраивание обложки..."
-                            monotonicPct != null -> "${"%.0f".format(monotonicPct)}%"
-                            else -> "Обработка..."
-                        }
-                        _queue.update { list ->
-                            list.map {
-                                if (it.id == next.id) {
-                                    it.copy(
-                                        title = itemTitle.ifBlank { it.title },
-                                        progressPercent = monotonicPct ?: it.progressPercent,
-                                        stageLabel = stageLabel,
-                                    )
-                                } else {
-                                    it
+                        if (!isAttemptStaleOrCancelled() && subPid !in cancelledIds) {
+                            if (line.contains("[download] Destination:", ignoreCase = true)) {
+                                streamIndex += 1
+                            }
+                            val cleanedPercent = progress.takeIf { it >= 0f }
+                            val mappedPct: Float? = when {
+                                line.contains("[Merger]", ignoreCase = true) ||
+                                    line.contains("[ExtractAudio]", ignoreCase = true) ||
+                                    line.contains("Metadata", ignoreCase = true) -> 99f
+                                cleanedPercent == null -> null
+                                next.quality.isAudioOnly -> (cleanedPercent * 0.96f).coerceIn(0f, 96f)
+                                streamIndex <= 1 -> (cleanedPercent * 0.85f).coerceIn(0f, 85f)
+                                else -> (85f + cleanedPercent * 0.13f).coerceIn(85f, 98f)
+                            }
+                            val monotonicPct = mappedPct?.let {
+                                highestItemPercent = maxOf(highestItemPercent, it)
+                                highestItemPercent
+                            }
+                            val stageLabel = when {
+                                line.contains("[Merger]", ignoreCase = true) -> "Склейка MP4..."
+                                line.contains("[ExtractAudio]", ignoreCase = true) -> "Конвертация аудио..."
+                                line.contains("Metadata", ignoreCase = true) -> "Запись тегов..."
+                                line.contains("Thumbnail", ignoreCase = true) -> "Встраивание обложки..."
+                                monotonicPct != null -> "${"%.0f".format(monotonicPct)}%"
+                                else -> "Обработка..."
+                            }
+                            _queue.update { list ->
+                                list.map {
+                                    if (it.id == next.id && it.status == QueueItemStatus.DOWNLOADING) {
+                                        it.copy(
+                                            title = itemTitle.ifBlank { it.title },
+                                            progressPercent = monotonicPct ?: it.progressPercent,
+                                            stageLabel = stageLabel,
+                                        )
+                                    } else {
+                                        it
+                                    }
                                 }
                             }
-                        }
-                        refreshAggregateProgress(
-                            fallbackStatus = "${next.quality.shortLabel}: $stageLabel",
-                            etaSeconds = etaInSeconds,
-                        )
-                        if (line.isNotBlank() && !line.startsWith("[download]  ")) {
-                            appendLog("[${next.quality.shortLabel}] ${line.trim()}")
+                            if (!isAttemptStaleOrCancelled()) {
+                                refreshAggregateProgress(
+                                    fallbackStatus = "${next.quality.shortLabel}: $stageLabel",
+                                    etaSeconds = etaInSeconds,
+                                )
+                            }
+                            if (line.isNotBlank() && !line.startsWith("[download]  ")) {
+                                appendLog("[${next.quality.shortLabel}] ${line.trim()}")
+                            }
                         }
                     }
                     try {
-                        executeCancellable(buildMainRequest(), next.id, progressCallback)
+                        executeCancellable(buildMainRequest(), procId, progressCallback)
                     } catch (err: Throwable) {
-                        if (err is CancellationException || next.id in cancelledIds) throw err
+                        if (err is CancellationException || isAttemptStaleOrCancelled()) throw err
                         if (MetadataJsonParser.shouldRetryYouTubeFallbackClient(effectiveDownloadUrl, dlSettings.poToken, err.message)) {
                             appendLog("Повтор загрузки через альтернативный YouTube-клиент...")
                             streamIndex = 0
                             try {
                                 executeCancellable(
                                     buildMainRequest("youtube:player_client=tv_simply,web_embedded,web"),
-                                    next.id,
+                                    procId,
                                     progressCallback,
                                 )
                             } catch (retryErr: Throwable) {
-                                if (retryErr is CancellationException || next.id in cancelledIds) throw retryErr
+                                if (retryErr is CancellationException || isAttemptStaleOrCancelled()) throw retryErr
                                 throw EngineProcessException(retryErr)
                             }
                         } else {
@@ -3761,17 +3915,7 @@ class DownloadController(
                 }
             }
 
-            if (next.id in cancelledIds || subPid in cancelledIds) {
-                synchronized(queueLock) {
-                    cancelledIds.remove(next.id)
-                    cancelledIds.remove(subPid)
-                    activeProcessIds.remove(next.id)
-                    activeProcessIds.remove(subPid)
-                }
-                cleanedUp = true
-                updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
-                refreshAggregateProgress("Загрузка отменена", -1L)
-                appendLog("Отменено: ${next.displayTitle}")
+            if (handleEarlyCancel()) {
                 return null
             }
 
@@ -3816,32 +3960,12 @@ class DownloadController(
                     itemDuration
                 }
 
-                if (next.id in cancelledIds || subPid in cancelledIds) {
-                    synchronized(queueLock) {
-                        cancelledIds.remove(next.id)
-                        cancelledIds.remove(subPid)
-                        activeProcessIds.remove(next.id)
-                        activeProcessIds.remove(subPid)
-                    }
-                    cleanedUp = true
-                    updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
-                    refreshAggregateProgress("Загрузка отменена", -1L)
-                    appendLog("Отменено: ${next.displayTitle}")
+                if (handleEarlyCancel()) {
                     return null
                 }
 
                 if (next.quality.isAudioOnly && (next.metadataLocked || sourcePlatform == "spotify" || itemAlbum.isNotBlank())) {
-                    if (next.id in cancelledIds) {
-                        synchronized(queueLock) {
-                            cancelledIds.remove(next.id)
-                            cancelledIds.remove(subPid)
-                            activeProcessIds.remove(next.id)
-                            activeProcessIds.remove(subPid)
-                        }
-                        cleanedUp = true
-                        updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
-                        refreshAggregateProgress("Загрузка отменена", -1L)
-                        appendLog("Отменено: ${next.displayTitle}")
+                    if (handleEarlyCancel()) {
                         return null
                     }
 
@@ -3878,17 +4002,7 @@ class DownloadController(
                     }
                 }
 
-                if (next.id in cancelledIds || subPid in cancelledIds) {
-                    synchronized(queueLock) {
-                        cancelledIds.remove(next.id)
-                        cancelledIds.remove(subPid)
-                        activeProcessIds.remove(next.id)
-                        activeProcessIds.remove(subPid)
-                    }
-                    cleanedUp = true
-                    updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
-                    refreshAggregateProgress("Загрузка отменена", -1L)
-                    appendLog("Отменено: ${next.displayTitle}")
+                if (handleEarlyCancel()) {
                     return null
                 }
 
@@ -3911,6 +4025,17 @@ class DownloadController(
                     smartFolders = smartFoldersSnapshot,
                 )
                 val entry = importRes.entry
+                val (userCancelledAfterImport, supersededAfterImport) = checkCancelState()
+                if (userCancelledAfterImport || supersededAfterImport) {
+                    importedIds.forEach { id -> runCatching { libraryRepository.deleteEntry(id) } }
+                    runCatching { libraryRepository.deleteEntry(entry.id) }
+                    if (userCancelledAfterImport) {
+                        updateItemStatusIfActive(next.id, attemptToken, QueueItemStatus.CANCELLED, stage = "Отменено")
+                        refreshAggregateProgress("Загрузка отменена", -1L)
+                        appendLog("Отменено: ${next.displayTitle}")
+                    }
+                    return null
+                }
                 lastEntry = entry
                 importedIds.add(entry.id)
                 importRes.lyricsWarning?.let { warn ->
@@ -3947,16 +4072,20 @@ class DownloadController(
 
             val combinedLyricsWarning = lyricsWarnings.takeIf { it.isNotEmpty() }?.joinToString("; ")
             val exportFailure = failedExport
+            val (userCancelledBeforeCommit, supersededBeforeCommit) = checkCancelState()
+            if (userCancelledBeforeCommit || supersededBeforeCommit) {
+                importedIds.forEach { id -> runCatching { libraryRepository.deleteEntry(id) } }
+                if (userCancelledBeforeCommit) {
+                    updateItemStatusIfActive(next.id, attemptToken, QueueItemStatus.CANCELLED, stage = "Отменено")
+                    refreshAggregateProgress("Загрузка отменена", -1L)
+                    appendLog("Отменено: ${next.displayTitle}")
+                }
+                return null
+            }
             if (exportFailure != null) {
                 val errMsg = exportFailure.errorMessage ?: "Не удалось экспортировать в выбранную папку"
-                synchronized(queueLock) {
-                    cancelledIds.remove(next.id)
-                    cancelledIds.remove(subPid)
-                    activeProcessIds.remove(next.id)
-                    activeProcessIds.remove(subPid)
-                }
-                cleanedUp = true
                 stagingDir.deleteRecursively()
+                DownloadParts.clear(cacheDirSafe, next.id, activeStagingSet() - stagingDir.canonicalFile)
                 _queue.update { list ->
                     list.map {
                         if (it.id == next.id) {
@@ -3984,14 +4113,8 @@ class DownloadController(
                 appendLog("Сохранено в приложении [${next.quality.shortLabel}], но экспорт не удался: $errMsg")
             } else {
                 val doneLabel = if (anyExported) "Готово" else "Сохранено в приложении"
-                synchronized(queueLock) {
-                    cancelledIds.remove(next.id)
-                    cancelledIds.remove(subPid)
-                    activeProcessIds.remove(next.id)
-                    activeProcessIds.remove(subPid)
-                }
-                cleanedUp = true
                 stagingDir.deleteRecursively()
+                DownloadParts.clear(cacheDirSafe, next.id, activeStagingSet() - stagingDir.canonicalFile)
                 _queue.update { list ->
                     list.map {
                         if (it.id == next.id) {
@@ -4020,37 +4143,25 @@ class DownloadController(
             }
             return null
         } catch (t: Throwable) {
+            val (userCancelled, superseded) = checkCancelState()
             if (t is CancellationException) {
-                val userCancelled = synchronized(queueLock) {
-                    val c = next.id in cancelledIds || subPid in cancelledIds
-                    if (c) {
-                        cancelledIds.remove(next.id)
-                        cancelledIds.remove(subPid)
-                        activeProcessIds.remove(next.id)
-                        activeProcessIds.remove(subPid)
-                    }
-                    c
+                if (!userCancelled && !superseded) throw t
+                retainPartial = false
+                if (userCancelled) {
+                    updateItemStatusIfActive(next.id, attemptToken, QueueItemStatus.CANCELLED, stage = "Отменено")
+                    refreshAggregateProgress("Загрузка отменена", -1L)
+                    appendLog("Отменено: ${next.displayTitle}")
                 }
-                if (!userCancelled) throw t
-                cleanedUp = true
-                stagingDir.deleteRecursively()
-                updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
-                refreshAggregateProgress("Загрузка отменена", -1L)
-                appendLog("Отменено: ${next.displayTitle}")
                 return null
             }
-            val wasCancelled = synchronized(queueLock) {
-                val c = next.id in cancelledIds || subPid in cancelledIds
-                cancelledIds.remove(next.id)
-                cancelledIds.remove(subPid)
-                activeProcessIds.remove(next.id)
-                activeProcessIds.remove(subPid)
-                c
+            retainPartial = !userCancelled && !superseded
+            if (retainPartial) DownloadParts.retain(stagingDir) else stagingDir.deleteRecursively()
+            if (superseded) {
+                // Superseded by a newer retryQueueItem() attempt — never overwrite its PENDING/DOWNLOADING state!
+                return null
             }
-            cleanedUp = true
-            stagingDir.deleteRecursively()
-            if (wasCancelled) {
-                updateItemStatus(next.id, QueueItemStatus.CANCELLED, stage = "Отменено")
+            if (userCancelled) {
+                updateItemStatusIfActive(next.id, attemptToken, QueueItemStatus.CANCELLED, stage = "Отменено")
                 refreshAggregateProgress("Загрузка отменена", -1L)
                 appendLog("Отменено: ${next.displayTitle}")
                 return null
@@ -4080,15 +4191,42 @@ class DownloadController(
                 return null
             }
         } finally {
-            if (!cleanedUp) {
-                synchronized(queueLock) {
-                    cancelledIds.remove(next.id)
-                    cancelledIds.remove(subPid)
+            synchronized(queueLock) {
+                val superseded = activeAttemptTokens[next.id] != attemptToken
+                cancelledIds.remove(procId)
+                cancelledIds.remove(subPid)
+                activeProcessIds.remove(procId)
+                activeProcessIds.remove(subPid)
+                if (!superseded) {
                     activeProcessIds.remove(next.id)
-                    activeProcessIds.remove(subPid)
+                    cancelledIds.remove(next.id)
+                    activeAttemptTokens.remove(next.id, attemptToken)
                 }
             }
-            stagingDir.deleteRecursively()
+            activeStagingDirs.remove(procId)
+            if (!retainPartial) stagingDir.deleteRecursively()
+        }
+    }
+
+    private fun updateItemStatusIfActive(
+        itemId: String,
+        attemptToken: String,
+        status: QueueItemStatus,
+        stage: String,
+    ) {
+        synchronized(queueLock) {
+            if (activeAttemptTokens[itemId] != attemptToken) return
+            _queue.update { list ->
+                list.map { item ->
+                    if (item.id == itemId &&
+                        (item.status == QueueItemStatus.PENDING || item.status == QueueItemStatus.DOWNLOADING)
+                    ) {
+                        item.copy(status = status, stageLabel = stage, errorMessage = null)
+                    } else {
+                        item
+                    }
+                }
+            }
         }
     }
 
@@ -4204,6 +4342,7 @@ class DownloadController(
             QualityPreset.AUDIO_MP3 -> listOf("mp3", "m4a", "opus")
             QualityPreset.AUDIO_FLAC -> listOf("flac", "m4a", "opus")
             QualityPreset.AUDIO_M4A -> listOf("m4a", "aac", "mp3")
+            QualityPreset.AUDIO_SOURCE -> listOf("opus", "m4a", "flac", "mp3", "ogg", "aac", "wav", "webm")
             QualityPreset.AUDIO_OPUS -> listOf("opus", "ogg", "m4a")
             else -> listOf("mp4", "mkv", "webm")
         }

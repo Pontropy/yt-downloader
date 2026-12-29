@@ -33,8 +33,17 @@ pub struct DownloadHistoryEntry {
 }
 
 pub fn default_history_path() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config").join("yt-tui").join("download_history.json")
+    #[cfg(test)]
+    {
+        return std::env::temp_dir()
+            .join(format!("ytdl_test_history_{}", std::process::id()))
+            .join("download_history.json");
+    }
+    #[cfg(not(test))]
+    {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        home.join(".config").join("yt-tui").join("download_history.json")
+    }
 }
 
 fn is_valid_yt_id(raw: &str) -> bool {
@@ -49,8 +58,8 @@ fn is_valid_yt_id(raw: &str) -> bool {
 pub fn extract_canonical_media_key(url: &str, title: Option<&str>, artist: Option<&str>) -> String {
     let trimmed = url.trim();
     if trimmed.starts_with("spotify-match://") {
-        let t = title.unwrap_or("").trim().to_ascii_lowercase();
-        let a = artist.unwrap_or("").trim().to_ascii_lowercase();
+        let t = title.unwrap_or("").trim().to_lowercase();
+        let a = artist.unwrap_or("").trim().to_lowercase();
         if !t.is_empty() {
             return format!("match:{a}|{t}");
         }
@@ -82,20 +91,21 @@ pub fn extract_canonical_media_key(url: &str, title: Option<&str>, artist: Optio
             }
         }
 
-        if host.ends_with("spotify.com") && path_segs.len() >= 2 {
-            // Skip optional intl-xx locale prefix such as /intl-ru/track/...
-            let idx = if path_segs[0].starts_with("intl-") && path_segs.len() >= 3 {
-                1
-            } else {
-                0
-            };
+        if (host == "spotify.com" || host.ends_with(".spotify.com")) && path_segs.len() >= 2 {
+            // Skip optional intl-xx locale prefix and /embed prefix (e.g. /intl-ru/embed/track/<id>).
+            let mut idx = 0usize;
+            while idx < path_segs.len()
+                && (path_segs[idx].starts_with("intl-") || path_segs[idx].eq_ignore_ascii_case("embed"))
+            {
+                idx += 1;
+            }
             if idx + 1 < path_segs.len() {
                 return format!("sp:{}:{}", path_segs[idx], path_segs[idx + 1]);
             }
         }
 
-        if host.ends_with("soundcloud.com") && !path_segs.is_empty() {
-            return format!("sc:{}", path_segs.join("/").to_ascii_lowercase());
+        if (host == "soundcloud.com" || host.ends_with(".soundcloud.com")) && !path_segs.is_empty() {
+            return format!("sc:{}", path_segs.join("/").to_lowercase());
         }
 
         let clean_query: Vec<String> = parsed
@@ -444,5 +454,22 @@ mod tests {
         let added = merge_history_entries(&mut hist, &incoming);
         assert_eq!(added, 2);
         assert!(hist.iter().all(|h| is_allowed_history_url(&h.url)));
+    }
+
+    #[test]
+    fn canonical_key_handles_embed_spotify_cyrillic_and_rejects_spoofed_hosts() {
+        let a = extract_canonical_media_key("https://open.spotify.com/embed/track/AAA", None, None);
+        let b = extract_canonical_media_key("https://open.spotify.com/embed/track/BBB", None, None);
+        assert_eq!(a, "sp:track:AAA");
+        assert_eq!(b, "sp:track:BBB");
+        assert_ne!(a, b);
+        assert_eq!(
+            extract_canonical_media_key("spotify-match://x", Some("Группа крови"), Some("КИНО")),
+            extract_canonical_media_key("spotify-match://x", Some("Группа Крови"), Some("Кино"))
+        );
+        assert_ne!(
+            extract_canonical_media_key("https://evilspotify.com/track/1", None, None),
+            "sp:track:1"
+        );
     }
 }

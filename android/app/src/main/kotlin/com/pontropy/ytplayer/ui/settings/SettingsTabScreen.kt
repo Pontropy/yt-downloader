@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.pontropy.ytplayer.data.SmartLists
 import com.pontropy.ytplayer.data.AppSettings
 import com.pontropy.ytplayer.data.AppThemeMode
 import com.pontropy.ytplayer.data.AppUpdateUiState
@@ -113,9 +114,8 @@ fun SettingsTabScreen(
     onCrossfadeChanged: (Int) -> Unit = {},
     onAutoMixWaveToggle: (Boolean) -> Unit = {},
     onSmartFoldersToggle: (Boolean) -> Unit = {},
-    onReorganizeMusicLibrary: suspend () -> Result<com.pontropy.ytplayer.data.ReorganizeReport> = {
-        Result.success(com.pontropy.ytplayer.data.ReorganizeReport(0, 0, emptyList()))
-    },
+    onReorganizeMusicLibrary: () -> Unit = {},
+    reorgState: com.pontropy.ytplayer.ReorgUiState = com.pontropy.ytplayer.ReorgUiState(),
     onClipboardPromptToggle: (Boolean) -> Unit = {},
     onAutoCheckAppUpdatesToggle: (Boolean) -> Unit = {},
     onExportProfileJson: () -> Unit = {},
@@ -135,9 +135,6 @@ fun SettingsTabScreen(
     var isUpdating by remember { mutableStateOf(false) }
     var updateMessage by remember { mutableStateOf<String?>(null) }
     var subCheckMessage by remember { mutableStateOf<String?>(null) }
-    var reorgBusy by remember { mutableStateOf(false) }
-    var reorgMsg by rememberSaveable { mutableStateOf<String?>(null) }
-    var reorgErrorMsg by rememberSaveable { mutableStateOf<String?>(null) }
     var netBusy by remember { mutableStateOf(false) }
     var crossfadeDraft by remember(settings.crossfadeSeconds) {
         mutableIntStateOf(settings.crossfadeSeconds)
@@ -362,32 +359,17 @@ fun SettingsTabScreen(
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = {
-                        if (!reorgBusy) {
-                            reorgBusy = true
-                            reorgMsg = null
-                            reorgErrorMsg = null
-                            scope.launch {
-                                val r = onReorganizeMusicLibrary()
-                                r.fold(
-                                    onSuccess = { rep ->
-                                        reorgMsg = "Перемещено треков: ${rep.moved} из ${rep.total}"
-                                        reorgErrorMsg = rep.errors.takeIf { it.isNotEmpty() }?.joinToString("\n")
-                                    },
-                                    onFailure = { e ->
-                                        reorgErrorMsg = "Ошибка: ${e.message}"
-                                    },
-                                )
-                                reorgBusy = false
-                            }
+                        if (!reorgState.busy) {
+                            onReorganizeMusicLibrary()
                         }
                     },
-                    enabled = !reorgBusy,
+                    enabled = !reorgState.busy,
                     shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(if (reorgBusy) "Сортировка..." else "✨ Рассортировать медиатеку по Артист/Альбом")
+                    Text(if (reorgState.busy) "Сортировка..." else "✨ Рассортировать медиатеку по Артист/Альбом")
                 }
-                reorgMsg?.let { msg ->
+                reorgState.statusMsg?.let { msg ->
                     Text(
                         text = msg,
                         style = MaterialTheme.typography.bodySmall,
@@ -395,7 +377,7 @@ fun SettingsTabScreen(
                         modifier = Modifier.padding(top = 4.dp),
                     )
                 }
-                reorgErrorMsg?.let { errText ->
+                reorgState.errorMsg?.let { errText ->
                     Text(
                         text = errText,
                         style = MaterialTheme.typography.bodySmall,
@@ -678,7 +660,11 @@ fun SettingsTabScreen(
                                 subCheckMessage = res.fold(
                                     onSuccess = { s ->
                                         when {
+                                            s.checkedChannels == 0 && s.failedChannels > 0 ->
+                                                "Не удалось проверить подписки (ошибок: ${s.failedChannels}) — проверьте сеть"
                                             s.checkedChannels == 0 -> "Нет подписок — подпишитесь на автора в «Поиске»"
+                                            s.newVideosCount == 0 && s.failedChannels > 0 ->
+                                                "Проверено каналов: ${s.checkedChannels} (ошибок: ${s.failedChannels}) • новых видео нет"
                                             s.newVideosCount == 0 -> "Проверено каналов: ${s.checkedChannels} • новых видео нет"
                                             else -> "Найдено новинок: ${s.newVideosCount} (${s.channelNames.joinToString(", ")})"
                                         }
@@ -919,6 +905,39 @@ fun SettingsTabScreen(
 
         // 6. App Self-Update (GitHub Releases)
         item {
+            SectionCard(title = "Автозагрузка и движок") {
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                val app = ctx.applicationContext as com.pontropy.ytplayer.YTPlayerApplication
+                var enabled by remember { mutableStateOf(SmartLists.enabled(ctx)) }
+                var subscriptions by remember { mutableStateOf(SmartLists.all(ctx)) }
+                var report by remember { mutableStateOf(SmartLists.status(ctx)) }
+                var busy by remember { mutableStateOf(false) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Проверять обновления yt-dlp раз в сутки", Modifier.weight(1f))
+                    androidx.compose.material3.Switch(checked=enabled,onCheckedChange={ enabled=it; SmartLists.configure(ctx,settings,it) })
+                }
+                Text("Чтобы следить за музыкой, откройте ссылку на плейлист и включите автозагрузку. Проверка по расписанию подписок.",style=MaterialTheme.typography.bodySmall)
+                for (sub in subscriptions) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(sub.name,Modifier.weight(1f),maxLines=2)
+                        androidx.compose.material3.TextButton(onClick = {
+                            SmartLists.set(ctx,settings,sub.url,null)
+                            subscriptions=SmartLists.all(ctx)
+                        }) { Text("Отключить") }
+                    }
+                }
+                if (subscriptions.isNotEmpty()) Button(enabled=!busy,onClick={
+                    busy=true
+                    scope.launch {
+                        try { report=SmartLists.sync(app,false) }
+                        catch (e:kotlinx.coroutines.CancellationException) { throw e }
+                        catch (_:Exception) { report="Не удалось проверить плейлисты" }
+                        finally { busy=false }
+                    }
+                }) { Text(if (busy) "Проверка…" else "Проверить плейлисты") }
+                if (report.isNotBlank()) Text(report,style=MaterialTheme.typography.bodySmall)
+            }
+
             SectionCard(title = "Обновление приложения") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

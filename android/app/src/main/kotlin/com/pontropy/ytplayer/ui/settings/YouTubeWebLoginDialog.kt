@@ -160,7 +160,6 @@ fun YouTubeWebLoginDialog(
                             val expiry = (System.currentTimeMillis() / 1000L) + 86400L * 180L
                             val ytMainRaw = runCatching { cm?.getCookie("https://www.youtube.com").orEmpty() }.getOrDefault("")
                             val ytMusicRaw = runCatching { cm?.getCookie("https://music.youtube.com").orEmpty() }.getOrDefault("")
-                            val googleRaw = runCatching { cm?.getCookie("https://accounts.google.com").orEmpty() }.getOrDefault("")
 
                             val netscapeMap = LinkedHashMap<String, String>()
                             val ytMainNames = LinkedHashSet<String>()
@@ -172,7 +171,6 @@ fun YouTubeWebLoginDialog(
                                     if (k in skipNames) return@forEach
                                     val isHostPrefix = k.startsWith("__Host-")
                                     val effectiveDom = when {
-                                        isHostPrefix && domain == ".google.com" -> "accounts.google.com"
                                         isHostPrefix && domain == ".youtube.com" -> "www.youtube.com"
                                         else -> domain
                                     }
@@ -184,7 +182,6 @@ fun YouTubeWebLoginDialog(
 
                             addCookies(ytMainRaw, ".youtube.com", "TRUE", recordNames = ytMainNames)
                             addCookies(ytMusicRaw, "music.youtube.com", "FALSE", skipNames = ytMainNames)
-                            addCookies(googleRaw, ".google.com", "TRUE")
 
                             val combinedAuthCheck = listOf(ytMainRaw, ytMusicRaw, capturedCookiesHeader).joinToString("; ")
                             if (!hasAuthenticatedYouTubeCookie(combinedAuthCheck)) {

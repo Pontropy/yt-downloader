@@ -35,7 +35,7 @@ class BugFixesRegressionTest {
         File(staging, fileName).writeBytes(content)
     }
 
-    private class FakePublicExporter(private val safTargetDir: File) : PublicFileExporter {
+    internal class FakePublicExporter(private val safTargetDir: File) : PublicFileExporter {
         var failSafWithRevoked: Boolean = false
         var failSafMidWrite: Boolean = false
         var failMediaStore: Boolean = false

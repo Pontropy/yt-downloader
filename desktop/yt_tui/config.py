@@ -278,12 +278,21 @@ def load_config(config_path: Path | None = None) -> tuple[AppConfig, str | None]
 
 
 def save_config(config: AppConfig, config_path: Path | None = None) -> Path:
-    """Persist configuration as formatted JSON and return its path."""
+    """Persist configuration as formatted JSON while preserving unknown keys from desktop Tauri config."""
     path = config_path or DEFAULT_CONFIG_PATH
     normalized = config.normalized()
+    merged: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                merged.update(existing)
+        except (OSError, json.JSONDecodeError):
+            pass
+    merged.update(asdict(normalized))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        json.dumps(asdict(normalized), ensure_ascii=False, indent=2) + "\n",
+        json.dumps(merged, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     return path

@@ -100,7 +100,9 @@ object VersionComparator {
     }
 
     fun extractAndroidVersion(tagName: String, releaseName: String, notes: String): String {
-        val re = Regex("""(?i)\bandroid\s+v?(\d+\.\d+\.\d+(?:-[0-9a-zA-Z.-]+)?)""")
+        val re = Regex(
+            """(?im)(?:^|[(\[:|•#>*\-&,+])\s*\**\bandroid\b(?:\s*\([^)\r\n]*\))?[:\s*\-`]*v?(\d+\.\d+\.\d+(?:-[0-9a-zA-Z.-]+)?)""",
+        )
         for (src in listOf(releaseName, notes)) {
             val ver = re.find(src)?.groupValues?.getOrNull(1)
             if (!ver.isNullOrBlank()) return "v$ver"

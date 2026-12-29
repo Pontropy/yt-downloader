@@ -75,7 +75,7 @@ object AudioTagger {
             }
 
             if (title.isNotBlank()) cmd += listOf("-metadata", "title=$title")
-            if (artist.isNotBlank()) cmd += listOf("-metadata", "artist=$artist")
+            if (artist.isNotBlank() || clearEmptyOptional) cmd += listOf("-metadata", "artist=$artist")
             if (album.isNotBlank() || clearEmptyOptional) cmd += listOf("-metadata", "album=$album")
             if (genre.isNotBlank() || clearEmptyOptional) cmd += listOf("-metadata", "genre=$genre")
             if (year.isNotBlank() || clearEmptyOptional) cmd += listOf("-metadata", "date=$year")
@@ -159,7 +159,7 @@ object AudioTagger {
             false
         } finally {
             runCatching {
-                if (proc?.isAlive == true) proc?.destroyForcibly()
+                proc?.let { if (it.isAlive) it.destroyForcibly() }
             }
             tmpOut.delete()
             downloadedTempCover?.delete()
@@ -180,6 +180,7 @@ object AudioTagger {
             val ctype = conn.contentType.orEmpty().lowercase()
             if (ctype.isNotBlank() && !ctype.startsWith("image/")) return null
             if (conn.contentLengthLong > 8_388_608L) return null
+            var tooLarge = false
             conn.inputStream.use { input ->
                 dest.outputStream().use { out ->
                     val buf = ByteArray(16 * 1024)
@@ -189,11 +190,16 @@ object AudioTagger {
                         if (n < 0) break
                         total += n
                         if (total > 8_388_608L) {
-                            return null
+                            tooLarge = true
+                            break
                         }
                         out.write(buf, 0, n)
                     }
                 }
+            }
+            if (tooLarge) {
+                dest.delete()
+                return null
             }
             if (dest.length() in 256L..8_388_608L) dest else {
                 dest.delete()

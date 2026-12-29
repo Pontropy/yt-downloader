@@ -101,6 +101,7 @@ fun DownloadTabScreen(
     onRetryExportItem: (String) -> Unit = {},
     onRetryLyricsItem: (String) -> Unit = {},
     retryingExportIds: Set<String> = emptySet(),
+    retryingLyricsIds: Set<String> = emptySet(),
     onClearQueue: (AppSection) -> Unit,
     onOpenSettings: () -> Unit,
     settings: AppSettings,
@@ -495,7 +496,29 @@ fun DownloadTabScreen(
                     }
                 }
 
-                if (otherSectionActive > 0) {
+                if (!showHistory) {
+                val retryable = sectionQueue.filter { it.status == QueueItemStatus.ERROR }
+                if (retryable.isNotEmpty()) {
+                    val albums = retryable.filter { it.album.isNotBlank() }.groupBy { it.album }
+                    androidx.compose.foundation.lazy.LazyRow {
+                        item {
+                            TextButton(onClick = { retryable.forEach { onRetryQueueItem(it.id) } }) {
+                                Text("Продолжить незавершённые (${retryable.size})")
+                            }
+                        }
+                        if (albums.size > 1 || albums.values.firstOrNull()?.size != retryable.size) {
+                            albums.forEach { (name, tracks) ->
+                                item {
+                                    TextButton(onClick = { tracks.forEach { onRetryQueueItem(it.id) } }) {
+                                        Text("$name · ${tracks.size}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (otherSectionActive > 0) {
                     Text(
                         text = "Активно в другом разделе: $otherSectionActive",
                         style = MaterialTheme.typography.labelSmall,
@@ -531,6 +554,7 @@ fun DownloadTabScreen(
                     onRetryExport = { onRetryExportItem(item.id) },
                     onRetryLyrics = { onRetryLyricsItem(item.id) },
                     isExportRetrying = item.id in retryingExportIds,
+                    isLyricsRetrying = item.id in retryingLyricsIds,
                     onRemove = { onRemoveQueueItem(item.id) },
                 )
             }
@@ -726,6 +750,7 @@ private fun QueueItemCard(
     onRetryExport: () -> Unit,
     onRetryLyrics: () -> Unit = {},
     isExportRetrying: Boolean = false,
+    isLyricsRetrying: Boolean = false,
     onRemove: () -> Unit,
 ) {
     val extraColors = LocalExtraAppColors.current
@@ -817,9 +842,10 @@ private fun QueueItemCard(
             if (item.pendingLyricsPath != null) {
                 TextButton(
                     onClick = onRetryLyrics,
+                    enabled = !isLyricsRetrying,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
-                    Text("Текст", maxLines = 1, softWrap = false)
+                    Text(if (isLyricsRetrying) "Сохраняем..." else "Текст", maxLines = 1, softWrap = false)
                 }
             }
 

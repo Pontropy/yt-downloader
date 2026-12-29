@@ -96,11 +96,18 @@ use crate::youtube::is_remote_newer;
 pub const MIN_VALID_EXE_BYTES: u64 = 10_000_000;
 
 pub fn updates_staging_dir() -> PathBuf {
-    bundled_runtime_dir()
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("updates")
+    #[cfg(test)]
+    {
+        return std::env::temp_dir().join(format!("ytdl_test_updates_{}", std::process::id()));
+    }
+    #[cfg(not(test))]
+    {
+        bundled_runtime_dir()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("updates")
+    }
 }
 
 pub fn sanitize_tag(tag: &str) -> String {
@@ -539,23 +546,41 @@ if (-not (Test-Path -LiteralPath $staged)) {{
     exit 1
 }}
 
+$expectedLen = (Get-Item -LiteralPath $staged).Length
+$tmpNew = "$target.new"
+if ((Test-Path -LiteralPath $target) -and ((Get-Item -LiteralPath $target).Length -gt 0) -and (Test-Path -LiteralPath $backup)) {{
+    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+}}
+$backedUp = $false
 $replaced = $false
 for ($j = 0; $j -lt 45; $j++) {{
     try {{
-        [System.IO.File]::Copy($staged, $target, $true)
+        [System.IO.File]::Copy($staged, $tmpNew, $true)
+        if ((Get-Item -LiteralPath $tmpNew).Length -ne $expectedLen) {{
+            throw "Incomplete staged copy"
+        }}
+        if ((Test-Path -LiteralPath $target) -and (-not $backedUp)) {{
+            Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop
+            $backedUp = $true
+        }}
+        Move-Item -LiteralPath $tmpNew -Destination $target -Force -ErrorAction Stop
+        if ((Get-Item -LiteralPath $target).Length -ne $expectedLen) {{
+            throw "Incomplete target swap"
+        }}
         $replaced = $true
         break
     }} catch {{
-        try {{
-            if (Test-Path -LiteralPath $target) {{
-                Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop
-            }}
-            [System.IO.File]::Copy($staged, $target, $true)
-            $replaced = $true
-            break
-        }} catch {{
-            Start-Sleep -Milliseconds 300
+        if (Test-Path -LiteralPath $tmpNew) {{
+            Remove-Item -LiteralPath $tmpNew -Force -ErrorAction SilentlyContinue
         }}
+        if ($backedUp -and (Test-Path -LiteralPath $backup) -and ((-not (Test-Path -LiteralPath $target)) -or ((Get-Item -LiteralPath $target).Length -eq 0))) {{
+            if (Test-Path -LiteralPath $target) {{
+                Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+            }}
+            Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+            $backedUp = $false
+        }}
+        Start-Sleep -Milliseconds 300
     }}
 }}
 
@@ -574,7 +599,13 @@ if ($replaced) {{
     $errLog = Join-Path (Split-Path -Parent $staged) 'update_error.log'
     $msg = "[$(Get-Date -Format 's')] Failed to replace '$target' from '$staged'."
     Set-Content -LiteralPath $errLog -Value $msg -Encoding UTF8 -ErrorAction SilentlyContinue
-    if ((Test-Path -LiteralPath $backup) -and (-not (Test-Path -LiteralPath $target))) {{
+    if (Test-Path -LiteralPath $tmpNew) {{
+        Remove-Item -LiteralPath $tmpNew -Force -ErrorAction SilentlyContinue
+    }}
+    if ($backedUp -and (Test-Path -LiteralPath $backup)) {{
+        if (Test-Path -LiteralPath $target) {{
+            Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        }}
         Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
     }}
 }}
@@ -1088,5 +1119,20 @@ mod tests {
         .expect("refresh after corrupted cache should succeed");
         assert!(verify_update_digest(&refreshed, Some(&good_digest)).is_ok());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn swap_script_never_overwrites_backup_and_verifies_copy_size() {
+        let script = build_windows_swap_script(
+            Path::new(r"C:\Apps\YT Downloader.exe"),
+            Path::new(r"C:\Apps\staged.exe"),
+            9999,
+        );
+        assert!(script.contains("$backedUp = $false"));
+        assert!(script.contains("-not $backedUp"));
+        assert!(script.contains("Remove-Item -LiteralPath $backup -Force"));
+        assert!(script.contains("$backedUp -and (Test-Path -LiteralPath $backup)"));
+        assert!(script.contains("$tmpNew = \"$target.new\""));
+        assert!(script.contains("$expectedLen"));
     }
 }

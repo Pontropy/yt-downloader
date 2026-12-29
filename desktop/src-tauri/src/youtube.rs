@@ -168,7 +168,7 @@ pub fn format_relative_upload_date(
         return "В эфире".to_string();
     }
     if let Some(txt) = published_text.map(str::trim).filter(|s| !s.is_empty()) {
-        let low = txt.to_ascii_lowercase();
+        let low = txt.to_lowercase();
         if low.contains("live") || low.contains("эфир") {
             return "В эфире".to_string();
         }
@@ -181,7 +181,7 @@ pub fn format_relative_upload_date(
         });
         if let Some(cap) = re.captures(txt) {
             let n = cap[1].parse::<u64>().unwrap_or(1).max(1);
-            let u = cap[2].to_ascii_lowercase();
+            let u = cap[2].to_lowercase();
             if u.starts_with('y') || u.starts_with("год") || u == "лет" {
                 return ru_plural(n, "год", "года", "лет");
             }
@@ -1059,23 +1059,34 @@ pub fn pick_best_potok_seed_candidate<'a>(
 ) -> Option<&'a SearchResultEntry> {
     let clean_a = strip_potok_noise(target_artist).to_lowercase();
     let clean_t = strip_potok_noise(target_title).to_lowercase();
-    let title_words: Vec<&str> = clean_t.split_whitespace().filter(|w| w.len() >= 2).collect();
+    let title_words: Vec<&str> = clean_t
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .collect();
     let artist_words: Vec<&str> = clean_a
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 2 && *w != "локальная" && *w != "медиатека")
+        .filter(|w| w.chars().count() >= 2 && *w != "локальная" && *w != "медиатека")
         .collect();
 
     candidates.iter().max_by_key(|cand| {
         let ct = cand.title.to_lowercase();
         let ca = cand.artist.to_lowercase();
+        let ct_tokens: std::collections::HashSet<&str> = ct
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let ca_tokens: std::collections::HashSet<&str> = ca
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
         let mut score: i64 = 0;
         for w in &title_words {
-            if ct.contains(w) {
+            if ct_tokens.contains(w) {
                 score += 18;
             }
         }
         for w in &artist_words {
-            if ca.contains(w) || ct.contains(w) {
+            if ca_tokens.contains(w) || ct_tokens.contains(w) {
                 score += 22;
             }
         }
@@ -1839,5 +1850,17 @@ mod tests {
         .await
         .expect_err("flag-like URL must be rejected");
         assert!(err.contains("Некорректная ссылка"), "err: {err}");
+    }
+
+    #[test]
+    fn relative_date_handles_capitalized_cyrillic() {
+        assert_eq!(
+            format_relative_upload_date(Some("2 Года назад"), None, false),
+            "2 года назад"
+        );
+        assert_eq!(
+            format_relative_upload_date(Some("5 Дней назад"), None, false),
+            "5 дн. назад"
+        );
     }
 }
