@@ -105,6 +105,8 @@
   let audioAnalyser = null;
   let visualizerRafId = null;
   let audioGraphReady = false;
+  let currentEditIdentity = null;
+  let currentPickIdentity = null;
   let currentEditTrackPath = null;
   let currentPlPickTrackPath = null;
   let currentPlPickOnlineTrack = null;
@@ -149,6 +151,32 @@
   let lyricsTrack = null;
   let lyricsData = null;
   let lyricsReqSeq = 0;
+  let lyricsDetached = false;
+  let lyricsDrafts = new Map();
+  const draftKey = (t) => {
+    if (!t) return null;
+    if (t.path) return `path:${normPathKey(t.path)}::${t.file_identity || t.id || ""}`;
+    return t.url || t.id || null;
+  };
+  function migrateDraftKey(oldTr, newTr) {
+    const oldK = draftKey(oldTr);
+    const newK = draftKey(newTr);
+    if (!oldK || !newK || oldK === newK) return;
+    if (lyricsDrafts.has(oldK) && !lyricsDrafts.has(newK)) {
+      lyricsDrafts.set(newK, lyricsDrafts.get(oldK));
+      lyricsDrafts.delete(oldK);
+    }
+  }
+  function rememberDraft() {
+    if (lyricsDraftDirty && draftKey(lyricsTrack)) {
+      lyricsDrafts.set(draftKey(lyricsTrack), el("lyrics-editor-textarea").value);
+    }
+  }
+  let firstRenderSucceeded = false;
+  let startupConfirmed = false;
+  let startupConfirmPromise = null;
+  let lyricsDraftDirty = false;
+  let lyricsForceRefresh = false;
   let activeLyricIdx = -1;
   let lyricsEditMode = false;
   let lrcSyncLineIdx = 0;
@@ -216,8 +244,68 @@
   async function refreshState() {
     try {
       const s = await invoke("get_state");
-      applyState(s);
-    } catch (_) {}
+      const ok = applyState(s);
+      if (ok && firstRenderSucceeded && !startupConfirmed) {
+        void confirmUpdateStartupWithRetry();
+      }
+      return ok;
+    } catch (err) {
+      console.error("refreshState failed:", err);
+      return false;
+    }
+  }
+
+  async function confirmUpdateStartupWithRetry(maxAttempts = 6, delayMs = 250) {
+    if (!firstRenderSucceeded || startupConfirmed) return startupConfirmed;
+    if (startupConfirmPromise) return startupConfirmPromise;
+    startupConfirmPromise = (async () => {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (!firstRenderSucceeded) return false;
+        try {
+          await invoke("confirm_update_startup");
+          startupConfirmed = true;
+          return true;
+        } catch (err) {
+          if (attempt + 1 < maxAttempts) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          } else {
+            console.error("confirm_update_startup failed:", err);
+          }
+        }
+      }
+      return false;
+    })();
+    try {
+      return await startupConfirmPromise;
+    } finally {
+      startupConfirmPromise = null;
+    }
+  }
+
+  async function bootstrapInitialStateAndConfirm(maxAttempts = 6, delayMs = 250) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let snap;
+      try {
+        snap = await invoke("get_state");
+      } catch (err) {
+        if (attempt + 1 < maxAttempts) {
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+        console.error("Initial get_state failed:", err);
+        return false;
+      }
+      try {
+        const rendered = applyState(snap);
+        if (!rendered || !firstRenderSucceeded) return false;
+      } catch (renderErr) {
+        firstRenderSucceeded = false;
+        console.error("Initial render failed; startup NOT confirmed:", renderErr);
+        return false;
+      }
+      return await confirmUpdateStartupWithRetry(maxAttempts, delayMs);
+    }
+    return false;
   }
 
   function scheduleRefresh() {
@@ -657,6 +745,7 @@
 
   function isSameTrackIdentity(a, b) {
     if (!a || !b) return false;
+    if (a.file_identity && b.file_identity && a.file_identity !== b.file_identity) return false;
     if (a.path || b.path) return Boolean(a.path && b.path && normPathKey(a.path) === normPathKey(b.path));
     if (a.url || b.url) return Boolean(a.url && b.url && a.url === b.url);
     if (a.id || b.id) return Boolean(a.id && b.id && a.id === b.id);
@@ -931,7 +1020,7 @@
     el("lyrics-editor-pane").classList.toggle("hidden", !lyricsEditMode);
     el("btn-lyrics-edit-toggle").textContent = lyricsEditMode ? "🎤 Просмотр" : "✎ Редактор .lrc";
     el("btn-lyrics-save").classList.toggle("hidden", !lyricsEditMode && !(lyricsTrack && lyricsTrack.path));
-    if (lyricsEditMode) {
+    if (lyricsEditMode && !lyricsDraftDirty) {
       const initial = (lyricsData && (lyricsData.raw_lrc || lyricsData.plain_text)) || "";
       el("lyrics-editor-textarea").value = initial;
       lrcSyncLineIdx = 0;
@@ -941,21 +1030,38 @@
     }
   }
 
-  async function openLyricsForTrack(tr, forceRefresh = false) {
+  function renderLyricsHeader(tr) {
+    el("lyrics-cover").src = tr.cover_url || tr.thumbnail_url || FALLBACK_AVATAR;
+    el("lyrics-title").textContent = tr.title || "Текст песни";
+    el("lyrics-sub").textContent = [tr.artist, tr.album].filter(Boolean).join(" · ") || "—";
+  }
+
+  async function openLyricsForTrack(tr, forceRefresh = false, keepEditing = false) {
     if (!tr) {
       showToast("Сначала выберите трек", "info");
       return;
     }
+    rememberDraft();
+    const draft = lyricsDrafts.get(draftKey(tr));
     const myLyricsSeq = ++lyricsReqSeq;
     lyricsTrack = tr;
+    lyricsDetached = false;
+    lyricsDraftDirty = false;
+    lyricsForceRefresh = forceRefresh;
     lyricsData = null;
     activeLyricIdx = -1;
-    setLyricsEditorMode(false);
-    el("lyrics-cover").src = tr.cover_url || tr.thumbnail_url || FALLBACK_AVATAR;
-    el("lyrics-title").textContent = tr.title || "Текст песни";
-    el("lyrics-sub").textContent = [tr.artist, tr.album].filter(Boolean).join(" · ") || "—";
+    if (draft !== undefined) {
+      lyricsDraftDirty = true;
+      el("lyrics-editor-textarea").value = draft;
+      lrcSyncLineIdx = 0;
+      refreshLyricsEditorActivePreview();
+    }
+    setLyricsEditorMode(keepEditing || draft !== undefined);
+    renderLyricsHeader(tr);
+    el("btn-lyrics-save").disabled = false;
+    el("btn-lyrics-refresh").disabled = false;
     el("lyrics-status-badge").textContent = "Поиск LRCLIB...";
-    el("btn-lyrics-save").classList.add("hidden");
+    el("btn-lyrics-save").classList.toggle("hidden", !lyricsEditMode && !lyricsDraftDirty);
     el("lyrics-body").innerHTML = `<div class="empty-state">Загружаем синхронизированный текст...</div>`;
     el("lyrics-backdrop").classList.remove("hidden");
 
@@ -966,19 +1072,19 @@
         album: tr.album || "",
         durationSeconds: Number(tr.duration_seconds || 0),
         filePath: tr.path || null,
+        expectedIdentity: tr.file_identity || null,
         saveToFile: Boolean(tr.path),
         forceRefresh: Boolean(forceRefresh),
       });
-      if (myLyricsSeq !== lyricsReqSeq || !isSameLyricsTrack(lyricsTrack, tr)) return;
+      if (myLyricsSeq !== lyricsReqSeq || !isSameLyricsTrack(lyricsTrack, tr) || el("lyrics-backdrop").classList.contains("hidden")) return;
       lyricsData = res;
       if (lyricsEditMode) {
         const ta = el("lyrics-editor-textarea");
-        if (ta && !ta.value.trim()) {
+        if (ta && !lyricsDraftDirty && !ta.value.trim()) {
           ta.value = res.raw_lrc || res.plain_text || "";
           lrcSyncLineIdx = 0;
         }
         refreshLyricsEditorActivePreview();
-        return;
       }
       el("lyrics-status-badge").textContent = res.source === "local"
         ? (res.synced ? "Локальный .lrc (синхр.)" : "Локальный текст")
@@ -1002,10 +1108,11 @@
       const aud = curAudio();
       if (aud && res.synced) updateSyncedLyricHighlight(aud.currentTime || 0);
     } catch (e) {
-      if (myLyricsSeq !== lyricsReqSeq || !isSameLyricsTrack(lyricsTrack, tr)) return;
+      if (myLyricsSeq !== lyricsReqSeq || !isSameLyricsTrack(lyricsTrack, tr) || el("lyrics-backdrop").classList.contains("hidden")) return;
       lyricsData = { raw_lrc: "", plain_text: "", lines: [], synced: false };
-      if (lyricsEditMode) return;
-      el("lyrics-status-badge").textContent = "Не найден";
+      el("btn-lyrics-save").disabled = false;
+      el("btn-lyrics-save").classList.toggle("hidden", !lyricsEditMode && !lyricsDraftDirty);
+      el("lyrics-status-badge").textContent = (lyricsEditMode || lyricsDraftDirty) ? "Локальный черновик" : "Не найден";
       el("lyrics-body").innerHTML = `<div class="empty-state">${esc(String(e))}<br/>Нажмите «✎ Редактор .lrc» чтобы создать файл вручную.</div>`;
     }
   }
@@ -1168,98 +1275,84 @@
 
   // ── Render Functions ───────────────────────────────────────────────────
 
-  function reconcileLocalQueueWithLibrary(musicLib, movedPathsMap = null) {
+  function reconcileLocalQueueWithLibrary(musicLib, movedPathsMap = null, movedRecords = null) {
     if (!Array.isArray(musicLib)) return;
-    if (!musicQueue.length && !lyricsTrack) {
+    if (!musicQueue.length && !lyricsTrack && !currentEditTrackPath && !currentPlPickTrackPath) {
       prevMusicLibCount = musicLib.length;
       return;
     }
     const movedMapNorm = new Map();
     if (movedPathsMap && typeof movedPathsMap === "object") {
       for (const [k, v] of Object.entries(movedPathsMap)) {
-        if (k && v) movedMapNorm.set(normPathKey(k), v);
+        if (k && v && typeof v === "string") movedMapNorm.set(normPathKey(k), v);
+      }
+    }
+    const verifiedMovesByOldPath = new Map();
+    if (Array.isArray(movedRecords)) {
+      for (const rec of movedRecords) {
+        if (!rec || !rec.old_path || !rec.new_path) continue;
+        const ok = normPathKey(rec.old_path);
+        let list = verifiedMovesByOldPath.get(ok);
+        if (!list) { list = []; verifiedMovesByOldPath.set(ok, list); }
+        list.push(rec);
       }
     }
     const byPath = new Map();
-    const byId = new Map();
-    const idCounts = new Map();
-    const byFileBucket = new Map();
-    const byMetaBucket = new Map();
     for (const item of musicLib) {
       if (item.path) byPath.set(normPathKey(item.path), item);
-      if (item.id) {
-        idCounts.set(item.id, (idCounts.get(item.id) || 0) + 1);
-        byId.set(item.id, item);
-      }
-      if (item.filename) {
-        const fk = item.filename.toLowerCase();
-        const arr = byFileBucket.get(fk) || [];
-        arr.push(item);
-        byFileBucket.set(fk, arr);
-      }
-      const mk = trackKeyForDedupe(item);
-      if (mk) {
-        const arr = byMetaBucket.get(mk) || [];
-        arr.push(item);
-        byMetaBucket.set(mk, arr);
-      }
     }
-    const resolveMovedPath = (origPath) => {
-      if (!origPath) return null;
-      let curKey = normPathKey(origPath);
-      for (let hop = 0; hop < 4; hop++) {
-        const next = movedMapNorm.get(curKey);
-        if (!next) break;
-        const nextKey = normPathKey(next);
-        if (nextKey === curKey) break;
-        if (byPath.has(nextKey)) return byPath.get(nextKey);
-        curKey = nextKey;
+    // Never substitute across hardlinks (same file_identity, different paths) and never follow stale move records.
+    const resolveLocal = (tr) => {
+      if (!tr?.path) return null;
+      const key = normPathKey(tr.path);
+      const trId = tr.file_identity || null;
+      const recs = verifiedMovesByOldPath.get(key);
+      if (recs) {
+        for (const rec of recs) {
+          const recOldId = rec.old_identity || null;
+          if (recOldId !== trId) continue;
+          const destItem = byPath.get(normPathKey(rec.new_path));
+          if (!destItem) continue;
+          const recNewId = rec.new_identity || null;
+          const destId = destItem.file_identity || null;
+          if (recNewId) {
+            if (destId === recNewId) return destItem;
+          } else if (trId && destId === trId) {
+            return destItem;
+          }
+        }
       }
-      return null;
+      const direct = byPath.get(key);
+      const moved = byPath.get(normPathKey(movedMapNorm.get(key)));
+      if (trId) {
+        if (moved?.file_identity === trId) return moved;
+        if (direct?.file_identity === trId) return direct;
+        return null;
+      }
+      if (direct && tr.id && direct.id && tr.id !== direct.id) return moved || null;
+      return direct || moved || null;
     };
-    const sameArtistIfBothKnown = (a, b) => {
-      const aa = String(a?.artist || "").trim().toLowerCase();
-      const ba = String(b?.artist || "").trim().toLowerCase();
-      if (!aa || !ba) return true;
-      return aa === ba;
-    };
-    const resolvePrimary = (tr) => {
-      if (!tr || (!tr.is_local && !tr.path)) return null;
-      if (tr.path) {
-        const pk = normPathKey(tr.path);
-        if (byPath.has(pk)) return byPath.get(pk);
-      }
-      const movedHit = resolveMovedPath(tr.path);
-      if (movedHit) return movedHit;
-      if (tr.id && idCounts.get(tr.id) === 1 && byId.has(tr.id)) {
-        const idHit = byId.get(tr.id);
-        if (sameArtistIfBothKnown(tr, idHit)) return idHit;
-      }
-      return null;
-    };
-    const resolveFallback = (tr, claimedLibKeys) => {
-      if (!tr || (!tr.is_local && !tr.path)) return null;
-      const isFree = (cand) => !cand.path || !claimedLibKeys.has(normPathKey(cand.path));
-      const mk = trackKeyForDedupe(tr);
-      if (mk && byMetaBucket.has(mk)) {
-        const metaHits = byMetaBucket.get(mk).filter((cand) => sameArtistIfBothKnown(tr, cand) && isFree(cand));
-        if (metaHits.length === 1) return metaHits[0];
-      }
-      if (tr.filename) {
-        const fileHits = (byFileBucket.get(tr.filename.toLowerCase()) || [])
-          .filter((cand) => sameArtistIfBothKnown(tr, cand) && isFree(cand));
-        if (fileHits.length === 1) return fileHits[0];
-      }
-      return null;
-    };
+    if (currentEditTrackPath) {
+      const resolvedEdit = resolveLocal({ path: currentEditTrackPath, file_identity: currentEditIdentity });
+      currentEditTrackPath = resolvedEdit?.path || null;
+      currentEditIdentity = resolvedEdit ? (resolvedEdit.file_identity ?? currentEditIdentity) : null;
+    }
+    if (currentPlPickTrackPath) {
+      const resolvedPick = resolveLocal({ path: currentPlPickTrackPath, file_identity: currentPickIdentity });
+      currentPlPickTrackPath = resolvedPick?.path || null;
+      currentPickIdentity = resolvedPick ? (resolvedPick.file_identity ?? currentPickIdentity) : null;
+    }
     const trackFieldsDiffer = (tr, matched) => (
       tr.id !== matched.id ||
       tr.path !== matched.path ||
+      tr.file_identity !== matched.file_identity ||
       tr.filename !== matched.filename ||
       tr.title !== matched.title ||
       tr.artist !== matched.artist ||
       tr.album !== matched.album ||
       tr.format !== matched.format ||
+      tr.size_bytes !== matched.size_bytes ||
+      tr.modified_epoch !== matched.modified_epoch ||
       tr.duration_seconds !== matched.duration_seconds ||
       tr.duration_label !== matched.duration_label ||
       tr.stream_url !== matched.stream_url ||
@@ -1270,30 +1363,6 @@
       tr.year !== matched.year ||
       tr.track_number !== matched.track_number
     );
-    const matchesPerIdx = new Array(musicQueue.length).fill(null);
-    const claimedLibKeys = new Set();
-    // Pass 1: claim exact path, moved-path, and unique-ID matches before fallback heuristics.
-    for (let i = 0; i < musicQueue.length; i++) {
-      const tr = musicQueue[i];
-      if (!tr.is_local && !tr.path) continue;
-      const primary = resolvePrimary(tr);
-      if (primary) {
-        matchesPerIdx[i] = primary;
-        if (primary.path) claimedLibKeys.add(normPathKey(primary.path));
-      }
-    }
-    // Pass 2: match remaining items via metadata/filename only against unclaimed library files.
-    for (let i = 0; i < musicQueue.length; i++) {
-      if (matchesPerIdx[i]) continue;
-      const tr = musicQueue[i];
-      if (!tr.is_local && !tr.path) continue;
-      const fb = resolveFallback(tr, claimedLibKeys);
-      if (fb) {
-        matchesPerIdx[i] = fb;
-        if (fb.path) claimedLibKeys.add(normPathKey(fb.path));
-      }
-    }
-
     const canPruneDeleted = prevMusicLibCount > 0 || musicLib.length > 0;
     const prevActiveTrack = musicIdx >= 0 ? musicQueue[musicIdx] : null;
     const prevActiveStreamUrl = prevActiveTrack?.stream_url || "";
@@ -1311,19 +1380,23 @@
         nextQueue.push(tr);
         continue;
       }
-      const matched = matchesPerIdx[i];
+      const matched = resolveLocal(tr);
       if (matched) {
         const changed = trackFieldsDiffer(tr, matched);
+        if (changed) migrateDraftKey(tr, matched);
         const updated = changed
           ? {
               ...tr,
               id: matched.id,
               path: matched.path,
+              file_identity: matched.file_identity,
               filename: matched.filename,
               title: matched.title,
               artist: matched.artist,
               album: matched.album,
               format: matched.format,
+              size_bytes: matched.size_bytes,
+              modified_epoch: matched.modified_epoch,
               duration_seconds: matched.duration_seconds,
               duration_label: matched.duration_label,
               stream_url: matched.stream_url,
@@ -1417,20 +1490,45 @@
     } else if (anyEntryChanged) {
       musicQueue = nextQueue;
     }
-    if (lyricsTrack && (lyricsTrack.is_local || lyricsTrack.path)) {
-      const lm = resolvePrimary(lyricsTrack) || resolveFallback(lyricsTrack, new Set());
-      if (lm && trackFieldsDiffer(lyricsTrack, lm)) {
-        lyricsTrack = { ...lyricsTrack, ...lm };
-        el("lyrics-cover").src = lyricsTrack.cover_url || lyricsTrack.thumbnail_url || FALLBACK_AVATAR;
-        el("lyrics-title").textContent = lyricsTrack.title || "Текст песни";
-        el("lyrics-sub").textContent = [lyricsTrack.artist, lyricsTrack.album].filter(Boolean).join(" · ") || "—";
+    if (lyricsTrack?.path && !lyricsDetached && !el("lyrics-backdrop").classList.contains("hidden")) {
+      const match = resolveLocal(lyricsTrack);
+      const changedFile = match && ((lyricsTrack.size_bytes && match.size_bytes && lyricsTrack.size_bytes !== match.size_bytes) ||
+        (isSameLyricsTrack(lyricsTrack, match) && lyricsTrack.modified_epoch && match.modified_epoch &&
+          lyricsTrack.modified_epoch !== match.modified_epoch));
+      if (!match || changedFile) {
+        ++lyricsReqSeq;
+        lyricsDetached = true;
+        el("lyrics-status-badge").textContent = "Трек изменён или недоступен";
+        el("btn-lyrics-save").disabled = true;
+        el("btn-lyrics-refresh").disabled = true;
+        if (!lyricsData) el("lyrics-body").textContent = "Файл недоступен. Черновик можно скопировать из редактора.";
+      } else if (trackFieldsDiffer(lyricsTrack, match)) {
+        const moved = normPathKey(lyricsTrack.path) !== normPathKey(match.path)
+          || lyricsTrack.file_identity !== match.file_identity;
+        migrateDraftKey(lyricsTrack, match);
+        lyricsTrack = { ...lyricsTrack, ...match };
+        if (lyricsDraftDirty && draftKey(lyricsTrack)) {
+          lyricsDrafts.set(draftKey(lyricsTrack), el("lyrics-editor-textarea").value);
+        }
+        renderLyricsHeader(lyricsTrack);
+        if (moved && !lyricsData) {
+          if (lyricsDraftDirty || (lyricsEditMode && el("lyrics-editor-textarea").value)) {
+            ++lyricsReqSeq;
+            el("lyrics-status-badge").textContent = "Черновик";
+            el("lyrics-body").textContent = "Трек перемещён. Черновик сохранён в редакторе.";
+          } else {
+            void openLyricsForTrack(lyricsTrack, lyricsForceRefresh, lyricsEditMode);
+          }
+        }
       }
     }
     prevMusicLibCount = musicLib.length;
   }
 
   function applyState(s) {
-    if (!s || (lastVersion && s.version < lastVersion)) return;
+    if (!s || typeof s !== "object" || !s.config || (lastVersion && s.version < lastVersion)) return false;
+    const prevVersion = lastVersion;
+    try {
     state = s;
     const firstLoad = lastVersion === 0;
     lastVersion = s.version;
@@ -1456,21 +1554,7 @@
       if (audioGraphReady && typeof applyEqGains === "function") applyEqGains();
       if (!el("eq-backdrop").classList.contains("hidden") && typeof renderEqModal === "function") renderEqModal();
     }
-    if (s.last_moved_paths && typeof s.last_moved_paths === "object") {
-      const movedLookup = new Map();
-      for (const [k, v] of Object.entries(s.last_moved_paths)) {
-        movedLookup.set(normPathKey(k), v);
-      }
-      if (currentEditTrackPath) {
-        const mEdit = movedLookup.get(normPathKey(currentEditTrackPath));
-        if (mEdit) currentEditTrackPath = mEdit;
-      }
-      if (currentPlPickTrackPath) {
-        const mPick = movedLookup.get(normPathKey(currentPlPickTrackPath));
-        if (mPick) currentPlPickTrackPath = mPick;
-      }
-    }
-    reconcileLocalQueueWithLibrary(s.music_library || [], s.last_moved_paths || null);
+    reconcileLocalQueueWithLibrary(s.music_library, s.last_moved_paths || null, s.last_moved_records || null);
     if (!el("pl-pick-backdrop").classList.contains("hidden") && typeof renderPlaylistPicker === "function") {
       renderPlaylistPicker();
     }
@@ -1499,11 +1583,24 @@
     el("pill-js").textContent = s.dependencies && s.dependencies.js_runtime ? `JS: ${s.dependencies.js_runtime}` : "JS: нет";
 
     const dep = el("dep-banner");
-    if (s.dependencies && !s.dependencies.ok) {
-      dep.textContent = "Не найдены yt-dlp или ffmpeg — проверьте папку %LOCALAPPDATA%\\YT Downloader\\bin или перезапустите приложение.";
+    const depsBroken = Boolean(s.dependencies && !s.dependencies.ok);
+    if (depsBroken) {
+      dep.textContent = s.dependencies.bundle_error || "Не найдены yt-dlp или ffmpeg — проверьте папку %LOCALAPPDATA%\\YT Downloader\\bin или перезапустите приложение.";
       dep.classList.remove("hidden");
     } else {
       dep.classList.add("hidden");
+    }
+    for (const depBtnId of [
+      "btn-download",
+      "btn-search-go",
+      "btn-msearch-go",
+      "btn-update-ytdlp",
+      "btn-launch-potok",
+      "btn-prompt-confirm",
+      "btn-probe-confirm",
+    ]) {
+      const b = el(depBtnId);
+      if (b) b.disabled = depsBroken;
     }
 
     // Preview strip
@@ -1572,6 +1669,12 @@
     if (s.toast && s.toast.id > lastToastId) {
       lastToastId = s.toast.id;
       showToast(s.toast.message, s.toast.severity);
+    }
+    firstRenderSucceeded = true;
+    return true;
+    } catch (err) {
+      if (!firstRenderSucceeded) lastVersion = prevVersion;
+      throw err;
     }
   }
 
@@ -1932,7 +2035,7 @@
             <div class="media-actions">
               <button class="btn btn-accent-outline btn-mini" type="button" data-vlocal="${esc(v.path)}" data-vtitle="${esc(v.title)}" data-vartist="${esc(v.artist)}" data-vsubs="${esc(JSON.stringify(v.subtitle_paths || []))}">▶ Открыть</button>
               <button class="btn btn-secondary btn-mini" type="button" data-video-tool="${esc(v.path)}">Звук и клипы</button>
-                  <button class="q-icon-btn" type="button" data-del-lib="${esc(v.path)}" title="Удалить">🗑</button>
+                  <button class="q-icon-btn" type="button" data-del-lib="${esc(v.path)}" data-del-id="${esc(v.file_identity || "")}" title="Удалить">🗑</button>
             </div>
           </div>
         </div>
@@ -2483,7 +2586,7 @@
                   <button class="q-icon-btn" type="button" data-liblyrics="${esc(t.path)}" title="Текст песни (.lrc)">🎤</button>
                   <button class="q-icon-btn" type="button" data-libpl="${esc(t.path)}" title="В плейлист">≡</button>
                   <button class="q-icon-btn" type="button" data-libedit="${esc(t.path)}" title="Теги и обложка">✎</button>
-                  <button class="q-icon-btn" type="button" data-del-lib="${esc(t.path)}" title="Удалить">🗑</button>
+                  <button class="q-icon-btn" type="button" data-del-lib="${esc(t.path)}" data-del-id="${esc(t.file_identity || "")}" title="Удалить">🗑</button>
                 </div>
               </div>
             </div>
@@ -3691,7 +3794,10 @@
       const vdl = e.target.closest("[data-vdl]");
       if (vdl) return void call("open_download_prompt", { rawText: vdl.dataset.vdl });
       const delLib = e.target.closest("[data-del-lib]");
-      if (delLib) return void call("delete_library_file", { path: delLib.dataset.delLib });
+      if (delLib) return void call("delete_library_file", {
+        path: delLib.dataset.delLib,
+        expectedIdentity: delLib.dataset.delId || null,
+      });
     });
 
     el("video-lib-filter").addEventListener("input", () => state && renderVideoLibrary(state));
@@ -3868,17 +3974,21 @@
       if (libfav) return void call("toggle_music_favorite", { path: libfav.dataset.libfav });
       const liblyrics = e.target.closest("[data-liblyrics]");
       if (liblyrics && state) {
-        const tr = (state.music_library || []).find((x) => x.path === liblyrics.dataset.liblyrics);
+        const tr = (state.music_library || []).find((x) => normPathKey(x.path) === normPathKey(liblyrics.dataset.liblyrics));
         if (tr) void openLyricsForTrack(tr, false);
         return;
       }
       const delLib = e.target.closest("[data-del-lib]");
-      if (delLib) return void call("delete_library_file", { path: delLib.dataset.delLib });
+      if (delLib) return void call("delete_library_file", {
+        path: delLib.dataset.delLib,
+        expectedIdentity: delLib.dataset.delId || null,
+      });
 
       const libedit = e.target.closest("[data-libedit]");
       if (libedit && state) {
-        const tr = (state.music_library || []).find((x) => x.path === libedit.dataset.libedit);
+        const tr = (state.music_library || []).find((x) => normPathKey(x.path) === normPathKey(libedit.dataset.libedit));
         if (tr) {
+          currentEditIdentity = tr.file_identity || null;
           currentEditTrackPath = tr.path;
           el("edit-track-title").value = tr.title || "";
           el("edit-track-artist").value = tr.artist || "";
@@ -3896,6 +4006,7 @@
       if (libpl && state) {
         currentPlPickOnlineTrack = null;
         currentPlPickTrackPath = libpl.dataset.libpl;
+        currentPickIdentity = state.music_library.find(t => normPathKey(t.path) === normPathKey(currentPlPickTrackPath))?.file_identity || null;
         renderPlaylistPicker();
         el("pl-pick-backdrop").classList.remove("hidden");
         return;
@@ -3968,7 +4079,7 @@
       if (p) el("edit-track-cover").value = p;
     });
     el("btn-edit-track-save").addEventListener("click", async () => {
-      if (!currentEditTrackPath) return;
+      if (!currentEditTrackPath) return showToast("Трек недоступен. Откройте редактор заново.", "warning");
       const saveBtn = el("btn-edit-track-save");
       if (saveBtn?.disabled) return;
       const covRaw = (el("edit-track-cover")?.value || "").trim();
@@ -3980,7 +4091,7 @@
       if (saveBtn) saveBtn.disabled = true;
       try {
         const res = await call("edit_track_tags", {
-          path: currentEditTrackPath,
+          path: currentEditTrackPath, expectedIdentity: currentEditIdentity,
           title: el("edit-track-title").value,
           artist: el("edit-track-artist").value,
           album: el("edit-track-album").value,
@@ -4019,7 +4130,7 @@
         const pl = pls.find((p) => !oldIds.has(p.id) && p.name === name) || pls.find((p) => p.name === name);
         if (pl) {
           if (currentPlPickTrackPath) {
-            await call("toggle_track_in_playlist", { playlistId: pl.id, trackPath: currentPlPickTrackPath });
+            await call("toggle_track_in_playlist", { playlistId: pl.id, trackPath: currentPlPickTrackPath, expectedIdentity: currentPickIdentity });
           } else if (currentPlPickOnlineTrack) {
             await call("toggle_online_track_in_playlist", { playlistId: pl.id, track: currentPlPickOnlineTrack });
           }
@@ -4090,7 +4201,7 @@
         if (deck !== curAudio() || !deck.src) return;
         const curTr = musicIdx >= 0 ? musicQueue[musicIdx] : null;
         if (curTr && curTr.is_local && state?.music_library) {
-          reconcileLocalQueueWithLibrary(state.music_library, state?.last_moved_paths || null);
+          reconcileLocalQueueWithLibrary(state.music_library, state?.last_moved_paths || null, state?.last_moved_records || null);
           const refreshed = musicIdx >= 0 ? musicQueue[musicIdx] : null;
           if (refreshed && refreshed.stream_url && refreshed.stream_url !== deck.src) {
             applyDeckSrcPreservingState(deck, refreshed.stream_url);
@@ -4393,11 +4504,15 @@
       void openLyricsForTrack(tr, false);
     });
     el("lyrics-close-x").addEventListener("click", () => {
+      ++lyricsReqSeq;
       setLyricsEditorMode(false);
       el("lyrics-backdrop").classList.add("hidden");
     });
     el("btn-lyrics-edit-toggle").addEventListener("click", () => setLyricsEditorMode(!lyricsEditMode));
-    el("lyrics-editor-textarea").addEventListener("input", refreshLyricsEditorActivePreview);
+    el("lyrics-editor-textarea").addEventListener("input", () => {
+      lyricsDraftDirty = true;
+      refreshLyricsEditorActivePreview();
+    });
     el("btn-lrc-stamp-prev").addEventListener("click", () => {
       const lines = el("lyrics-editor-textarea").value.split(/\r?\n/);
       let nextIdx = Math.max(0, lrcSyncLineIdx - 1);
@@ -4411,6 +4526,7 @@
       const lines = el("lyrics-editor-textarea")
         .value.split(/\r?\n/)
         .map((ln) => ln.replace(/^(\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+/g, "").trim());
+      lyricsDraftDirty = true;
       el("lyrics-editor-textarea").value = lines.join("\n");
       lrcSyncLineIdx = 0;
       refreshLyricsEditorActivePreview();
@@ -4432,6 +4548,7 @@
       const ts = formatLrcTimestamp(curAudio().currentTime || 0);
       const clean = lines[lrcSyncLineIdx].replace(/^(\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+/g, "").trim();
       lines[lrcSyncLineIdx] = `${ts} ${clean}`.trim();
+      lyricsDraftDirty = true;
       ta.value = lines.join("\n");
       lrcSyncLineIdx++;
       while (lrcSyncLineIdx < lines.length && !lines[lrcSyncLineIdx].trim()) {
@@ -4440,11 +4557,14 @@
       refreshLyricsEditorActivePreview();
     });
     el("btn-lyrics-refresh").addEventListener("click", () => {
-      if (lyricsTrack) void openLyricsForTrack(lyricsTrack, true);
+      if (lyricsTrack && !lyricsDetached) {
+        if (lyricsDraftDirty && !window.confirm("Найти текст заново? Черновик останется в редакторе.")) return;
+        void openLyricsForTrack(lyricsTrack, true);
+      }
     });
     el("btn-lyrics-save").addEventListener("click", async () => {
-      if (!lyricsTrack) return;
-      const raw = lyricsEditMode
+      if (!lyricsTrack || lyricsDetached) return;
+      const raw = (lyricsEditMode || lyricsDraftDirty)
         ? el("lyrics-editor-textarea").value
         : ((lyricsData && (lyricsData.raw_lrc || lyricsData.plain_text)) || "");
       if (!raw.trim()) return showToast("Текст пуст — нечего сохранять", "warning");
@@ -4453,9 +4573,17 @@
         showToast("Сохранение .lrc файла работает для скачанных треков (текст скопирован в буфер)", "info");
         return;
       }
-      const saved = await call("save_track_lyrics", { filePath: lyricsTrack.path, rawLrc: raw });
-      if (!saved) return;
-      if (lyricsEditMode) {
+      const target = lyricsTrack;
+      const savingSeq = ++lyricsReqSeq;
+      const saved = await call("save_track_lyrics", {
+        filePath: target.path, rawLrc: raw, expectedIdentity: target.file_identity || null,
+        expectedSize: target.size_bytes ?? null, expectedModified: target.modified_epoch ?? null,
+      });
+      if (!saved || savingSeq !== lyricsReqSeq || !isSameLyricsTrack(lyricsTrack, target) ||
+          el("lyrics-backdrop").classList.contains("hidden")) return;
+      if ((lyricsEditMode || lyricsDraftDirty) && el("lyrics-editor-textarea").value === raw) {
+        lyricsDrafts.delete(draftKey(lyricsTrack));
+        lyricsDraftDirty = false;
         await openLyricsForTrack(lyricsTrack, false);
       }
     });
@@ -5074,7 +5202,8 @@
         if (currentPlPickOnlineTrack) {
           call("toggle_online_track_in_playlist", { playlistId: cb.dataset.plAssign, track: currentPlPickOnlineTrack });
         } else {
-          call("toggle_track_in_playlist", { playlistId: cb.dataset.plAssign, trackPath: currentPlPickTrackPath });
+          if (!currentPlPickTrackPath) return showToast("Трек недоступен", "warning");
+          call("toggle_track_in_playlist", { playlistId: cb.dataset.plAssign, trackPath: currentPlPickTrackPath, expectedIdentity: currentPickIdentity });
         }
       })
     );
@@ -5195,7 +5324,7 @@
       } catch (_) {}
     };
     window.addEventListener("focus", () => { void checkClipboardPrompt(); });
-    await refreshState();
+    await bootstrapInitialStateAndConfirm();
     void checkClipboardPrompt();
   });
 })();

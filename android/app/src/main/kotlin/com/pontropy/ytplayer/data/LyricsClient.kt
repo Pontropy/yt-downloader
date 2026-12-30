@@ -142,10 +142,13 @@ object LyricsClient {
         return title to artist
     }
 
-    fun readLocalLrc(audioFile: File, fallbackTitle: String = "", fallbackArtist: String = ""): LyricsResult? {
-        val sidecar = lrcSidecarForAudio(audioFile)
-        if (!sidecar.isFile) return null
-        val raw = runCatching { sidecar.readText(Charsets.UTF_8) }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+    fun parseLocalLrc(
+        raw: String,
+        lrcPath: String,
+        fallbackTitle: String = "",
+        fallbackArtist: String = "",
+    ): LyricsResult? {
+        if (raw.isBlank()) return null
         val synced = parseLrc(raw)
         return if (synced.isNotEmpty()) {
             val plain = synced.mapNotNull { it.text.takeIf(String::isNotBlank) }.joinToString("\n")
@@ -155,9 +158,9 @@ object LyricsClient {
                 lines = synced,
                 plainText = plain,
                 rawLrc = raw,
-                lrcPath = sidecar.absolutePath,
+                lrcPath = lrcPath,
                 savedToFile = true,
-                trackName = fallbackTitle.ifBlank { audioFile.nameWithoutExtension },
+                trackName = fallbackTitle,
                 artistName = fallbackArtist,
             )
         } else {
@@ -173,12 +176,25 @@ object LyricsClient {
                 lines = plainLines,
                 plainText = plainLines.joinToString("\n") { it.text },
                 rawLrc = null,
-                lrcPath = sidecar.absolutePath,
+                lrcPath = lrcPath,
                 savedToFile = true,
-                trackName = fallbackTitle.ifBlank { audioFile.nameWithoutExtension },
+                trackName = fallbackTitle,
                 artistName = fallbackArtist,
             )
         }
+    }
+
+    fun readLocalLrc(audioFile: File, fallbackTitle: String = "", fallbackArtist: String = ""): LyricsResult? {
+        val sidecar = lrcSidecarForAudio(audioFile)
+        if (!sidecar.isFile) return null
+        val bytes = runCatching { sidecar.readBytes() }.getOrNull() ?: return null
+        val raw = bytes.toString(Charsets.UTF_8)
+        return parseLocalLrc(
+            raw = raw,
+            lrcPath = sidecar.absolutePath,
+            fallbackTitle = fallbackTitle.ifBlank { audioFile.nameWithoutExtension },
+            fallbackArtist = fallbackArtist,
+        )
     }
 
     fun saveLocalLrc(audioFile: File, content: String): File {

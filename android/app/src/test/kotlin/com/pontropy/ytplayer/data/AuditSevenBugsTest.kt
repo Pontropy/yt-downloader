@@ -171,7 +171,15 @@ class AuditSevenBugsTest {
     }
 
     @Test
-    fun bug5_failedLyricsImportPreservesBackupWarnsSeparatelyAndSupportsRetry() = runBlocking {
+    fun bug5_failedLyricsImportPreservesBackupWarnsSeparatelyAndSupportsRetry() = checkLyricsBackup("retry")
+
+    @Test
+    fun pendingLyricsSurviveRemovingCard() = checkLyricsBackup("remove")
+
+    @Test
+    fun pendingLyricsSurviveClearingFinished() = checkLyricsBackup("clear")
+
+    private fun checkLyricsBackup(action: String) = runBlocking {
         withTimeout(15_000L) {
             val rootDir = Files.createTempDirectory("ytd_bug5_lrc_warn_").toFile()
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -240,6 +248,24 @@ class AuditSevenBugsTest {
                 assertTrue(backupFile.readText().contains("Saved lyric line"))
                 assertNull("Entry must not point to nonexistent sidecar", libRepo.entries.value.single().lyricsPath)
 
+                if (action != "retry") {
+                    val id = libRepo.entries.value.single().id
+                    if (action == "clear") controller.clearFinished(AppSection.MUSIC)
+                    else controller.removeItem(qItem.id)
+                    assertTrue(controller.queue.value.isEmpty())
+                    assertTrue("Queue cleanup must preserve library lyrics", backupFile.isFile)
+                    val restarted = MediaLibraryRepository(context = null, storageDirOverride = rootDir,
+                        publicExporterOverride = noOpExporter())
+                    assertEquals(id, restarted.entries.value.single().id)
+                    val recovered = requireNotNull(restarted.pendingLyricsFor(id))
+                    assertTrue(recovered.readText().contains("Saved lyric line"))
+                    assertTrue(restarted.retryImportLyrics("other", recovered.absolutePath).isFailure)
+                    assertTrue(restarted.retryImportLyrics(id, recovered.absolutePath).isSuccess)
+                    assertTrue(File(restarted.entries.value.single().lyricsPath!!).readText().contains("Saved lyric line"))
+                    assertFalse(backupFile.exists())
+                    return@withTimeout
+                }
+
                 // Recover LRC writes and retry attaching lyrics without re-downloading audio.
                 failLrcMove.set(false)
                 val retryRes = controller.retryLyricsImportSuspend(qItem.id)
@@ -282,6 +308,12 @@ class AuditSevenBugsTest {
                     exportPublic = false, smartFolders = false,
                 ).entry
 
+                val brokenJournal = File(dirA, "reorg_journal.json")
+                assertTrue(brokenJournal.mkdir())
+                assertEquals(0, seed.reorganizeMusicLibraryDetailed().moved)
+                assertTrue(File(first.filePath).isFile && File(second.filePath).isFile)
+                assertEquals(2, MediaLibraryRepository(dirA, noOpExporter()).entries.value.size)
+                assertTrue(brokenJournal.delete())
                 val secondCopyStarted = CompletableDeferred<Unit>()
                 val allowSecondFinish = CompletableDeferred<Unit>()
                 val reorgRepo = MediaLibraryRepository(
@@ -341,12 +373,33 @@ class AuditSevenBugsTest {
                     """[{"entryId":"${orig.id}","oldFilePath":"${esc(orig.filePath)}","newFilePath":"${esc(newAudio.absolutePath)}","newFileName":"CrashTrack.mp3","newLyricsPath":"${esc(newLrc.absolutePath)}"}]"""
                 )
 
+                val stale = File(dirB, "reorg_journal.json").readText()
                 val recovered = MediaLibraryRepository(dirB, noOpExporter())
                 assertEquals(1, recovered.entries.value.size)
                 val r = recovered.entries.value.single()
                 assertEquals(newAudio.absolutePath, r.filePath)
                 assertEquals(newLrc.absolutePath, r.lyricsPath)
                 assertFalse("Journal must be deleted after recovery", File(dirB, "reorg_journal.json").exists())
+                File(dirB, "reorg_journal.json").writeText(stale)
+                repeat(2) {
+                    val again = MediaLibraryRepository(dirB, noOpExporter())
+                    assertEquals(newAudio.absolutePath, again.entries.value.single().filePath)
+                    assertEquals("CRASH_DATA", newAudio.readText())
+                    assertTrue(newLrc.readText().contains("Survive"))
+                }
+                File(orig.filePath).writeText("B")
+                File(orig.lyricsPath!!).writeText("lyrics B")
+                recovered.saveLyricsForEntry(orig.id, "draft A")
+                assertEquals("draft A", newLrc.readText())
+                assertEquals("lyrics B", File(orig.lyricsPath!!).readText())
+                val backup = File(dirB, "pending_lyrics/${orig.id}.lrc")
+                backup.parentFile!!.mkdirs()
+                backup.writeText("old")
+                assertTrue(recovered.retryImportLyrics(orig.id, backup.absolutePath).isFailure)
+                assertEquals("draft A", newLrc.readText())
+                assertTrue(backup.isFile)
+                assertTrue(runCatching { recovered.saveLyricsForEntry(orig.id, "late", replace = false) }.isFailure)
+                assertEquals("draft A", newLrc.readText())
             } finally {
                 dirB.deleteRecursively()
             }

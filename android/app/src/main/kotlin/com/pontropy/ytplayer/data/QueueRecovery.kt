@@ -8,10 +8,29 @@ import kotlinx.serialization.json.Json
 
 /** The queue is private to the installation. Engine tokens, cookies and logs are never stored. */
 internal class QueueRecovery(private val dir: File) {
+    private val exports = File(dir, "pending-exports.json")
     private val file = File(dir, "pending-v1.json")
     private val json = Json { ignoreUnknownKeys = true }
 
     fun snapshot(items: List<QueueItem>) = items.mapNotNull { item ->
+        if (item.status == QueueItemStatus.EXPORT_FAILED && item.savedInternally &&
+            item.pendingExportEntryIds.isNotEmpty() && item.id.matches(Regex("[a-zA-Z0-9_-]{1,80}"))) {
+            val pending = item.pendingExportEntryIds.distinct().filter { it in item.savedEntryIds }
+            if (pending.isEmpty()) return@mapNotNull null
+            return@mapNotNull QueueItem(id = item.id, url = "", title = item.title, quality = item.quality,
+                audioCode = item.audioCode, section = item.section, status = QueueItemStatus.EXPORT_FAILED,
+                stageLabel = "Ожидает экспорта", savedInternally = true, savedEntryIds = item.savedEntryIds,
+                pendingExportEntryIds = pending, errorMessage = "Повторите экспорт сохранённых файлов",
+                warningMessage = item.warningMessage, pendingLyricsPath = item.pendingLyricsPath)
+        }
+        if (item.status == QueueItemStatus.DONE && item.savedInternally &&
+            !item.pendingLyricsPath.isNullOrBlank() && item.savedEntryIds.isNotEmpty() &&
+            item.id.matches(Regex("[a-zA-Z0-9_-]{1,80}"))) {
+            return@mapNotNull QueueItem(id = item.id, url = "", title = item.title, quality = item.quality,
+                audioCode = item.audioCode, section = item.section, status = QueueItemStatus.DONE,
+                stageLabel = "Сохранено в приложении", savedInternally = true, savedEntryIds = item.savedEntryIds,
+                warningMessage = item.warningMessage, pendingLyricsPath = item.pendingLyricsPath)
+        }
         if (item.status !in setOf(QueueItemStatus.PENDING, QueueItemStatus.DOWNLOADING, QueueItemStatus.ERROR)) return@mapNotNull null
         if (!persistent(item)) return@mapNotNull null
         item.copy(status = QueueItemStatus.ERROR, stageLabel = "Прервано · можно продолжить",
@@ -27,15 +46,26 @@ internal class QueueRecovery(private val dir: File) {
             !Regex("""(?i)(?:[?&])(?:sig|signature|token|key|auth|access_token|secret_token|x-amz-signature)=""").containsMatchIn(q.url)
     }
 
-    fun load(): List<QueueItem> = runCatching {
-        if (!file.isFile || file.length() > 16L * 1024 * 1024) return emptyList()
-        snapshot(json.decodeFromString<List<QueueItem>>(file.readText())).distinctBy { it.id }
+    private fun readRows(source: File): List<QueueItem> = runCatching {
+        if (!source.isFile || source.length() > 16L * 1024 * 1024) return emptyList()
+        snapshot(json.decodeFromString<List<QueueItem>>(source.readText()))
     }.getOrDefault(emptyList())
+
+    fun load(): List<QueueItem> = (readRows(exports) + readRows(file)).distinctBy { it.id }
 
     fun store(items: List<QueueItem>) {
         dir.mkdirs()
-        val tmp = File(dir, "pending-v1.new")
-        val data = json.encodeToString(snapshot(items)).toByteArray()
+        val (pending, downloads) = snapshot(items).partition {
+            it.status == QueueItemStatus.EXPORT_FAILED ||
+                (it.status == QueueItemStatus.DONE && !it.pendingLyricsPath.isNullOrBlank())
+        }
+        writeRows(exports, pending)
+        writeRows(file, downloads)
+    }
+
+    private fun writeRows(file: File, items: List<QueueItem>) {
+        val tmp = File(dir, file.name + ".new")
+        val data = json.encodeToString(items).toByteArray()
         tmp.outputStream().use { out -> out.write(data); out.fd.sync() }
         try {
             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -65,12 +95,42 @@ internal object DownloadParts {
                 !Files.isSymbolicLink(it.toPath())
         }?.maxByOrNull { it.lastModified() } ?: return
         previous.listFiles()?.filter(::isPart)?.forEach { it.renameTo(File(stage, it.name)) }
-        previous.deleteRecursively()
+        cleanup(previous)
+    }
+
+    // When both private backup locations are unavailable this may be the only copy (including nested dirs).
+    private fun cleanupDir(dir: File, keepParts: Boolean): Boolean {
+        if (!dir.exists()) return false
+        if (Files.isSymbolicLink(dir.toPath())) {
+            dir.delete()
+            return false
+        }
+        if (!dir.isDirectory) {
+            val keep = dir.extension.equals("lrc", true) || (keepParts && isPart(dir))
+            if (!keep) dir.delete()
+            return keep && dir.exists()
+        }
+        var keptAny = false
+        for (child in dir.listFiles().orEmpty()) {
+            if (Files.isSymbolicLink(child.toPath())) {
+                child.delete()
+            } else if (child.isDirectory) {
+                if (cleanupDir(child, keepParts)) keptAny = true
+            } else {
+                val keep = child.extension.equals("lrc", true) || (keepParts && isPart(child))
+                if (keep && child.exists()) keptAny = true else child.delete()
+            }
+        }
+        if (!keptAny) dir.delete()
+        return keptAny
+    }
+
+    fun cleanup(stage: File) {
+        cleanupDir(stage, keepParts = false)
     }
 
     fun retain(stage: File) {
-        stage.listFiles()?.filterNot(::isPart)?.forEach { it.deleteRecursively() }
-        if (stage.listFiles()?.isEmpty() == true) stage.delete()
+        cleanupDir(stage, keepParts = true)
     }
     fun clear(cache: File, id: String, activeDirs: Set<File> = emptySet()) {
         if (!id.matches(Regex("[a-zA-Z0-9_-]{1,80}"))) return
@@ -82,6 +142,6 @@ internal object DownloadParts {
                 canon !in activeCanon &&
                 it.name.removePrefix(prefix).matches(Regex("[a-f0-9]{8}")) &&
                 !Files.isSymbolicLink(it.toPath())
-        }?.forEach { it.deleteRecursively() }
+        }?.forEach { cleanup(it) }
     }
 }

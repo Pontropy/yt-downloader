@@ -548,9 +548,9 @@ if (-not (Test-Path -LiteralPath $staged)) {{
 
 $expectedLen = (Get-Item -LiteralPath $staged).Length
 $tmpNew = "$target.new"
-if ((Test-Path -LiteralPath $target) -and ((Get-Item -LiteralPath $target).Length -gt 0) -and (Test-Path -LiteralPath $backup)) {{
-    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-}}
+$nonce = [guid]::NewGuid().ToString('N')
+$backup = "$backup.$nonce"
+$ready = "$target.ready.$nonce"
 $backedUp = $false
 $replaced = $false
 for ($j = 0; $j -lt 45; $j++) {{
@@ -589,12 +589,40 @@ if ($replaced) {{
     if (Test-Path -LiteralPath $errLog) {{
         Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue
     }}
-    if (Test-Path -LiteralPath $backup) {{
-        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-    }}
-    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     $workDir = Split-Path -Parent $target
-    Start-Process -FilePath $target -WorkingDirectory $workDir
+    $child = $null
+    try {{
+        $child = Start-Process -FilePath $target -WorkingDirectory $workDir -ArgumentList "--update-confirm=$nonce" -PassThru -ErrorAction Stop
+        $deadline = [DateTime]::UtcNow.AddSeconds(90)
+        $confirmed = $false
+        while (-not $child.HasExited -and [DateTime]::UtcNow -lt $deadline) {{
+            if (Test-Path -LiteralPath $ready) {{
+                $val = try {{ (Get-Content -LiteralPath $ready -Raw -ErrorAction Stop).Trim() }} catch {{ $null }}
+                if ($val -eq [string]$child.Id) {{
+                    $confirmed = $true
+                    break
+                }}
+            }}
+            Start-Sleep -Milliseconds 250
+        }}
+        if ($child.HasExited -or -not $confirmed) {{
+            throw "New application failed to confirm startup"
+        }}
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    }} catch {{
+        Add-Content -LiteralPath $errLog -Value "[$(Get-Date -Format 's')] Startup failed: $_" -Encoding UTF8
+        try {{
+            if ($child -and -not $child.HasExited) {{ $child.Kill(); $child.WaitForExit(5000) | Out-Null }}
+            if (-not $backedUp) {{ throw "No previous executable" }}
+            [System.IO.File]::Replace($backup, $target, "$target.failed.$nonce")
+            Start-Process -FilePath $target -WorkingDirectory $workDir -ErrorAction Stop
+        }} catch {{
+            Add-Content -LiteralPath $errLog -Value "Rollback failed: $_. Backup: $backup" -Encoding UTF8
+        }}
+    }} finally {{
+        Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+    }}
 }} else {{
     $errLog = Join-Path (Split-Path -Parent $staged) 'update_error.log'
     $msg = "[$(Get-Date -Format 's')] Failed to replace '$target' from '$staged'."
@@ -1134,5 +1162,7 @@ mod tests {
         assert!(script.contains("$backedUp -and (Test-Path -LiteralPath $backup)"));
         assert!(script.contains("$tmpNew = \"$target.new\""));
         assert!(script.contains("$expectedLen"));
+        assert!(script.contains("$confirmed = $false"));
+        assert!(script.contains("-or -not $confirmed"));
     }
 }

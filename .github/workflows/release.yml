@@ -84,6 +84,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test library and lyrics ownership
+        run: node --test tests/lyrics.test.cjs
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Run Rust unit tests
@@ -110,6 +115,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify the tested commit and release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/src-tauri/Cargo.toml","rb"))["package"]["version"])')
+          test "$TAG" = "v$version"
+          remote_tag=$(git ls-remote --tags origin "refs/tags/$TAG")
+          if test -n "$remote_tag"; then
+            git fetch --no-tags origin "refs/tags/$TAG"
+            test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          fi
       - name: Read and validate platform versions
         id: versions
         run: |
@@ -131,6 +149,7 @@ jobs:
       - name: Publish Unified GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          target_commitish: ${{ github.sha }}
           tag_name: ${{ inputs.tag }}
           name: "YT Downloader ${{ inputs.tag }} | Desktop v${{ steps.versions.outputs.desktop }} | Android v${{ steps.versions.outputs.android }}"
           fail_on_unmatched_files: true

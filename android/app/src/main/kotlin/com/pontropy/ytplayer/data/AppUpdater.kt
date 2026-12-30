@@ -107,7 +107,7 @@ object VersionComparator {
             val ver = re.find(src)?.groupValues?.getOrNull(1)
             if (!ver.isNullOrBlank()) return "v$ver"
         }
-        return tagName
+        return ""
     }
 
     fun parseGitHubReleaseJson(
@@ -122,7 +122,9 @@ object VersionComparator {
         val releaseName = root["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { tagName }
         val notes = root["body"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val effectiveTag = extractAndroidVersion(tagName, releaseName, notes)
+        val effectiveTag = extractAndroidVersion(tagName, releaseName, notes).ifBlank {
+            if (htmlUrl.startsWith("https://github.com/Pontropy/yt-downloader-android/releases/")) tagName else ""
+        }
 
         val assets = runCatching { root["assets"]?.jsonArray }.getOrNull()
         val assetObjs = assets
@@ -148,7 +150,7 @@ object VersionComparator {
             apkSizeBytes = apkSize,
             apkSha256 = apkAsset?.get("digest")?.jsonPrimitive?.contentOrNull
                 ?.takeIf { it.matches(Regex("sha256:[0-9a-fA-F]{64}")) }?.substringAfter(':')?.lowercase(),
-            isNewerThanCurrent = isRemoteNewer(currentVersion, effectiveTag),
+            isNewerThanCurrent = effectiveTag.isNotBlank() && isRemoteNewer(currentVersion, effectiveTag),
         )
     }
 
@@ -237,8 +239,10 @@ class AppUpdateManager internal constructor(
     ): Result<ReleaseUpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
             val apiResult = fetchViaGitHubApi(currentVersion, repoSlug)
-            if (apiResult != null) return@runCatching apiResult
-            fetchViaGitHubWeb(currentVersion, repoSlug)
+            if (apiResult != null && apiResult.tagName.isNotBlank()) return@runCatching apiResult
+            fetchViaGitHubWeb(currentVersion, repoSlug).also {
+                require(it.tagName.isNotBlank()) { "Не удалось подтвердить версию Android" }
+            }
         }.onFailure { err ->
             if (err is CancellationException) throw err
         }
@@ -343,7 +347,7 @@ class AppUpdateManager internal constructor(
             apkUrl = apkUrl,
             apkName = apkUrl?.substringAfterLast('/') ?: "YT-Downloader.apk",
             apkSizeBytes = 0L,
-            isNewerThanCurrent = VersionComparator.isRemoteNewer(currentVersion, effectiveTag),
+            isNewerThanCurrent = effectiveTag.isNotBlank() && VersionComparator.isRemoteNewer(currentVersion, effectiveTag),
         )
     }
 
@@ -581,6 +585,9 @@ class AppUpdateManager internal constructor(
         } else {
             pm.getPackageInfo(ctx.packageName, flags)
         }
+        fun code(info: android.content.pm.PackageInfo): Long =
+            if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+        require(code(archive) > code(installed)) { "APK не новее установленной версии" }
         require(archive.packageName == installed.packageName) { "APK package mismatch" }
         val archiveSigners = if (Build.VERSION.SDK_INT >= 28) {
             archive.signingInfo?.let { info ->

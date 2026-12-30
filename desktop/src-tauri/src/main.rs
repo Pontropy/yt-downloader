@@ -25,7 +25,9 @@ fn main() {
     if media_controls::try_wake_existing_instance() {
         return;
     }
-    runtime_bundle::ensure_bundled_runtime_tools();
+    if let Err(e) = runtime_bundle::ensure_bundled_runtime_tools() {
+        eprintln!("Runtime bundle recovery error: {e}");
+    }
 
     let backend = tauri::async_runtime::block_on(state::SharedBackend::new())
         .expect("failed to initialize YT Downloader backend");
@@ -144,6 +146,7 @@ fn main() {
             state::retry_history_download,
             state::remove_history_entry,
             state::clear_download_history,
+            state::confirm_update_startup,
             state::fetch_track_lyrics,
             state::save_track_lyrics,
             state::update_now_playing_smtc,

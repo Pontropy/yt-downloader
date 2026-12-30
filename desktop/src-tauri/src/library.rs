@@ -15,6 +15,8 @@ use crate::youtube::format_duration_seconds;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MediaLibraryTrack {
+    #[serde(default)]
+    pub file_identity: Option<String>,
     pub id: String,
     pub path: String,
     pub filename: String,
@@ -129,6 +131,7 @@ pub fn scan_single_music_track(path: &Path, server: &LocalMediaServer) -> Option
     let lrc_path = if has_lrc { Some(lrc_sidecar.to_string_lossy().to_string()) } else { None };
     let stream_url = server.register_file(path.to_path_buf());
     Some(MediaLibraryTrack {
+        file_identity: crate::lyrics::file_identity(path),
         id: hash_path_id(path),
         path: path.to_string_lossy().to_string(),
         filename,
@@ -479,26 +482,8 @@ pub fn norm_path_key(raw: &str) -> String {
     }
 }
 
-fn move_target_is_free(audio_candidate: &Path, require_free_lrc: bool) -> bool {
-    if audio_candidate.exists() {
-        return false;
-    }
-    let target_lrc_exists = lrc_sidecar_path(audio_candidate).exists();
-    if require_free_lrc && target_lrc_exists {
-        return false;
-    }
-    if let (Some(parent), Some(stem)) = (audio_candidate.parent(), audio_candidate.file_stem()) {
-        let cand_ext = audio_candidate.extension().and_then(|e| e.to_str()).unwrap_or("");
-        for other_ext in ["mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"] {
-            if !other_ext.eq_ignore_ascii_case(cand_ext) {
-                let sib = parent.join(format!("{}.{}", stem.to_string_lossy(), other_ext));
-                if sib.exists() && (require_free_lrc || target_lrc_exists) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+fn move_target_is_free(audio_candidate: &Path, _require_free_lrc: bool) -> bool {
+    crate::lyrics::free_audio_stem(audio_candidate)
 }
 
 fn find_unique_move_target(
@@ -561,9 +546,20 @@ pub struct MoveTrackError {
     pub relocated_audio: Option<PathBuf>,
 }
 
-fn move_track_with_lrc_using_detailed<FA, FL>(
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MovedTrackRecord {
+    pub old_path: String,
+    pub new_path: String,
+    #[serde(default)]
+    pub old_identity: Option<String>,
+    #[serde(default)]
+    pub new_identity: Option<String>,
+}
+
+fn move_track_with_pinned_lrc_using_detailed<FA, FL>(
     src: &Path,
     target_dir: &Path,
+    pinned_src_lrc: Option<&Path>,
     mut move_audio: FA,
     mut move_lrc: FL,
 ) -> Result<PathBuf, MoveTrackError>
@@ -590,16 +586,16 @@ where
         message: "Некорректное имя файла трека".to_string(),
         relocated_audio: None,
     })?;
-    let src_lrc = lrc_sidecar_path(src);
-    let has_lrc = src_lrc.is_file();
+    let src_lrc_opt = pinned_src_lrc.filter(|p| p.is_file());
+    let has_lrc = src_lrc_opt.is_some();
     let dest = find_unique_move_target(target_dir, fname, has_lrc);
     move_audio(src, &dest).map_err(|e| MoveTrackError {
         message: format!("Не удалось переместить трек {}: {e}", src.display()),
         relocated_audio: None,
     })?;
-    if has_lrc {
+    if let Some(src_lrc) = src_lrc_opt {
         let dest_lrc = lrc_sidecar_path(&dest);
-        if let Err(lrc_err) = move_lrc(&src_lrc, &dest_lrc) {
+        if let Err(lrc_err) = move_lrc(src_lrc, &dest_lrc) {
             return match move_audio(&dest, src) {
                 Ok(()) => Err(MoveTrackError {
                     message: format!(
@@ -620,6 +616,20 @@ where
         }
     }
     Ok(dest)
+}
+
+fn move_track_with_lrc_using_detailed<FA, FL>(
+    src: &Path,
+    target_dir: &Path,
+    move_audio: FA,
+    move_lrc: FL,
+) -> Result<PathBuf, MoveTrackError>
+where
+    FA: FnMut(&Path, &Path) -> Result<(), String>,
+    FL: FnMut(&Path, &Path) -> Result<(), String>,
+{
+    let pinned = crate::lyrics::pinned_lrc_for_move(src);
+    move_track_with_pinned_lrc_using_detailed(src, target_dir, pinned.as_deref(), move_audio, move_lrc)
 }
 
 #[cfg(test)]
@@ -686,22 +696,41 @@ pub fn apply_moved_path_map(
     }
 }
 
-/// Reorganizes the music library into Artist/Album folders, returning moved mappings and per-track errors.
-pub fn reorganize_music_library_with_errors(
+fn reorganize_music_library_for_files<FA, FL>(
     music_root: &Path,
-) -> (usize, usize, HashMap<String, String>, Vec<String>) {
-    let mut files = Vec::new();
-    collect_files_recursive(
-        music_root,
-        &["mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"],
-        &mut files,
-    );
+    files: Vec<PathBuf>,
+    mut move_audio: FA,
+    mut move_lrc: FL,
+) -> (usize, usize, HashMap<String, String>, Vec<MovedTrackRecord>, Vec<String>)
+where
+    FA: FnMut(&Path, &Path) -> Result<(), String>,
+    FL: FnMut(&Path, &Path) -> Result<(), String>,
+{
+    // Pin lyrics ownership for EVERY track BEFORE moving any file so disappearing siblings
+    // never transfer an ambiguous plain `.lrc` to the next track.
+    let mut pinned_lrcs: Vec<Option<PathBuf>> = files
+        .iter()
+        .map(|p| crate::lyrics::pinned_lrc_for_move(p))
+        .collect();
+    let mut lrc_claims: HashMap<String, usize> = HashMap::new();
+    for cand in pinned_lrcs.iter().flatten() {
+        *lrc_claims.entry(norm_path_key(&cand.to_string_lossy())).or_insert(0) += 1;
+    }
+    for slot in &mut pinned_lrcs {
+        if let Some(ref p) = slot {
+            if lrc_claims.get(&norm_path_key(&p.to_string_lossy())).copied().unwrap_or(0) > 1 {
+                *slot = None;
+            }
+        }
+    }
+
     let mut moved = 0usize;
     let total = files.len();
     let mut moved_map = HashMap::new();
+    let mut moved_records = Vec::new();
     let mut errors = Vec::new();
 
-    for path in files {
+    for (path, pinned_lrc) in files.into_iter().zip(pinned_lrcs) {
         let mut artist = String::new();
         let mut album = String::new();
         if let Ok(probe) = Probe::open(&path) {
@@ -722,18 +751,41 @@ pub fn reorganize_music_library_with_errors(
         }
         let target_dir = smart_music_target_dir(music_root, &artist, &album);
         let old_str = path.to_string_lossy().to_string();
-        match move_track_with_lrc_detailed(&path, &target_dir) {
+        let old_identity = crate::lyrics::file_identity(&path);
+        match move_track_with_pinned_lrc_using_detailed(
+            &path,
+            &target_dir,
+            pinned_lrc.as_deref(),
+            &mut move_audio,
+            &mut move_lrc,
+        ) {
             Ok(new_path) => {
                 if new_path != path {
+                    let new_str = new_path.to_string_lossy().to_string();
+                    let new_identity = crate::lyrics::file_identity(&new_path);
                     moved += 1;
-                    moved_map.insert(old_str, new_path.to_string_lossy().to_string());
+                    moved_map.insert(old_str.clone(), new_str.clone());
+                    moved_records.push(MovedTrackRecord {
+                        old_path: old_str,
+                        new_path: new_str,
+                        old_identity,
+                        new_identity,
+                    });
                 }
             }
             Err(e) => {
                 if let Some(reloc) = e.relocated_audio {
                     if reloc != path {
+                        let new_str = reloc.to_string_lossy().to_string();
+                        let new_identity = crate::lyrics::file_identity(&reloc);
                         moved += 1;
-                        moved_map.insert(old_str, reloc.to_string_lossy().to_string());
+                        moved_map.insert(old_str.clone(), new_str.clone());
+                        moved_records.push(MovedTrackRecord {
+                            old_path: old_str,
+                            new_path: new_str,
+                            old_identity,
+                            new_identity,
+                        });
                     }
                 }
                 errors.push(e.message);
@@ -741,6 +793,28 @@ pub fn reorganize_music_library_with_errors(
         }
     }
 
+    (moved, total, moved_map, moved_records, errors)
+}
+
+/// Reorganizes the music library into Artist/Album folders, returning moved mappings, verified
+/// `(old_path, old_identity) -> (new_path, new_identity)` records, and per-track errors.
+pub fn reorganize_music_library_detailed(
+    music_root: &Path,
+) -> (usize, usize, HashMap<String, String>, Vec<MovedTrackRecord>, Vec<String>) {
+    let mut files = Vec::new();
+    collect_files_recursive(
+        music_root,
+        &["mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"],
+        &mut files,
+    );
+    reorganize_music_library_for_files(music_root, files, move_single_file, move_single_file)
+}
+
+/// Reorganizes the music library into Artist/Album folders, returning moved mappings and per-track errors.
+pub fn reorganize_music_library_with_errors(
+    music_root: &Path,
+) -> (usize, usize, HashMap<String, String>, Vec<String>) {
+    let (moved, total, moved_map, _records, errors) = reorganize_music_library_detailed(music_root);
     (moved, total, moved_map, errors)
 }
 
@@ -829,6 +903,7 @@ pub fn scan_video_library(video_dir: &Path, server: &LocalMediaServer) -> Vec<Me
 
         let stream_url = server.register_file(path.clone());
         videos.push(MediaLibraryTrack {
+            file_identity: crate::lyrics::file_identity(&path),
             id: hash_path_id(&path),
             path: path.to_string_lossy().to_string(),
             filename,
@@ -1071,6 +1146,82 @@ mod tests {
         assert_eq!(sanitize_folder_segment("COM1", "fallback"), "COM1_");
         assert_eq!(sanitize_folder_segment("LPT9", "fallback"), "LPT9_");
         assert_eq!(sanitize_folder_segment("Artist", "fallback"), "Artist");
+    }
+
+    #[test]
+    fn reorganize_ambiguous_shared_lrc_never_handed_to_second_track_in_either_order() {
+        for first_mp3 in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mp3 = dir.path().join("Intro.mp3");
+            let flac = dir.path().join("Intro.flac");
+            let shared_lrc = dir.path().join("Intro.lrc");
+            fs::write(&mp3, b"MP3_AUDIO").unwrap();
+            fs::write(&flac, b"FLAC_AUDIO").unwrap();
+            fs::write(&shared_lrc, b"[00:01.00]Manual Intro MP3\n").unwrap();
+
+            let files = if first_mp3 { vec![mp3.clone(), flac.clone()] } else { vec![flac.clone(), mp3.clone()] };
+            let (moved, total, _map, records, errors) =
+                reorganize_music_library_for_files(dir.path(), files, move_single_file, move_single_file);
+            assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+            assert_eq!(total, 2);
+            assert_eq!(moved, 2);
+            assert_eq!(records.len(), 2);
+            assert!(shared_lrc.is_file(), "ambiguous Intro.lrc must stay untouched in root (first_mp3={first_mp3})");
+            let target_dir = smart_music_target_dir(dir.path(), "", "");
+            let moved_mp3 = PathBuf::from(records.iter().find(|r| r.old_path == mp3.to_string_lossy()).unwrap().new_path.clone());
+            let moved_flac = PathBuf::from(records.iter().find(|r| r.old_path == flac.to_string_lossy()).unwrap().new_path.clone());
+            assert!(moved_mp3.is_file(), "moved mp3 must exist (first_mp3={first_mp3})");
+            assert!(moved_flac.is_file(), "moved flac must exist (first_mp3={first_mp3})");
+            assert!(!lrc_sidecar_path(&moved_mp3).exists(), "mp3 must not steal shared Intro.lrc");
+            assert!(!lrc_sidecar_path(&moved_flac).exists(), "flac must not steal shared Intro.lrc");
+            assert!(!target_dir.join("Intro.lrc").exists(), "neither track may steal shared Intro.lrc");
+            assert!(!target_dir.join("Intro.mp3.lrc").exists());
+            assert!(!target_dir.join("Intro.flac.lrc").exists());
+        }
+
+        // Qualified Intro.mp3.lrc moves ONLY with Intro.mp3; ambiguous plain Intro.lrc stays untouched.
+        for first_mp3 in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mp3 = dir.path().join("Intro.mp3");
+            let flac = dir.path().join("Intro.flac");
+            let plain = dir.path().join("Intro.lrc");
+            let qual = dir.path().join("Intro.mp3.lrc");
+            fs::write(&mp3, b"MP3_AUDIO").unwrap();
+            fs::write(&flac, b"FLAC_AUDIO").unwrap();
+            fs::write(&plain, b"SHARED").unwrap();
+            fs::write(&qual, b"MP3_QUAL").unwrap();
+            let files = if first_mp3 { vec![mp3.clone(), flac.clone()] } else { vec![flac.clone(), mp3.clone()] };
+            let (moved, _total, map, _records, errors) =
+                reorganize_music_library_for_files(dir.path(), files, move_single_file, move_single_file);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(moved, 2);
+            let moved_mp3 = PathBuf::from(map.get(&mp3.to_string_lossy().to_string()).unwrap());
+            let moved_flac = PathBuf::from(map.get(&flac.to_string_lossy().to_string()).unwrap());
+            assert!(plain.is_file(), "plain Intro.lrc must stay untouched");
+            assert_eq!(fs::read_to_string(lrc_sidecar_path(&moved_mp3)).unwrap(), "MP3_QUAL");
+            assert!(!lrc_sidecar_path(&moved_flac).exists());
+        }
+    }
+
+    #[test]
+    fn reorganize_records_new_identity_on_cross_volume_copy_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("CrossVol.mp3");
+        fs::write(&src, b"CROSS_VOL_AUDIO").unwrap();
+        let copy_move = |from: &Path, to: &Path| -> Result<(), String> {
+            fs::copy(from, to).map_err(|e| e.to_string())?;
+            fs::remove_file(from).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let (moved, total, _map, records, errors) =
+            reorganize_music_library_for_files(dir.path(), vec![src.clone()], copy_move, copy_move);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((moved, total), (1, 1));
+        let rec = records.first().expect("must emit MovedTrackRecord");
+        assert_eq!(rec.old_path, src.to_string_lossy().to_string());
+        assert!(rec.old_identity.is_some());
+        assert!(rec.new_identity.is_some());
+        assert!(PathBuf::from(&rec.new_path).is_file());
     }
 
     #[test]

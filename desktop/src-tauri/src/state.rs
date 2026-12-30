@@ -28,7 +28,7 @@ use crate::lan_sync::{
 };
 use crate::library::{
     apply_moved_path_map, export_m3u8_content, parse_m3u_playlist_with_base,
-    reorganize_music_library_with_errors, sanitize_folder_segment, scan_music_library,
+    reorganize_music_library_detailed, sanitize_folder_segment, scan_music_library, MovedTrackRecord,
     scan_single_music_track, scan_video_library, MediaLibraryTrack,
 };
 use crate::lyrics::{resolve_lyrics_for_track, save_local_lrc, LyricsResponse};
@@ -248,6 +248,8 @@ pub struct RuntimeSnapshot {
     pub download_history: Vec<DownloadHistoryEntry>,
     pub lan_sync: LanSyncStateSnapshot,
     pub last_moved_paths: HashMap<String, String>,
+    #[serde(default)]
+    pub last_moved_records: Vec<MovedTrackRecord>,
 }
 
 pub struct InnerState {
@@ -289,6 +291,7 @@ pub struct InnerState {
     pub music_scan_seq: u64,
     pub video_scan_seq: u64,
     pub last_moved_paths: HashMap<String, String>,
+    pub last_moved_records: Vec<MovedTrackRecord>,
     pub app_handle: Option<AppHandle>,
 }
 
@@ -531,6 +534,33 @@ impl InnerState {
         self.bump();
     }
 
+    pub fn require_runtime_ready(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        let deps = if self.dependencies.bundle_error.is_some() && !self.dependencies.ok {
+            self.dependencies.clone()
+        } else {
+            let live = check_dependencies();
+            self.dependencies = live.clone();
+            live
+        };
+        #[cfg(not(test))]
+        let deps = {
+            let live = check_dependencies();
+            self.dependencies = live.clone();
+            live
+        };
+        if !deps.ok {
+            let msg = deps
+                .bundle_error
+                .clone()
+                .unwrap_or_else(|| "Не найдены обязательные компоненты yt-dlp, ffmpeg или ffprobe.".into());
+            self.notify(msg.clone(), "error");
+            self.bump();
+            return Err(msg);
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let (v_dir, _) = resolve_video_dir(&self.config);
         let (m_dir, _) = resolve_music_dir(&self.config);
@@ -613,6 +643,7 @@ impl InnerState {
             download_history: self.download_history.clone(),
             lan_sync: self.lan_sync.snapshot(),
             last_moved_paths: self.last_moved_paths.clone(),
+            last_moved_records: self.last_moved_records.clone(),
         }
     }
 }
@@ -834,7 +865,7 @@ impl SharedBackend {
             version: 1,
             config: cfg,
             config_path: cfg_path,
-            dependencies: deps,
+            dependencies: deps.clone(),
             preview: PreviewState::default(),
             prompt: PromptState::default(),
             search: SearchState::default(),
@@ -869,8 +900,17 @@ impl SharedBackend {
             music_scan_seq: 0,
             video_scan_seq: 0,
             last_moved_paths: HashMap::new(),
+            last_moved_records: Vec::new(),
             app_handle: None,
         };
+        if !deps.ok {
+            let msg = deps
+                .bundle_error
+                .clone()
+                .unwrap_or_else(|| "Не найдены обязательные компоненты yt-dlp, ffmpeg или ffprobe.".into());
+            inner.add_log(msg.clone(), "error");
+            inner.notify(msg, "error");
+        }
         if let Some(w) = warn {
             inner.add_log(w, "warn");
         }
@@ -919,6 +959,19 @@ impl SharedBackend {
                     {
                         let mut st = this.inner.lock().await;
                         if st.cancelling_all || st.updates.updating_ytdlp {
+                            break;
+                        }
+                        if !st.dependencies.ok {
+                            if st.queue.iter().any(|q| q.status == "pending") {
+                                let msg = st
+                                    .dependencies
+                                    .bundle_error
+                                    .clone()
+                                    .unwrap_or_else(|| "Не найдены обязательные компоненты yt-dlp, ffmpeg или ffprobe.".into());
+                                st.add_log(msg.clone(), "error");
+                                st.notify(msg, "error");
+                                st.bump();
+                            }
                             break;
                         }
                         let max_c = st.config.max_concurrent.clamp(1, 4);
@@ -1674,6 +1727,10 @@ pub async fn paste_clipboard() -> Result<String, String> {
 
 #[tauri::command]
 pub async fn schedule_preview(raw_text: String, state: State<'_, SharedBackend>) -> Result<(), String> {
+    {
+        let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
+    }
     let urls = parse_multiple_urls(&raw_text);
     let first = match urls.first() {
         Some(u) if classify_url(u) != MediaUrlKind::Invalid => u.clone(),
@@ -1782,6 +1839,10 @@ pub async fn open_download_prompt(
     raw_text: String,
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
+    {
+        let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
+    }
     let urls = parse_multiple_urls(&raw_text);
     if urls.is_empty() {
         return Err("Вставьте ссылку на видео, трек или плейлист.".into());
@@ -1953,6 +2014,7 @@ pub async fn open_download_prompt(
 pub async fn load_prompt_playlist(state: State<'_, SharedBackend>) -> Result<(), String> {
     let (pid, first_url, proxy, cb, cf, po_token) = {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         if !st.prompt.open || st.prompt.urls.is_empty() {
             return Ok(());
         }
@@ -2070,6 +2132,7 @@ pub async fn confirm_download(
 
     {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         let has_explicit_playlist = selected_playlist_urls.is_some();
         let mut urls = resolve_confirm_download_urls(selected_playlist_urls, &st.prompt.urls)?;
         let sp_tracks_by_url: HashMap<String, SearchResultEntry> = st
@@ -2288,6 +2351,7 @@ pub async fn retry_incomplete(
     state: State<'_, SharedBackend>,
 ) -> Result<usize, String> {
     let mut st = state.inner.lock().await;
+    st.require_runtime_ready()?;
     if st.cancelling_all {
         return Err("Дождитесь остановки очереди".into());
     }
@@ -2365,6 +2429,10 @@ pub async fn search_media(
     mode: String, // "youtube" | "authors" | "ytmusic" | "soundcloud" | "spotify" | "music_all"
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
+    {
+        let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
+    }
     let cleaned = query.trim().to_string();
     if cleaned.is_empty() {
         return Err("Введите поисковый запрос или ссылку.".into());
@@ -2710,6 +2778,10 @@ pub async fn toggle_channel_auto_download(
 
 #[tauri::command]
 pub async fn check_subscriptions_now(state: State<'_, SharedBackend>) -> Result<String, String> {
+    {
+        let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
+    }
     state.check_subscriptions_internal().await
 }
 
@@ -2777,6 +2849,10 @@ pub async fn open_online_player(
         };
         st.bump();
         return Ok(());
+    }
+    {
+        let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
     }
 
     let (p_seq, proxy, cb, cf, v_qual_stream, po_token) = {
@@ -2875,7 +2951,8 @@ pub async fn resolve_music_play_url(
     state: State<'_, SharedBackend>,
 ) -> Result<serde_json::Value, String> {
     let (proxy, cb, cf, po_token) = {
-        let st = state.inner.lock().await;
+        let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         (
             st.config.proxy.clone(),
             st.config.cookies_browser.clone(),
@@ -2982,6 +3059,7 @@ pub async fn open_music_artist(
 ) -> Result<(), String> {
     let (seq, proxy) = {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         st.artist_seq += 1;
         st.music_artist = MusicArtistViewState {
             open: true,
@@ -3032,7 +3110,8 @@ pub async fn discography_release(
     state: State<'_, SharedBackend>,
 ) -> Result<Vec<SearchResultEntry>, String> {
     let (album, proxy) = {
-        let st = state.inner.lock().await;
+        let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         let p = st
             .music_artist
             .profile
@@ -3057,6 +3136,7 @@ pub async fn open_music_album(
 ) -> Result<(), String> {
     let (seq, al_seq, proxy) = {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         if !st.music_artist.open {
             st.artist_seq += 1;
             st.music_artist.open = true;
@@ -3128,6 +3208,7 @@ pub async fn probe_music_sources(
 ) -> Result<(), String> {
     let (pid, proxy, cb, cf, token) = {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         let next_id = st.music_probe.probe_id + 1;
         st.music_probe = MusicSourceProbeState {
             open: true,
@@ -3222,6 +3303,7 @@ pub async fn confirm_probed_music_download(
 ) -> Result<RuntimeSnapshot, String> {
     {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         let q_fmt = format
             .filter(|f| is_audio_quality(f))
             .unwrap_or_else(|| st.config.default_music_format.clone());
@@ -3270,6 +3352,7 @@ pub async fn enqueue_music_track(
 ) -> Result<RuntimeSnapshot, String> {
     {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         let q_fmt = format
             .filter(|f| is_audio_quality(f))
             .unwrap_or_else(|| st.config.default_music_format.clone());
@@ -3297,6 +3380,7 @@ pub async fn enqueue_music_batch(
     }
     {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         let q_fmt = format
             .filter(|f| is_audio_quality(f))
             .unwrap_or_else(|| st.config.default_music_format.clone());
@@ -3486,9 +3570,11 @@ pub async fn delete_playlist(
 pub async fn toggle_track_in_playlist(
     playlist_id: String,
     track_path: String,
+    expected_identity: Option<String>,
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
     let mut st = state.inner.lock().await;
+    crate::lyrics::check_identity(std::path::Path::new(&track_path), expected_identity.as_deref())?;
     if let Some(pl) = st
         .config
         .music_playlists
@@ -3517,8 +3603,11 @@ pub async fn edit_track_tags(
     track_number: Option<u32>,
     cover_url: Option<String>,
     cover_local_path: Option<String>,
+    expected_identity: Option<String>,
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
+    let _operation = LIBRARY_EDIT.lock().await;
+    crate::lyrics::check_identity(std::path::Path::new(&path), expected_identity.as_deref())?;
     let (proxy, canon_pb, m_dir) = {
         let st = state.inner.lock().await;
         let (verified, _) = resolve_contained_library_path(&path, &st.config)?;
@@ -3585,56 +3674,149 @@ pub async fn edit_track_tags(
     Ok(st.snapshot())
 }
 
+/// Atomically verifies `expected_identity` on the open file handle before marking it for deletion
+/// (preventing TOCTOU deletion of track B when B replaced A at the same path).
+pub fn delete_verified_library_file(
+    canon_pb: &std::path::Path,
+    expected_identity: Option<&str>,
+) -> Result<(bool, Option<PathBuf>), String> {
+    let expected = expected_identity
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Файл изменился или перемещён. Обновите медиатеку.".to_string())?;
+    if !canon_pb.is_file() {
+        return Err("Файл изменился или перемещён. Обновите медиатеку.".into());
+    }
+    let is_video_file = matches!(
+        canon_pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "mp4" | "mkv" | "webm" | "mov"
+    );
+    // Pin sidecar `.lrc` ownership BEFORE deleting the audio file.
+    let pinned_lrc = if is_video_file {
+        None
+    } else {
+        crate::lyrics::pinned_lrc_for_move(canon_pb)
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = canon_pb.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                return Err("Файл изменился или перемещён. Обновите медиатеку.".into());
+            }
+            return Err(format!("Не удалось удалить файл: {err}"));
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok_info = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        if ok_info == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { CloseHandle(handle) };
+            return Err(format!("Не удалось проверить файл перед удалением: {err}"));
+        }
+        let live_id = format!(
+            "{:x}:{:08x}{:08x}:{:08x}{:08x}",
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+            info.ftCreationTime.dwHighDateTime,
+            info.ftCreationTime.dwLowDateTime
+        );
+        if live_id != expected {
+            unsafe { CloseHandle(handle) };
+            return Err("Файл изменился или перемещён. Обновите медиатеку.".into());
+        }
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let ok_del = unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                (&disp as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        let del_err = if ok_del == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe { CloseHandle(handle) };
+        if let Some(err) = del_err {
+            return Err(format!("Не удалось удалить файл: {err}"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        crate::lyrics::check_identity(canon_pb, Some(expected))?;
+        std::fs::remove_file(canon_pb).map_err(|e| format!("Не удалось удалить файл: {e}"))?;
+    }
+    Ok((is_video_file, pinned_lrc))
+}
+
 #[tauri::command]
 pub async fn delete_library_file(
     path: String,
+    expected_identity: Option<String>,
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
+    let _operation = LIBRARY_EDIT.lock().await;
     let (canon_pb, _in_video_dir, v_dir, m_dir) = {
         let st = state.inner.lock().await;
         let (canon, in_v) = resolve_contained_library_path(&path, &st.config)?;
         (canon, in_v, resolve_video_dir(&st.config).0, resolve_music_dir(&st.config).0)
     };
     let canon_str = canon_pb.to_string_lossy().to_string();
-    if canon_pb.is_file() {
-        let parent = canon_pb.parent().map(|p| p.to_path_buf());
-        let stem = canon_pb.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
-        let is_video_file = matches!(
-            canon_pb
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "mp4" | "mkv" | "webm" | "mov"
-        );
-        std::fs::remove_file(&canon_pb).map_err(|e| format!("Не удалось удалить файл: {e}"))?;
-        state.media_server.remove_path(&canon_pb);
-        state.media_server.remove_path(std::path::Path::new(&path));
-        if is_video_file {
-            if let (Some(parent_dir), Some(stem_str)) = (parent, stem) {
-                if let Ok(rd) = std::fs::read_dir(parent_dir) {
-                    for ent in rd.filter_map(Result::ok) {
-                        let ep = ent.path();
-                        let is_sub = ep
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
-                            .unwrap_or(false);
-                        if is_sub {
-                            let ename = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                            if ename.strip_prefix(&stem_str).map(|rest| rest.starts_with('.')).unwrap_or(false) {
-                                let _ = std::fs::remove_file(&ep);
-                            }
+    let parent = canon_pb.parent().map(|p| p.to_path_buf());
+    let stem = canon_pb.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
+    let (is_video_file, pinned_lrc) =
+        delete_verified_library_file(&canon_pb, expected_identity.as_deref())?;
+    state.media_server.remove_path(&canon_pb);
+    state.media_server.remove_path(std::path::Path::new(&path));
+    if is_video_file {
+        if let (Some(parent_dir), Some(stem_str)) = (parent, stem) {
+            if let Ok(rd) = std::fs::read_dir(parent_dir) {
+                for ent in rd.filter_map(Result::ok) {
+                    let ep = ent.path();
+                    let is_sub = ep
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
+                        .unwrap_or(false);
+                    if is_sub {
+                        let ename = ep.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if ename.strip_prefix(&stem_str).map(|rest| rest.starts_with('.')).unwrap_or(false) {
+                            let _ = std::fs::remove_file(&ep);
                         }
                     }
                 }
             }
-        } else {
-            let lrc_sidecar = crate::lyrics::lrc_sidecar_path(&canon_pb);
-            if lrc_sidecar.is_file() {
-                let _ = std::fs::remove_file(&lrc_sidecar);
-            }
+        }
+    } else if let Some(lrc_sidecar) = pinned_lrc {
+        if lrc_sidecar.is_file() {
+            let _ = std::fs::remove_file(&lrc_sidecar);
         }
     }
     let (m_scan_seq, v_scan_seq) = {
@@ -4139,6 +4321,7 @@ fn epoch_now() -> u64 {
 async fn start_engine_update(state: &SharedBackend, automatic: bool) -> Result<(), String> {
     let proxy = {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         if st.updates.updating_ytdlp {
             return Ok(());
         }
@@ -4295,6 +4478,26 @@ pub async fn clear_download_history(
 }
 
 #[tauri::command]
+pub fn confirm_update_startup() -> Result<(), String> {
+    let Some(token) = std::env::args().find_map(|s| s.strip_prefix("--update-confirm=").map(str::to_owned))
+        else { return Ok(()) };
+    if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) { return Err("Invalid update marker".into()); }
+    let mut name = std::env::current_exe().map_err(|e| e.to_string())?.into_os_string();
+    name.push(format!(".ready.{token}"));
+    let target = PathBuf::from(&name);
+    let mut tmp_name = name;
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    let pid_text = std::process::id().to_string();
+    std::fs::write(&tmp, &pid_text).map_err(|e| e.to_string())?;
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&target, &pid_text).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn fetch_track_lyrics(
     title: String,
     artist: String,
@@ -4303,6 +4506,7 @@ pub async fn fetch_track_lyrics(
     file_path: Option<String>,
     save_to_file: bool,
     force_refresh: bool,
+    expected_identity: Option<String>,
     state: State<'_, SharedBackend>,
 ) -> Result<LyricsResponse, String> {
     let (proxy, m_dir, verified_pb) = {
@@ -4314,6 +4518,9 @@ pub async fn fetch_track_lyrics(
         };
         (st.config.proxy.clone(), resolve_music_dir(&st.config).0, pb)
     };
+    if let Some(path) = verified_pb.as_deref() {
+        crate::lyrics::check_identity(path, expected_identity.as_deref())?;
+    }
     let res = resolve_lyrics_for_track(
         &title,
         &artist,
@@ -4346,6 +4553,9 @@ pub async fn fetch_track_lyrics(
 pub async fn save_track_lyrics(
     file_path: String,
     raw_lrc: String,
+    expected_size: Option<u64>,
+    expected_modified: Option<u64>,
+    expected_identity: Option<String>,
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
     let (pb, m_dir) = {
@@ -4356,7 +4566,15 @@ pub async fn save_track_lyrics(
     if !pb.is_file() {
         return Err("Аудиофайл для сохранения .lrc не найден.".into());
     }
-    let saved = save_local_lrc(&pb, &raw_lrc)?;
+    let meta = std::fs::metadata(&pb).map_err(|e| e.to_string())?;
+    let modified = meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    if expected_size.is_some_and(|n| n != meta.len()) ||
+        expected_modified.is_some_and(|t| t > 0 && Some(t) != modified) {
+        return Err("Аудиофайл изменился. Скопируйте черновик и заново откройте трек.".into());
+    }
+    let saved = save_local_lrc(&pb, &raw_lrc, expected_identity.as_deref().ok_or("Нет идентификатора трека")?)?;
     let scan_seq = {
         let mut st = state.inner.lock().await;
         st.next_music_scan_seq()
@@ -4799,20 +5017,23 @@ fn filter_radio_candidates(
     filtered
 }
 
+static LIBRARY_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tauri::command]
 pub async fn reorganize_music_library_cmd(
     state: State<'_, SharedBackend>,
 ) -> Result<RuntimeSnapshot, String> {
+    let _operation = LIBRARY_EDIT.lock().await;
     let (m_dir, scan_seq) = {
         let mut st = state.inner.lock().await;
         let seq = st.next_music_scan_seq();
         (resolve_music_dir(&st.config).0, seq)
     };
     let srv_scan = state.media_server.clone();
-    let (moved, total, moved_map, errors, scanned) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let (moved, total, moved_map, errors) = reorganize_music_library_with_errors(&m_dir);
+    let (moved, total, moved_map, moved_records, errors, scanned) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (moved, total, moved_map, moved_records, errors) = reorganize_music_library_detailed(&m_dir);
         let scanned = scan_music_library(&m_dir, &srv_scan);
-        Ok((moved, total, moved_map, errors, scanned))
+        Ok((moved, total, moved_map, moved_records, errors, scanned))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -4861,6 +5082,28 @@ pub async fn reorganize_music_library_cmd(
         }
         if st.last_moved_paths.len() > 2000 {
             st.last_moved_paths = moved_map.clone();
+        }
+    }
+    if !moved_records.is_empty() {
+        for rec in moved_records {
+            let old_key = crate::library::norm_path_key(&rec.old_path);
+            for prev in &mut st.last_moved_records {
+                if crate::library::norm_path_key(&prev.new_path) == old_key
+                    && prev.new_identity == rec.old_identity
+                {
+                    prev.new_path = rec.new_path.clone();
+                    prev.new_identity = rec.new_identity.clone();
+                }
+            }
+            st.last_moved_records.retain(|prev| {
+                !(crate::library::norm_path_key(&prev.old_path) == old_key
+                    && prev.old_identity == rec.old_identity)
+            });
+            st.last_moved_records.push(rec);
+        }
+        if st.last_moved_records.len() > 2000 {
+            let excess = st.last_moved_records.len() - 2000;
+            st.last_moved_records.drain(0..excess);
         }
     }
     save_config(&st.config, Some(&st.config_path))?;
@@ -5651,6 +5894,7 @@ mod tests {
         let v_seq = st.next_video_scan_seq();
 
         let music_track = MediaLibraryTrack {
+            file_identity: None,
             id: "m1".into(),
             path: "C:\\Music\\m1.mp3".into(),
             filename: "m1.mp3".into(),
@@ -5673,6 +5917,7 @@ mod tests {
             track_number: None,
         };
         let video_track = MediaLibraryTrack {
+            file_identity: None,
             id: "v1".into(),
             path: "C:\\Videos\\v1.mp4".into(),
             filename: "v1.mp4".into(),
@@ -5830,6 +6075,7 @@ pub async fn music_automation(
 async fn sync_watched(state: &SharedBackend) -> Result<String, String> {
     let (lists, proxy, cb, cf, token) = {
         let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         if st.checking_music {
             return Err("Проверка уже запущена".into());
         }
@@ -5973,7 +6219,8 @@ pub async fn studio_task(
     }
     let video = matches!(operation.as_str(), "extract" | "clip" | "chapters");
     let (src, track, out, proxy, secondary) = {
-        let st = state.inner.lock().await;
+        let mut st = state.inner.lock().await;
+        st.require_runtime_ready()?;
         let library = if video {
             &st.video_library
         } else {
@@ -6181,5 +6428,52 @@ mod automation_tests {
         assert!(!audio_sponsorblock_enabled("sponsor"));
         assert!(!audio_sponsorblock_enabled("intro,outro"));
         assert!(!audio_sponsorblock_enabled(""));
+    }
+
+    #[test]
+    fn delete_verified_library_file_rejects_replaced_file_and_preserves_replacement_and_lrc() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("song.mp3");
+        let lrc = dir.path().join("song.lrc");
+        std::fs::write(&a, b"AAAA").unwrap();
+        std::fs::write(&lrc, b"LRC_A").unwrap();
+        let mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let id_a = crate::lyrics::file_identity(&a).expect("identity A");
+
+        // Replace A with B at the exact same path, size, and mtime.
+        std::fs::rename(&a, dir.path().join("moved_a.mp3")).unwrap();
+        std::fs::write(&a, b"BBBB").unwrap();
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(mtime).unwrap();
+        std::fs::write(&lrc, b"LRC_B").unwrap();
+        let id_b = crate::lyrics::file_identity(&a).expect("identity B");
+        assert_ne!(id_a, id_b);
+
+        assert!(delete_verified_library_file(&a, Some(&id_a)).is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"BBBB");
+        assert_eq!(std::fs::read(&lrc).unwrap(), b"LRC_B");
+
+        assert!(delete_verified_library_file(&a, None).is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"BBBB");
+
+        let (_is_vid, pinned) = delete_verified_library_file(&a, Some(&id_b)).expect("matching id deletes B");
+        assert!(!a.exists());
+        assert_eq!(pinned.as_deref(), Some(lrc.as_path()));
+    }
+
+    #[tokio::test]
+    async fn blocked_dependent_operations_fail_when_runtime_bundle_unhealthy() {
+        let backend = SharedBackend::new().await.expect("SharedBackend::new");
+        let mut st = backend.inner.lock().await;
+        st.dependencies = DependencyStatus {
+            yt_dlp_path: None,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            js_runtime: None,
+            ok: false,
+            bundle_error: Some("Комплект инструментов повреждён".into()),
+        };
+        let err = st.require_runtime_ready().expect_err("must block dependent operations");
+        assert!(err.contains("повреждён"));
+        assert_eq!(st.toast.as_ref().map(|t| t.severity.as_str()), Some("error"));
     }
 }

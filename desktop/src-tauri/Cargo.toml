@@ -1,6 +1,6 @@
 [package]
 name = "yt-downloader"
-version = "1.4.0"
+version = "1.4.3"
 description = "YT Downloader — Desktop YouTube & Music Studio (YouTube, YT Music, SoundCloud, Spotify)"
 authors = ["Pontropy"]
 license = "MIT"
@@ -35,4 +35,6 @@ url = "2"
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 winreg = "0.56"
+tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 xz2 = "0.1"

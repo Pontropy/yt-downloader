@@ -363,14 +363,16 @@ object LanSyncClient {
                             (existing.lyricsPath.isNullOrBlank() || !File(existing.lyricsPath).isFile)
                         ) {
                             val lrcUrl = buildTokenUrl(target.baseUrl, tr.lrcPath, target.token)
-                            val destLrc = LyricsClient.lrcSidecarForAudio(existingAudio)
                             val tmpLrc = File(stageDir, "backfill_${tr.index}.lrc.tmp")
                             if (runCatching { downloadToFile(lrcUrl, tmpLrc) }.isSuccess && tmpLrc.length() > 0L) {
                                 runCatching {
-                                    destLrc.parentFile?.mkdirs()
-                                    tmpLrc.copyTo(destLrc, overwrite = true)
+                                    val rawLrc = tmpLrc.readText(Charsets.UTF_8)
+                                    libraryRepository.saveLyricsForEntry(
+                                        entryId = existing.id,
+                                        rawText = rawLrc,
+                                        replace = false,
+                                    )
                                 }.onSuccess {
-                                    libraryRepository.attachLyricsFile(existing.id, destLrc.absolutePath)
                                     lyricsCount++
                                 }
                             }

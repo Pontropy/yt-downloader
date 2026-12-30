@@ -941,6 +941,7 @@ async fn backfill_pulled_extras(
     let mut lrc_inc = 0usize;
     let mut cov_inc = 0usize;
     if item.has_lrc {
+        let identity = crate::lyrics::file_identity(dest_file);
         let lrc_dest = lrc_sidecar_path(dest_file);
         if !lrc_dest.is_file() {
             let lrc_rel = item
@@ -955,7 +956,8 @@ async fn backfill_pulled_extras(
                     if let Ok(raw_bytes) = r.bytes().await {
                         if raw_bytes.len() <= 1_048_576 {
                             let txt = String::from_utf8_lossy(&raw_bytes);
-                            if !txt.trim().is_empty() && tokio::fs::write(&lrc_dest, txt.as_bytes()).await.is_ok() {
+                            if !txt.trim().is_empty() && identity.as_deref().is_some_and(|id|
+                                crate::lyrics::save_new_lrc(dest_file, &txt, id).is_ok()) {
                                 lrc_inc += 1;
                             }
                         }
@@ -1071,27 +1073,172 @@ pub async fn pull_tracks_from_phone_lan(
     .await
 }
 
-fn lan_dest_is_free(cand_path: &std::path::Path, require_free_lrc: bool) -> bool {
-    if cand_path.exists() {
-        return false;
+fn lan_dest_is_free(cand_path: &std::path::Path, is_audio: bool) -> bool {
+    if is_audio { crate::lyrics::free_audio_stem(cand_path) } else { !cand_path.exists() }
+}
+
+#[cfg(windows)]
+fn move_file_no_overwrite(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    // dwFlags = 0 forbids overwriting an existing target atomically on NTFS/FAT32/exFAT/SMB.
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    if require_free_lrc {
-        if lrc_sidecar_path(cand_path).exists() {
-            return false;
+}
+
+#[cfg(not(windows))]
+fn move_file_no_overwrite(_src: &std::path::Path, _dst: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "MoveFileExW unavailable"))
+}
+
+fn copy_file_create_new(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let expected_len = std::fs::metadata(src)?.len();
+    let mut dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    let res = (|| -> std::io::Result<()> {
+        let mut src_file = std::fs::File::open(src)?;
+        let copied = std::io::copy(&mut src_file, &mut dst_file)?;
+        dst_file.flush()?;
+        dst_file.sync_all()?;
+        if copied != expected_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("Неполное копирование: {copied} из {expected_len} байт"),
+            ));
         }
-        if let (Some(parent), Some(stem)) = (cand_path.parent(), cand_path.file_stem()) {
-            let cand_ext = cand_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            for other_ext in ["mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"] {
-                if !other_ext.eq_ignore_ascii_case(cand_ext) {
-                    let sib = parent.join(format!("{}.{}", stem.to_string_lossy(), other_ext));
-                    if sib.exists() {
-                        return false;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(dst);
+    }
+    res
+}
+
+fn publish_lan_part_with_linker<FL, FM>(
+    part: &std::path::Path,
+    target_folder: &std::path::Path,
+    safe_name: &str,
+    artist: &str,
+    ext: &str,
+    initial_name: &str,
+    initial_dest: &std::path::Path,
+    require_free_lrc: bool,
+    mut hard_linker: FL,
+    mut no_overwrite_mover: FM,
+) -> Result<(String, PathBuf), String>
+where
+    FL: FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    FM: FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+{
+    let mut cur_name = initial_name.to_string();
+    let mut cur_dest = initial_dest.to_path_buf();
+    let mut last_err: Option<String> = None;
+
+    for _attempt in 0..32 {
+        if !lan_dest_is_free(&cur_dest, require_free_lrc) {
+            let (next_name, next_dest) =
+                find_unique_lan_dest(target_folder, safe_name, artist, ext, require_free_lrc);
+            cur_name = next_name;
+            cur_dest = next_dest;
+        }
+        match hard_linker(part, &cur_dest) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(part);
+                return Ok((cur_name, cur_dest));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let (next_name, next_dest) =
+                    find_unique_lan_dest(target_folder, safe_name, artist, ext, require_free_lrc);
+                cur_name = next_name;
+                cur_dest = next_dest;
+                continue;
+            }
+            Err(link_err) => {
+                // Hardlinks unsupported (e.g. FAT32/exFAT/SMB) — fall back safely without overwriting or losing `part`.
+                match no_overwrite_mover(part, &cur_dest) {
+                    Ok(()) => return Ok((cur_name, cur_dest)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let (next_name, next_dest) = find_unique_lan_dest(
+                            target_folder,
+                            safe_name,
+                            artist,
+                            ext,
+                            require_free_lrc,
+                        );
+                        cur_name = next_name;
+                        cur_dest = next_dest;
+                        continue;
                     }
+                    Err(_move_err) => match copy_file_create_new(part, &cur_dest) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(part);
+                            return Ok((cur_name, cur_dest));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let (next_name, next_dest) = find_unique_lan_dest(
+                                target_folder,
+                                safe_name,
+                                artist,
+                                ext,
+                                require_free_lrc,
+                            );
+                            cur_name = next_name;
+                            cur_dest = next_dest;
+                            continue;
+                        }
+                        Err(copy_err) => {
+                            last_err = Some(format!(
+                                "Не удалось сохранить файл {} (hardlink: {link_err}; copy: {copy_err}). Временный файл сохранён: {}",
+                                cur_dest.display(),
+                                part.display()
+                            ));
+                            break;
+                        }
+                    },
                 }
             }
         }
     }
-    true
+
+    Err(last_err.unwrap_or_else(|| {
+        format!(
+            "Имя файла постоянно занято. Временный файл сохранён: {}",
+            part.display()
+        )
+    }))
+}
+
+fn publish_lan_part_safely(
+    part: &std::path::Path,
+    target_folder: &std::path::Path,
+    safe_name: &str,
+    artist: &str,
+    ext: &str,
+    initial_name: &str,
+    initial_dest: &std::path::Path,
+    require_free_lrc: bool,
+) -> Result<(String, PathBuf), String> {
+    publish_lan_part_with_linker(
+        part,
+        target_folder,
+        safe_name,
+        artist,
+        ext,
+        initial_name,
+        initial_dest,
+        require_free_lrc,
+        |src, dst| std::fs::hard_link(src, dst),
+        move_file_no_overwrite,
+    )
 }
 
 fn find_unique_lan_dest(
@@ -1254,8 +1401,8 @@ pub async fn pull_tracks_from_phone_lan_selective(
                 }
             }
         }
-        // Check previously collision-suffixed copies (e.g. "Intro (2).wav") so repeat syncs don't create (3), (4)...
-        if existing_match_dest.is_none() && metadata_rejected {
+        // Check previously collision-suffixed copies (e.g. "Intro (2).wav") even if the original conflict disappeared.
+        if existing_match_dest.is_none() {
             let base_low = safe_name.to_lowercase();
             let alt_base_low = alt_artist_name
                 .as_deref()
@@ -1330,7 +1477,7 @@ pub async fn pull_tracks_from_phone_lan_selective(
             continue;
         }
 
-        let require_free_lrc = !is_vid && item.has_lrc;
+        let require_free_lrc = !is_vid;
         if !lan_dest_is_free(&dest, require_free_lrc) {
             let (unique_name, unique_dest) =
                 find_unique_lan_dest(&target_folder, &safe_name, &item.artist, ext, require_free_lrc);
@@ -1359,7 +1506,7 @@ pub async fn pull_tracks_from_phone_lan_selective(
                 item.title
             ));
         }
-        let part = target_folder.join(format!(".{final_filename}.part"));
+        let part = target_folder.join(format!(".{final_filename}.{}.part", uuid::Uuid::new_v4()));
         let mut out_file = tokio::fs::File::create(&part)
             .await
             .map_err(|e| format!("Не удалось создать файл {}: {e}", part.display()))?;
@@ -1388,13 +1535,30 @@ pub async fn pull_tracks_from_phone_lan_selective(
             let _ = tokio::fs::remove_file(&part).await;
             return Err(err_msg);
         }
-        if tokio::fs::rename(&part, &dest).await.is_err() {
-            if let Err(e) = tokio::fs::copy(&part, &dest).await {
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(format!("Не удалось сохранить файл {}: {e}", dest.display()));
-            }
-            let _ = tokio::fs::remove_file(&part).await;
-        }
+        let part_publish = part.clone();
+        let target_folder_publish = target_folder.clone();
+        let safe_name_publish = safe_name.clone();
+        let artist_publish = item.artist.clone();
+        let ext_publish = ext.to_string();
+        let final_name_publish = final_filename.clone();
+        let dest_publish = dest.clone();
+        let require_free_lrc_publish = !is_vid;
+        let (published_name, published_dest) = tokio::task::spawn_blocking(move || {
+            publish_lan_part_safely(
+                &part_publish,
+                &target_folder_publish,
+                &safe_name_publish,
+                &artist_publish,
+                &ext_publish,
+                &final_name_publish,
+                &dest_publish,
+                require_free_lrc_publish,
+            )
+        })
+        .await
+        .map_err(|e| format!("Ошибка публикации файла: {e}"))??;
+        final_filename = published_name;
+        dest = published_dest;
 
         seen_names.insert(final_filename.to_ascii_lowercase());
         seen_names.insert(dedup_key);
@@ -1574,6 +1738,16 @@ mod tests {
         assert_eq!(std::fs::read(&expected_mp3).unwrap(), b"PHONE_MP3_DATA_999");
         assert_eq!(std::fs::read_to_string(&expected_lrc).unwrap(), "[00:02.50]Phone lyric\n");
         assert_eq!(std::fs::read(&expected_cov).unwrap().len(), 300);
+
+        // A different format now owns the original stem. Repeat sync must find (2).
+        let numbered = expected_mp3.with_file_name("Phone Track (2).mp3");
+        std::fs::rename(&expected_mp3, &numbered).unwrap();
+        std::fs::write(expected_mp3.with_extension("flac"), b"foreign").unwrap();
+        let repeated = pull_tracks_from_phone_lan(&base_url, &token, &manifest, &dst_dir, true, &existing)
+            .await.unwrap();
+        assert_eq!(repeated.downloaded_tracks, 0);
+        assert_eq!(repeated.skipped_existing, 1);
+        assert!(!expected_mp3.with_file_name("Phone Track (3).mp3").exists());
 
         mgr.stop();
         let _ = std::fs::remove_dir_all(&src_dir);
@@ -2073,6 +2247,9 @@ mod tests {
         std::fs::write(dir.join("Artist - Track.lrc"), b"[00:01.00]Foreign").unwrap();
         let (name, _path) = find_unique_lan_dest(&dir, "Track", "Artist", "mp3", true);
         assert_ne!(name, "Artist - Track.mp3", "must skip stem with occupied .lrc");
+        std::fs::write(dir.join("Intro.flac"), b"music").unwrap();
+        assert!(!lan_dest_is_free(&dir.join("Intro.mp3"), true));
+        assert!(!lan_dest_is_free(&dir.join("Artist - Track.mp3"), true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2120,5 +2297,120 @@ mod tests {
         assert_eq!(pull.skipped_existing, 1);
         assert_eq!(pull.downloaded_videos, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lan_publish_fallback_without_hardlinks_preserves_file_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let part1 = dir.path().join(".song.1.part");
+        let existing = dir.path().join("song.mp3");
+        std::fs::write(&part1, b"COMPLETE_PAYLOAD_1").unwrap();
+
+        // Hardlink unsupported -> fallback publishes cleanly and removes .part.
+        let (name1, dest1) = publish_lan_part_with_linker(
+            &part1,
+            dir.path(),
+            "song",
+            "",
+            "mp3",
+            "song.mp3",
+            &existing,
+            true,
+            |_s, _d| Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no hardlinks")),
+            |_s, _d| Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "force create_new")),
+        )
+        .expect("create_new fallback must publish downloaded file");
+        assert_eq!(name1, "song.mp3");
+        assert_eq!(std::fs::read(&dest1).unwrap(), b"COMPLETE_PAYLOAD_1");
+        assert!(!part1.exists());
+
+        // Concurrent collision on dest -> MUST NOT overwrite existing, publishes to song (2).mp3.
+        let part2 = dir.path().join(".song.2.part");
+        std::fs::write(&part2, b"COMPLETE_PAYLOAD_2").unwrap();
+        let mut first_race = true;
+        let (name2, dest2) = publish_lan_part_with_linker(
+            &part2,
+            dir.path(),
+            "song",
+            "",
+            "mp3",
+            "song.mp3",
+            &existing,
+            true,
+            |_s, _d| {
+                if first_race {
+                    first_race = false;
+                    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "race"))
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no hardlinks"))
+                }
+            },
+            move_file_no_overwrite,
+        )
+        .expect("collision must pick unique name without losing part");
+        assert_eq!(name2, "song (2).mp3");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"COMPLETE_PAYLOAD_1");
+        assert_eq!(std::fs::read(&dest2).unwrap(), b"COMPLETE_PAYLOAD_2");
+        assert!(!part2.exists());
+    }
+
+    #[tokio::test]
+    async fn lan_pull_deduplicates_numbered_variant_after_original_conflict_disappears() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let wav = src_dir.path().join("Intro.wav");
+        let mut bytes = Vec::with_capacity(44 + 8000 * 5);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36u32 + 8000 * 5).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8000u32.to_le_bytes());
+        bytes.extend_from_slice(&8000u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(8000u32 * 5).to_le_bytes());
+        bytes.resize(44 + 8000 * 5, 128);
+        std::fs::write(&wav, &bytes).unwrap();
+
+        // Only the numbered copy exists; the original conflicting Intro.wav disappeared.
+        let numbered = dst_dir.path().join("Intro (2).wav");
+        std::fs::write(&numbered, &bytes).unwrap();
+
+        let track = MediaLibraryTrack {
+            id: "intro_num".into(),
+            path: wav.to_string_lossy().to_string(),
+            filename: "Intro.wav".into(),
+            title: "Intro".into(),
+            artist: "Band".into(),
+            album: String::new(),
+            format: "WAV".into(),
+            duration_seconds: 5,
+            size_bytes: bytes.len() as u64,
+            ..Default::default()
+        };
+        let mgr = LanSyncManager::new();
+        let snap = mgr.start(&[track], &[], &[], ProfileBackup::default()).await.unwrap();
+        let base_url = format!("http://127.0.0.1:{}", snap.port);
+        let (_, _, manifest) = fetch_phone_lan_manifest(&base_url, Some(&snap.token)).await.unwrap();
+        let res = pull_tracks_from_phone_lan_selective(
+            &base_url,
+            &snap.token,
+            &manifest,
+            dst_dir.path(),
+            dst_dir.path(),
+            false,
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.skipped_existing, 1);
+        assert_eq!(res.downloaded_tracks, 0);
+        assert!(!dst_dir.path().join("Intro.wav").exists());
+        mgr.stop();
     }
 }

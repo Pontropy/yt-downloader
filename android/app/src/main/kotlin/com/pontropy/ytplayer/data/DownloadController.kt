@@ -44,7 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
-private class EngineProcessException(cause: Throwable) : Exception(cause.message, cause)
+internal class EngineProcessException(cause: Throwable) : Exception(cause.message, cause)
 
 @kotlinx.serialization.Serializable
 enum class QueueItemStatus {
@@ -1694,13 +1694,18 @@ class DownloadController(
 
     private val recovery = (storageDirOverride ?: context?.noBackupFilesDir)?.let(::QueueRecovery)
     private val _queue = MutableStateFlow(recovery?.load().orEmpty())
+    private fun checkpointQueue() {
+        recovery?.let { disk ->
+            synchronized(disk) {
+                runCatching { disk.store(_queue.value) }
+                    .onFailure { appendLog("Не удалось сохранить очередь: " + it.message) }
+            }
+        }
+    }
     init {
         recovery?.let { disk ->
             appScope.launch(Dispatchers.IO) {
-                _queue.map { disk.snapshot(it) }.distinctUntilChanged().collect { rows ->
-                    runCatching { disk.store(rows) }
-                        .onFailure { android.util.Log.w("YTQueue", "Queue checkpoint failed") }
-                }
+                _queue.map { disk.snapshot(it) }.distinctUntilChanged().collect { checkpointQueue() }
             }
         }
     }
@@ -3081,6 +3086,11 @@ class DownloadController(
         }
     }
 
+    internal var onBeforeRecordErrorForTest: ((String) -> Unit)? = null
+
+    private fun canonicalPathSafe(file: File): String =
+        runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+
     suspend fun retryExportSuspend(itemId: String): PublicExportResult {
         var claimed = false
         _retryingExportIds.update { cur ->
@@ -3133,6 +3143,7 @@ class DownloadController(
             }
             val failedPresentIds = mutableListOf<String>()
             val failureMessages = mutableListOf<String>()
+            val remainingPendingIds = targetIds.toMutableList()
             var exportedCount = 0
             var lastResult = PublicExportResult(PublicExportState.INTERNAL_ONLY)
             for (entry in entriesToExport) {
@@ -3147,6 +3158,25 @@ class DownloadController(
                 } else {
                     exportedCount++
                     lastResult = res
+                    remainingPendingIds.remove(entry.id)
+                    val remainingSnapshot = remainingPendingIds.toList()
+                    val allCleared = remainingSnapshot.isEmpty()
+                    _queue.update { list ->
+                        list.map { q ->
+                            if (q.id == itemId) {
+                                q.copy(
+                                    status = if (allCleared) QueueItemStatus.DONE else QueueItemStatus.EXPORT_FAILED,
+                                    stageLabel = if (allCleared) "Готово" else "Частичный экспорт",
+                                    errorMessage = if (allCleared) null else q.errorMessage,
+                                    pendingExportEntryIds = remainingSnapshot,
+                                    savedInternally = true,
+                                )
+                            } else {
+                                q
+                            }
+                        }
+                    }
+                    withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { checkpointQueue() }
                 }
             }
 
@@ -3208,6 +3238,7 @@ class DownloadController(
             return lastResult
         } finally {
             _retryingExportIds.update { it - itemId }
+            withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { checkpointQueue() }
         }
     }
 
@@ -3237,8 +3268,10 @@ class DownloadController(
                 ?: return Result.failure(IllegalStateException("Задача не найдена"))
             val lrcSrc = item.pendingLyricsPath
                 ?: return Result.failure(IllegalStateException("Нет сохранённого текста для повтора"))
-            val targetEntryId = item.savedEntryIds.firstOrNull()
-                ?: return Result.failure(IllegalStateException("Трек не найден в медиатеке"))
+            val lrcSrcCanon = canonicalPathSafe(File(lrcSrc))
+            val targetEntryId = item.savedEntryIds.firstOrNull { id ->
+                libraryRepository.pendingLyricsFor(id)?.let(::canonicalPathSafe) == lrcSrcCanon
+            } ?: return Result.failure(IllegalStateException("Резервный текст для этого трека не найден"))
             val res = libraryRepository.retryImportLyrics(targetEntryId, lrcSrc)
             res.onSuccess {
                 _queue.update { list ->
@@ -3263,6 +3296,7 @@ class DownloadController(
             return res
         } finally {
             _retryingLyricsIds.update { it - itemId }
+            withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { checkpointQueue() }
         }
     }
 
@@ -3278,29 +3312,17 @@ class DownloadController(
         }
     }
 
-    private fun cleanupPendingLyricsFile(path: String?) {
-        if (path.isNullOrBlank()) return
-        runCatching {
-            val f = File(path)
-            if (f.isFile && f.parentFile?.name == "pending_lyrics") {
-                f.delete()
-            }
-        }
-    }
-
     fun removeItem(itemId: String) {
-        val removedPaths = mutableListOf<String?>()
-        synchronized(queueLock) {
-            _queue.update { list ->
-                list.filterNot {
-                    val drop = it.id == itemId && it.status != QueueItemStatus.DOWNLOADING
-                    if (drop) removedPaths.add(it.pendingLyricsPath)
-                    drop
-                }
+        // A pending LRC belongs to its library entry, not to the temporary queue card.
+        val removed = synchronized(queueLock) {
+            val current = _queue.value
+            val shouldRemove = current.any { it.id == itemId && it.status != QueueItemStatus.DOWNLOADING }
+            if (shouldRemove) _queue.update { list ->
+                list.filterNot { it.id == itemId && it.status != QueueItemStatus.DOWNLOADING }
             }
+            shouldRemove
         }
-        removedPaths.forEach(::cleanupPendingLyricsFile)
-        if (removedPaths.isNotEmpty()) DownloadParts.clear(cacheDirSafe, itemId, activeStagingSet())
+        if (removed) DownloadParts.clear(cacheDirSafe, itemId, activeStagingSet())
     }
 
     fun clearFinished(section: AppSection) {
@@ -3311,13 +3333,11 @@ class DownloadController(
             QueueItemStatus.ERROR,
             QueueItemStatus.CANCELLED,
         )
-        val removedPaths = mutableListOf<String?>()
         synchronized(queueLock) {
             _queue.update { list ->
                 val updated = list.filterNot {
                     val drop = it.section == section && it.status in clearableStatuses
                     if (drop) cleared.add(it.id)
-                    if (drop) removedPaths.add(it.pendingLyricsPath)
                     drop
                 }
                 val remainingIds = updated.map { it.id }.toSet()
@@ -3328,7 +3348,6 @@ class DownloadController(
                 updated
             }
         }
-        removedPaths.forEach(::cleanupPendingLyricsFile)
         cleared.forEach { DownloadParts.clear(cacheDirSafe, it, activeStagingSet()) }
     }
 
@@ -3586,23 +3605,17 @@ class DownloadController(
 
     private fun claimNextPendingItemAndMarkActive(activeWorkers: AtomicInteger): QueueItem? =
         synchronized(queueLock) {
-            var claimed: QueueItem? = null
-            _queue.update { list ->
+            var claimed: QueueItem
+            do {
+                val list = _queue.value
                 val idx = list.indexOfFirst { it.status == QueueItemStatus.PENDING }
-                if (idx == -1) {
-                    claimed = null
-                    list
-                } else {
-                    val updatedItem = list[idx].copy(
-                        status = QueueItemStatus.DOWNLOADING,
-                        stageLabel = "Подготовка...",
-                    )
-                    claimed = updatedItem
-                    activeProcessIds.add(updatedItem.id)
-                    activeWorkers.incrementAndGet()
-                    list.toMutableList().apply { set(idx, updatedItem) }
-                }
-            }
+                if (idx < 0) return@synchronized null
+                claimed = list[idx].copy(status = QueueItemStatus.DOWNLOADING, stageLabel = "Подготовка...")
+                val updated = list.toMutableList()
+                updated[idx] = claimed
+            } while (!_queue.compareAndSet(list, updated))
+            activeProcessIds.add(claimed.id)
+            activeWorkers.incrementAndGet()
             claimed
         }
 
@@ -3948,7 +3961,7 @@ class DownloadController(
             var failedExport: PublicExportResult? = null
             val lyricsWarnings = mutableListOf<String>()
             var pendingLyricsBackupPath: String? = null
-            for ((partIdx, partFile) in outputFiles.withIndex()) {
+            for (partFile in outputFiles) {
                 val baseTitle = if (outputFiles.size > 1) {
                     partFile.nameWithoutExtension
                 } else {
@@ -4008,7 +4021,7 @@ class DownloadController(
 
                 val importRes = libraryRepository.importDownloadedFileWithExportStatus(
                     stagedFile = partFile,
-                    subtitleFile = if (outputFiles.size == 1 && partIdx == 0) subFile else null,
+                    subtitleFile = subFile,
                     lyricsFile = lrcFile,
                     title = baseTitle,
                     artist = itemArtist,
@@ -4055,92 +4068,52 @@ class DownloadController(
                     }
                     PublicExportState.INTERNAL_ONLY -> Unit
                 }
-                if (partIdx == 0) {
-                    historyRepository.recordCompletedDownload(
-                        url = next.url,
-                        title = entry.title,
-                        artist = entry.artist,
-                        album = entry.album,
-                        section = next.section.id,
-                        qualityId = next.quality.id,
-                        audioCode = next.audioCode,
-                        file = File(entry.filePath),
-                    )
+            }
+            val entry = requireNotNull(lastEntry)
+            val errMsg = failedExport?.let { it.errorMessage ?: "Не удалось экспортировать в выбранную папку" }
+            val label = when {
+                errMsg != null -> "Сохранено в приложении"
+                anyExported -> "Готово"
+                else -> "Сохранено в приложении"
+            }
+            val committed = synchronized(queueLock) {
+                val (cancelled, stale) = checkCancelState()
+                if (cancelled || stale || _queue.value.none { it.id == next.id && it.status == QueueItemStatus.DOWNLOADING }) {
+                    false
+                } else {
+                    _queue.update { list ->
+                        list.map { q ->
+                            if (q.id != next.id) q else q.copy(
+                                title = entry.title, artist = entry.artist, thumbnailUrl = entry.thumbnailUrl,
+                                durationSeconds = entry.durationSeconds,
+                                status = if (errMsg == null) QueueItemStatus.DONE else QueueItemStatus.EXPORT_FAILED,
+                                progressPercent = 100f, stageLabel = label, errorMessage = errMsg,
+                                savedEntryIds = importedIds.toList(), pendingExportEntryIds = failedExportEntryIds.toList(),
+                                savedInternally = true, warningMessage = lyricsWarnings.takeIf { it.isNotEmpty() }?.joinToString("; "),
+                                pendingLyricsPath = pendingLyricsBackupPath,
+                            )
+                        }
+                    }
+                    true
                 }
             }
-            val entry = lastEntry!!
-
-            val combinedLyricsWarning = lyricsWarnings.takeIf { it.isNotEmpty() }?.joinToString("; ")
-            val exportFailure = failedExport
-            val (userCancelledBeforeCommit, supersededBeforeCommit) = checkCancelState()
-            if (userCancelledBeforeCommit || supersededBeforeCommit) {
+            if (!committed) {
                 importedIds.forEach { id -> runCatching { libraryRepository.deleteEntry(id) } }
-                if (userCancelledBeforeCommit) {
-                    updateItemStatusIfActive(next.id, attemptToken, QueueItemStatus.CANCELLED, stage = "Отменено")
-                    refreshAggregateProgress("Загрузка отменена", -1L)
-                    appendLog("Отменено: ${next.displayTitle}")
-                }
                 return null
             }
-            if (exportFailure != null) {
-                val errMsg = exportFailure.errorMessage ?: "Не удалось экспортировать в выбранную папку"
-                stagingDir.deleteRecursively()
-                DownloadParts.clear(cacheDirSafe, next.id, activeStagingSet() - stagingDir.canonicalFile)
-                _queue.update { list ->
-                    list.map {
-                        if (it.id == next.id) {
-                            it.copy(
-                                title = entry.title,
-                                artist = entry.artist,
-                                thumbnailUrl = entry.thumbnailUrl,
-                                durationSeconds = entry.durationSeconds,
-                                status = QueueItemStatus.EXPORT_FAILED,
-                                progressPercent = 100f,
-                                stageLabel = "Сохранено в приложении",
-                                errorMessage = errMsg,
-                                savedEntryIds = importedIds,
-                                pendingExportEntryIds = failedExportEntryIds.toList(),
-                                savedInternally = true,
-                                warningMessage = combinedLyricsWarning,
-                                pendingLyricsPath = pendingLyricsBackupPath,
-                            )
-                        } else {
-                            it
-                        }
-                    }
-                }
-                refreshAggregateProgress("Сохранено в приложении · Экспорт не удался", 0L, completedPercent = 100f)
-                appendLog("Сохранено в приложении [${next.quality.shortLabel}], но экспорт не удался: $errMsg")
-            } else {
-                val doneLabel = if (anyExported) "Готово" else "Сохранено в приложении"
-                stagingDir.deleteRecursively()
-                DownloadParts.clear(cacheDirSafe, next.id, activeStagingSet() - stagingDir.canonicalFile)
-                _queue.update { list ->
-                    list.map {
-                        if (it.id == next.id) {
-                            it.copy(
-                                title = entry.title,
-                                artist = entry.artist,
-                                thumbnailUrl = entry.thumbnailUrl,
-                                durationSeconds = entry.durationSeconds,
-                                status = QueueItemStatus.DONE,
-                                progressPercent = 100f,
-                                stageLabel = doneLabel,
-                                errorMessage = null,
-                                savedEntryIds = importedIds,
-                                pendingExportEntryIds = emptyList(),
-                                savedInternally = true,
-                                warningMessage = combinedLyricsWarning,
-                                pendingLyricsPath = pendingLyricsBackupPath,
-                            )
-                        } else {
-                            it
-                        }
-                    }
-                }
-                refreshAggregateProgress("$doneLabel: ${entry.fileName}", 0L, completedPercent = 100f)
-                appendLog("$doneLabel [${next.quality.shortLabel}]: ${entry.fileName}")
-            }
+            if (errMsg != null || pendingLyricsBackupPath != null) checkpointQueue()
+            // Only a completed attempt can make the source appear in download history.
+            runCatching {
+                historyRepository.recordCompletedDownload(
+                    url = next.url, title = entry.title, artist = entry.artist, album = entry.album,
+                    section = next.section.id, qualityId = next.quality.id, audioCode = next.audioCode,
+                    file = File(entry.filePath),
+                )
+            }.onFailure { appendLog("История не сохранена: " + it.message) }
+            DownloadParts.clear(cacheDirSafe, next.id, activeStagingSet())
+            val message = if (errMsg == null) "$label: ${entry.fileName}" else "$label · Экспорт не удался: $errMsg"
+            refreshAggregateProgress(message, 0L, completedPercent = 100f)
+            appendLog(message)
             return null
         } catch (t: Throwable) {
             val (userCancelled, superseded) = checkCancelState()
@@ -4155,7 +4128,7 @@ class DownloadController(
                 return null
             }
             retainPartial = !userCancelled && !superseded
-            if (retainPartial) DownloadParts.retain(stagingDir) else stagingDir.deleteRecursively()
+            if (retainPartial) DownloadParts.retain(stagingDir) else DownloadParts.cleanup(stagingDir)
             if (superseded) {
                 // Superseded by a newer retryQueueItem() attempt — never overwrite its PENDING/DOWNLOADING state!
                 return null
@@ -4177,15 +4150,44 @@ class DownloadController(
                         ?: nonBlankLines.lastOrNull()
                         ?: innerErr.javaClass.simpleName
                     ).take(200)
+                onBeforeRecordErrorForTest?.invoke(next.id)
                 if (t is EngineProcessException && isEngineLaunchFailure(innerErr)) {
                     val launchErr = buildLaunchFailureReason(rawErr)
-                    updateItemStatus(next.id, QueueItemStatus.ERROR, error = launchErr, stage = "Ошибка запуска")
+                    val recorded = updateItemStatusIfActive(
+                        itemId = next.id,
+                        attemptToken = attemptToken,
+                        status = QueueItemStatus.ERROR,
+                        stage = "Ошибка запуска",
+                        error = launchErr,
+                    )
+                    if (!recorded) {
+                        val (lateCancel, lateSuperseded) = checkCancelState()
+                        if (lateCancel || lateSuperseded) {
+                            retainPartial = false
+                            DownloadParts.cleanup(stagingDir)
+                        }
+                        return null
+                    }
                     refreshAggregateProgress("Ошибка запуска: $launchErr", -1L)
                     appendLog("Ошибка запуска [${next.quality.shortLabel}]: $launchErr")
                     return launchErr
                 }
                 val errText = mapFriendlyError(rawErr)
-                updateItemStatus(next.id, QueueItemStatus.ERROR, error = errText, stage = "Ошибка")
+                val recorded = updateItemStatusIfActive(
+                    itemId = next.id,
+                    attemptToken = attemptToken,
+                    status = QueueItemStatus.ERROR,
+                    stage = "Ошибка",
+                    error = errText,
+                )
+                if (!recorded) {
+                    val (lateCancel, lateSuperseded) = checkCancelState()
+                    if (lateCancel || lateSuperseded) {
+                        retainPartial = false
+                        DownloadParts.cleanup(stagingDir)
+                    }
+                    return null
+                }
                 refreshAggregateProgress("Ошибка: $errText", -1L)
                 appendLog("Ошибка [${next.quality.shortLabel}]: $errText")
                 return null
@@ -4204,7 +4206,7 @@ class DownloadController(
                 }
             }
             activeStagingDirs.remove(procId)
-            if (!retainPartial) stagingDir.deleteRecursively()
+            if (!retainPartial) DownloadParts.cleanup(stagingDir)
         }
     }
 
@@ -4213,20 +4215,26 @@ class DownloadController(
         attemptToken: String,
         status: QueueItemStatus,
         stage: String,
-    ) {
+        error: String? = null,
+        allowCancelled: Boolean = false,
+    ): Boolean {
         synchronized(queueLock) {
-            if (activeAttemptTokens[itemId] != attemptToken) return
+            if (activeAttemptTokens[itemId] != attemptToken) return false
+            if (!allowCancelled && status != QueueItemStatus.CANCELLED && itemId in cancelledIds) return false
+            var updated = false
             _queue.update { list ->
                 list.map { item ->
                     if (item.id == itemId &&
                         (item.status == QueueItemStatus.PENDING || item.status == QueueItemStatus.DOWNLOADING)
                     ) {
-                        item.copy(status = status, stageLabel = stage, errorMessage = null)
+                        updated = true
+                        item.copy(status = status, stageLabel = stage, errorMessage = error)
                     } else {
                         item
                     }
                 }
             }
+            return updated
         }
     }
 

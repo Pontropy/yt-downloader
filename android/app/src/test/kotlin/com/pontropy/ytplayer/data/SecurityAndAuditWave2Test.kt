@@ -97,7 +97,7 @@ class SecurityAndAuditWave2Test {
             releaseName = "YT Downloader v1.3.6",
             notes = "Fixed playback crash on Android 14.0.0 devices.",
         )
-        assertEquals("v1.3.6", proseOnly)
+        assertEquals("", proseOnly)
     }
 
     @Test

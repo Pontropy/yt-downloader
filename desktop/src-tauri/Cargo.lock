@@ -5586,7 +5586,7 @@ dependencies = [
 
 [[package]]
 name = "yt-downloader"
-version = "1.4.0"
+version = "1.4.3"
 dependencies = [
  "arboard",
  "bytes",
@@ -5605,10 +5605,12 @@ dependencies = [
  "tar",
  "tauri",
  "tauri-build",
+ "tempfile",
  "tokio",
  "url",
  "urlencoding",
  "uuid",
+ "windows-sys 0.61.2",
  "winreg",
  "xz2",
 ]

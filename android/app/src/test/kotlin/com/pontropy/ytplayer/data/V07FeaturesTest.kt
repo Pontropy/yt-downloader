@@ -472,13 +472,13 @@ class V07FeaturesTest {
         """.trimIndent()
         val parsed = VersionComparator.parseGitHubReleaseJson(raw, currentVersion = "0.7.1")
         assertNotNull(parsed)
-        assertEquals("v1.3.2", parsed?.tagName)
+        assertEquals("", parsed?.tagName)
         assertEquals("v1.3.2", parsed?.releaseName)
         assertEquals("", parsed?.notes)
         assertEquals("YT-Downloader.apk", parsed?.apkName)
         assertEquals("https://example.com/YT-Downloader.apk", parsed?.apkUrl)
         assertEquals(200L, parsed?.apkSizeBytes)
-        assertTrue(parsed?.isNewerThanCurrent == true)
+        assertTrue("Desktop tag alone cannot trigger an Android update", parsed?.isNewerThanCurrent == false)
     }
 
     @Test

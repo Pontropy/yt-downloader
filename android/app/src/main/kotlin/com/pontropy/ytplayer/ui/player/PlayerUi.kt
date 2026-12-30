@@ -277,7 +277,8 @@ fun FullPlayerOverlay(
     var showSubtitleTracksDialog by rememberSaveable { mutableStateOf(false) }
     var showSyncedLyrics by rememberSaveable { mutableStateOf(false) }
     var showQueueDialog by rememberSaveable { mutableStateOf(false) }
-    var showLyricsEditorDialog by rememberSaveable { mutableStateOf(false) }
+    var showLyricsEditorDialog by remember { mutableStateOf(false) }
+    var editorOpenSnapshot by remember { mutableStateOf<com.pontropy.ytplayer.player.LyricsEditorOpenSnapshot?>(null) }
     val visualizerBars by controller.visualizerBars.collectAsStateWithLifecycle()
 
     DisposableEffect(activity) {
@@ -791,8 +792,18 @@ fun FullPlayerOverlay(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                 ) {
                                     if (!entry.isRemoteStream && entry.filePath.isNotBlank()) {
+                                        val lyricsReady = state.lyricsEntryId == entry.id && !state.lyricsLoading
                                         IconButton(
-                                            onClick = { showLyricsEditorDialog = true },
+                                            onClick = {
+                                                val snap = controller.prepareLyricsEditorOpen(entry)
+                                                if (snap != null) {
+                                                    editorOpenSnapshot = snap
+                                                    showLyricsEditorDialog = true
+                                                } else {
+                                                    Toast.makeText(context, "Дождитесь загрузки текста песни", Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
+                                            enabled = lyricsReady,
                                             modifier = Modifier.size(32.dp),
                                         ) {
                                             Icon(
@@ -1148,28 +1159,32 @@ fun FullPlayerOverlay(
         )
     }
 
-    if (showLyricsEditorDialog) {
-        val editorTargetSnapshot = remember(showLyricsEditorDialog) { entry }
-        val editorInitialSnapshot = remember(showLyricsEditorDialog) {
-            state.lyricsRawText
-                ?: if (state.lyricsSynced) {
-                    state.subtitleCues.joinToString("\n") { "${LyricsClient.formatLrcTimestamp(it.startMs)} ${it.text}" }
-                } else {
-                    state.subtitleCues.joinToString("\n") { it.text }
-                }
-        }
+    val activeEditorSnap = editorOpenSnapshot
+    if (showLyricsEditorDialog && activeEditorSnap != null) {
+        val editorTargetSnapshot = activeEditorSnap.entry
         LyricsEditorDialog(
             entryId = editorTargetSnapshot.id,
-            initialText = editorInitialSnapshot,
+            initialText = activeEditorSnap.initialText,
             isTargetTrackActive = state.currentEntry?.id == editorTargetSnapshot.id,
             positionMsFlow = positionMsFlow,
+            onDraftChange = { draft -> controller.rememberLyricsDraft(editorTargetSnapshot.id, draft) },
             onSave = { rawLrc ->
-                controller.saveManualLyrics(rawLrc, targetEntry = editorTargetSnapshot) { ok, msg ->
+                controller.saveManualLyrics(
+                    rawLrc,
+                    targetEntry = editorTargetSnapshot,
+                    expectedRevision = activeEditorSnap.expectedRevision,
+                ) { ok, msg ->
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    if (ok) showLyricsEditorDialog = false
+                    if (ok) {
+                        showLyricsEditorDialog = false
+                        editorOpenSnapshot = null
+                    }
                 }
             },
-            onDismiss = { showLyricsEditorDialog = false },
+            onDismiss = {
+                showLyricsEditorDialog = false
+                editorOpenSnapshot = null
+            },
         )
     }
 
@@ -2015,6 +2030,7 @@ private fun LyricsEditorDialog(
     initialText: String,
     isTargetTrackActive: Boolean = true,
     positionMsFlow: StateFlow<Long>,
+    onDraftChange: (String) -> Unit = {},
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -2105,6 +2121,7 @@ private fun LyricsEditorDialog(
                             activeLineIdx = maxNewIdx
                         }
                         editorText = newText
+                        onDraftChange(newText)
                     },
                     placeholder = { Text("[00:12.50] Первая строка...") },
                     minLines = 7,

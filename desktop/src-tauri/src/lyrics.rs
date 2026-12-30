@@ -40,8 +40,96 @@ struct LrcLibRecord {
     synced_lyrics: Option<String>,
 }
 
+pub const AUDIO_EXTS: &[&str] = &["mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"];
+
+pub fn file_identity(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let file = fs::File::open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The owned handle and the output buffer remain valid throughout this call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 { return None; }
+        Some(format!("{:x}:{:08x}{:08x}:{:08x}{:08x}", info.dwVolumeSerialNumber,
+            info.nFileIndexHigh, info.nFileIndexLow, info.ftCreationTime.dwHighDateTime,
+            info.ftCreationTime.dwLowDateTime))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.metadata().ok()?;
+        Some(format!("{}:{}", m.dev(), m.ino()))
+    }
+}
+
+pub fn check_identity(path: &Path, expected: Option<&str>) -> Result<(), String> {
+    let live = file_identity(path);
+    if expected.is_none() || live.as_deref() != expected {
+        return Err("Файл изменился или перемещён. Обновите медиатеку.".into());
+    }
+    Ok(())
+}
+
+pub fn free_audio_stem(path: &Path) -> bool {
+    !path.exists() && !path.with_extension("lrc").exists() && !qualified_lrc(path).exists()
+        && !AUDIO_EXTS.iter().any(|ext| path.with_extension(ext).exists())
+}
+
+fn qualified_lrc(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lrc");
+    PathBuf::from(name)
+}
+
+pub fn has_conflicting_audio_sibling(audio_path: &Path) -> bool {
+    let ext = audio_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if AUDIO_EXTS.iter().any(|other|
+        !ext.eq_ignore_ascii_case(other) && audio_path.with_extension(other).exists()) {
+        return true;
+    }
+    let Some(parent) = audio_path.parent() else { return false };
+    let Some(stem) = audio_path.file_stem().and_then(|s| s.to_str()) else { return false };
+    let Ok(rd) = fs::read_dir(parent) else { return false };
+    for entry in rd.filter_map(Result::ok) {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(pe) = p.extension().and_then(|e| e.to_str()) else { continue };
+        let Some(ps) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        if AUDIO_EXTS.iter().any(|a| pe.eq_ignore_ascii_case(a))
+            && ps.eq_ignore_ascii_case(stem)
+            && !pe.eq_ignore_ascii_case(ext)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn lrc_sidecar_path(audio_path: &Path) -> PathBuf {
-    audio_path.with_extension("lrc")
+    let qualified = qualified_lrc(audio_path);
+    if qualified.exists() || has_conflicting_audio_sibling(audio_path) {
+        qualified
+    } else {
+        audio_path.with_extension("lrc")
+    }
+}
+
+/// Resolves the sidecar `.lrc` owned by `audio_path` BEFORE any move/delete begins.
+/// On ambiguous plain `.lrc` alongside conflicting audio extensions (e.g. Intro.mp3 + Intro.flac),
+/// returns `None` so the shared `.lrc` is never handed to the second track after the first disappears.
+pub fn pinned_lrc_for_move(audio_path: &Path) -> Option<PathBuf> {
+    let qualified = qualified_lrc(audio_path);
+    if qualified.is_file() {
+        return Some(qualified);
+    }
+    if has_conflicting_audio_sibling(audio_path) {
+        return None;
+    }
+    let plain = audio_path.with_extension("lrc");
+    plain.is_file().then_some(plain)
 }
 
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
@@ -253,13 +341,39 @@ pub fn read_local_lrc(audio_path: &Path) -> Option<LyricsResponse> {
     })
 }
 
-pub fn save_local_lrc(audio_path: &Path, raw_text: &str) -> Result<PathBuf, String> {
-    let lrc_path = lrc_sidecar_path(audio_path);
-    if let Some(parent) = lrc_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Ошибка создания папки: {e}"))?;
+pub fn save_local_lrc(audio_path: &Path, raw_text: &str, expected: &str) -> Result<PathBuf, String> {
+    check_identity(audio_path, Some(expected))?;
+    let target = lyrics_target(audio_path).ok_or("Недоступен файл текста")?;
+    if target.identity != expected { return Err("Трек заменён".into()); }
+    write_lyrics(audio_path, raw_text, &target)
+}
+
+pub fn save_new_lrc(audio: &Path, text: &str, id: &str) -> Result<PathBuf, String> {
+    let target = lyrics_target(audio).ok_or("Файл недоступен")?;
+    if target.identity != id || target.sidecar.is_some() { return Err("Текст уже существует или трек заменён".into()); }
+    write_lyrics(audio, text, &target)
+}
+
+fn write_lyrics(audio: &Path, text: &str, expected: &LyricsTarget) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let mut temp = tempfile::NamedTempFile::new_in(audio.parent().ok_or("Нет папки")?)
+        .map_err(|e| e.to_string())?;
+    temp.write_all(text.as_bytes()).and_then(|_| temp.as_file().sync_all()).map_err(|e| e.to_string())?;
+    // Deny replacement of this audio file between the final identity check and the commit.
+    #[cfg(windows)]
+    let _guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).share_mode(1).open(audio).map_err(|e| e.to_string())?
+    };
+    if lyrics_target(audio).as_ref() != Some(expected) {
+        return Err("Трек или текст уже изменился".into());
     }
-    fs::write(&lrc_path, raw_text).map_err(|e| format!("Не удалось сохранить .lrc: {e}"))?;
-    Ok(lrc_path)
+    if expected.sidecar.is_some() {
+        temp.persist(&expected.path).map_err(|e| e.to_string())?;
+    } else {
+        temp.persist_noclobber(&expected.path).map_err(|e| e.to_string())?;
+    }
+    Ok(expected.path.clone())
 }
 
 pub async fn fetch_lyrics_lrclib(
@@ -387,6 +501,29 @@ pub async fn fetch_lyrics_lrclib(
     })
 }
 
+// LRCLIB may return after a move, a replacement at the old path, or a manual save.
+#[derive(PartialEq, Eq)]
+struct LyricsTarget {
+    identity: String,
+    path: PathBuf,
+    audio: (u64, std::time::SystemTime),
+    sidecar: Option<(u64, std::time::SystemTime)>,
+}
+
+fn lyrics_target(path: &Path) -> Option<LyricsTarget> {
+    let stamp = |m: fs::Metadata| {
+        if !m.is_file() { return None; }
+        Some((m.len(), m.modified().ok()?))
+    };
+    let audio = stamp(fs::metadata(path).ok()?)?;
+    let sidecar = match fs::symlink_metadata(lrc_sidecar_path(path)) {
+        Ok(m) => Some(stamp(m)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    Some(LyricsTarget { audio, sidecar, identity: file_identity(path)?, path: lrc_sidecar_path(path) })
+}
+
 pub async fn resolve_lyrics_for_track(
     title: &str,
     artist: &str,
@@ -409,11 +546,12 @@ pub async fn resolve_lyrics_for_track(
         }
     }
 
+    let target = local_audio_path.filter(|_| save_sidecar).and_then(lyrics_target);
     let mut res = fetch_lyrics_lrclib(title, artist, album, duration_seconds, proxy_setting).await?;
-    if save_sidecar {
-        if let Some(ap) = local_audio_path.filter(|p| p.is_file()) {
+    if let Some(ap) = local_audio_path {
+        if let Some(expected) = target {
             let payload = res.raw_lrc.as_deref().unwrap_or(&res.plain_text);
-            if let Ok(saved) = save_local_lrc(ap, payload) {
+            if let Ok(saved) = write_lyrics(ap, payload, &expected) {
                 res.lrc_path = Some(saved.to_string_lossy().to_string());
                 res.saved_to_file = true;
             }
@@ -425,6 +563,47 @@ pub async fn resolve_lyrics_for_track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_lyrics_are_ignored_after_move_replacement_or_manual_save() {
+        let dir = std::env::temp_dir().join(format!("yt-lyrics-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let audio = dir.join("song.mp3");
+        fs::write(&audio, b"track A").unwrap();
+        let original = lyrics_target(&audio);
+        assert!(original.is_some() && original == lyrics_target(&audio));
+        fs::rename(&audio, dir.join("moved.mp3")).unwrap();
+        assert!(lyrics_target(&audio).is_none());
+        fs::write(&audio, b"replacement B").unwrap();
+        let replacement = lyrics_target(&audio);
+        assert!(original != replacement);
+        save_local_lrc(&audio, "draft", &file_identity(&audio).unwrap()).unwrap();
+        assert!(replacement != lyrics_target(&audio));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacement_with_matching_length_and_time_is_not_the_same_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("song.mp3");
+        fs::write(&a, b"aaaa").unwrap();
+        let old = lyrics_target(&a).unwrap();
+        fs::rename(&a, dir.path().join("sorted.mp3")).unwrap();
+        fs::write(&a, b"bbbb").unwrap();
+        fs::File::options().write(true).open(&a).unwrap().set_modified(old.audio.1).unwrap();
+        assert!(write_lyrics(&a, "stale", &old).is_err());
+        assert!(save_local_lrc(&a, "stale", &old.identity).is_err());
+        assert!(!lrc_sidecar_path(&a).exists());
+        let b = a.with_extension("flac");
+        fs::write(&b, b"B").unwrap();
+        fs::write(a.with_extension("lrc"), b"unclaimed").unwrap();
+        assert!(read_local_lrc(&b).is_none());
+        for track in [&a, &b] {
+            save_local_lrc(track, "own", &file_identity(track).unwrap()).unwrap();
+        }
+        assert_ne!(lrc_sidecar_path(&a), lrc_sidecar_path(&b));
+        assert_eq!(fs::read(a.with_extension("lrc")).unwrap(), b"unclaimed");
+    }
 
     #[test]
     fn parses_synced_lrc_multi_timestamps_and_offset() {

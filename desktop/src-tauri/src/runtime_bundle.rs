@@ -48,6 +48,44 @@ pub struct DependencyStatus {
     pub ffprobe_path: Option<String>,
     pub js_runtime: Option<String>,
     pub ok: bool,
+    #[serde(default)]
+    pub bundle_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RuntimeBundleState {
+    bundle_checked: bool,
+    bundle_required: bool,
+    bundle_ok: bool,
+    error: Option<String>,
+}
+
+static RUNTIME_BUNDLE_STATE: std::sync::OnceLock<std::sync::RwLock<RuntimeBundleState>> =
+    std::sync::OnceLock::new();
+
+fn runtime_bundle_lock() -> &'static std::sync::RwLock<RuntimeBundleState> {
+    RUNTIME_BUNDLE_STATE.get_or_init(|| std::sync::RwLock::new(RuntimeBundleState::default()))
+}
+
+fn current_runtime_bundle_state() -> RuntimeBundleState {
+    runtime_bundle_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn has_incomplete_bundle_dir(bin_dir: &Path, expected_ver: &str) -> bool {
+    if !bin_dir.is_dir() || is_extracted_complete(bin_dir, expected_ver) {
+        return false;
+    }
+    let js = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+    bin_dir.join(SENTINEL_FILENAME).exists()
+        || bin_dir.join(".runtime-files.json").exists()
+        || REQUIRED_EXECUTABLES
+            .iter()
+            .copied()
+            .chain(std::iter::once(js))
+            .any(|name| bin_dir.join(name).exists())
 }
 
 pub fn bundled_runtime_dir() -> PathBuf {
@@ -94,9 +132,15 @@ fn is_extracted_complete(bin_dir: &Path, expected_ver: &str) -> bool {
     if text.trim() != expected_ver {
         return false;
     }
-    REQUIRED_EXECUTABLES
-        .iter()
-        .all(|exe| bin_dir.join(exe).is_file())
+    let Ok(data) = fs::read(bin_dir.join(".runtime-files.json")) else { return false };
+    let Ok(files) = serde_json::from_slice::<std::collections::BTreeMap<String, u64>>(&data) else { return false };
+    let js = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+    REQUIRED_EXECUTABLES.iter().copied().chain(std::iter::once(js)).all(|name| files.contains_key(name))
+        && files.iter().all(|(name, size)| {
+            Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+                && fs::metadata(bin_dir.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0 &&
+                    (m.len() == *size || name == YTDLP_FILENAME))
+        })
 }
 
 fn find_external_archive() -> Option<PathBuf> {
@@ -141,6 +185,7 @@ fn extract_tar_xz_bytes<R: std::io::Read>(
         let entries = archive
             .entries()
             .map_err(|e| format!("Corrupt runtime tar.xz header: {e}"))?;
+        let mut files = std::collections::BTreeMap::new();
         for entry in entries {
             let mut entry = entry.map_err(|e| format!("Corrupt tar entry: {e}"))?;
             if !entry.header().entry_type().is_file() {
@@ -151,6 +196,7 @@ fn extract_tar_xz_bytes<R: std::io::Read>(
                 continue;
             };
             let dest = stage_dir.join(name);
+            files.insert(name.to_string_lossy().to_string(), entry.size());
             let mut out = File::create(&dest).map_err(|e| format!("Write error {}: {e}", dest.display()))?;
             std::io::copy(&mut entry, &mut out)
                 .map_err(|e| format!("Extract error {}: {e}", dest.display()))?;
@@ -160,9 +206,14 @@ fn extract_tar_xz_bytes<R: std::io::Read>(
                 let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
             }
         }
+        fs::write(stage_dir.join(".runtime-files.json"), serde_json::to_vec(&files).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
         fs::write(stage_dir.join(SENTINEL_FILENAME), format!("{version}\n"))
             .map_err(|e| format!("Failed writing version sentinel: {e}"))?;
 
+        if !is_extracted_complete(&stage_dir, version) {
+            return Err("Неполный комплект встроенных инструментов".into());
+        }
         if target_dir.exists() {
             fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
             let existing_ytdlp = read_ytdlp_version_sync(&target_dir.join(YTDLP_FILENAME));
@@ -241,43 +292,164 @@ fn extract_tar_xz_bytes<R: std::io::Read>(
     res
 }
 
-pub fn ensure_bundled_runtime_tools() -> Option<PathBuf> {
+fn ensure_bundled_runtime_tools_in(
+    target: &Path,
+    expected_ver: &str,
+    embedded: Option<&[u8]>,
+    external: Option<&Path>,
+) -> (RuntimeBundleState, Result<PathBuf, String>) {
+    if is_extracted_complete(target, expected_ver) {
+        return (
+            RuntimeBundleState {
+                bundle_checked: true,
+                bundle_required: true,
+                bundle_ok: true,
+                error: None,
+            },
+            Ok(target.to_path_buf()),
+        );
+    }
+
+    if let Some(bytes) = embedded {
+        let extract_res = extract_tar_xz_bytes(Cursor::new(bytes), target, expected_ver);
+        return match extract_res {
+            Ok(()) if is_extracted_complete(target, expected_ver) => (
+                RuntimeBundleState {
+                    bundle_checked: true,
+                    bundle_required: true,
+                    bundle_ok: true,
+                    error: None,
+                },
+                Ok(target.to_path_buf()),
+            ),
+            Ok(()) => {
+                let msg = "Комплект встроенных инструментов неполный после распаковки.".to_string();
+                (
+                    RuntimeBundleState {
+                        bundle_checked: true,
+                        bundle_required: true,
+                        bundle_ok: false,
+                        error: Some(msg.clone()),
+                    },
+                    Err(msg),
+                )
+            }
+            Err(e) => {
+                let msg = format!("Не удалось восстановить комплект встроенных инструментов: {e}");
+                (
+                    RuntimeBundleState {
+                        bundle_checked: true,
+                        bundle_required: true,
+                        bundle_ok: false,
+                        error: Some(msg.clone()),
+                    },
+                    Err(msg),
+                )
+            }
+        };
+    }
+
+    if let Some(ext_path) = external {
+        let extract_res = File::open(ext_path)
+            .map_err(|e| format!("Не удалось открыть архив инструментов: {e}"))
+            .and_then(|file| extract_tar_xz_bytes(file, target, expected_ver));
+        return match extract_res {
+            Ok(()) if is_extracted_complete(target, expected_ver) => (
+                RuntimeBundleState {
+                    bundle_checked: true,
+                    bundle_required: true,
+                    bundle_ok: true,
+                    error: None,
+                },
+                Ok(target.to_path_buf()),
+            ),
+            Ok(()) => {
+                let msg = "Комплект встроенных инструментов неполный после распаковки.".to_string();
+                (
+                    RuntimeBundleState {
+                        bundle_checked: true,
+                        bundle_required: true,
+                        bundle_ok: false,
+                        error: Some(msg.clone()),
+                    },
+                    Err(msg),
+                )
+            }
+            Err(e) => {
+                let msg = format!("Не удалось восстановить комплект встроенных инструментов: {e}");
+                (
+                    RuntimeBundleState {
+                        bundle_checked: true,
+                        bundle_required: true,
+                        bundle_ok: false,
+                        error: Some(msg.clone()),
+                    },
+                    Err(msg),
+                )
+            }
+        };
+    }
+
+    if has_incomplete_bundle_dir(target, expected_ver) {
+        let msg = "Комплект встроенных инструментов повреждён или неполный; архив для восстановления не найден.".to_string();
+        return (
+            RuntimeBundleState {
+                bundle_checked: true,
+                bundle_required: true,
+                bundle_ok: false,
+                error: Some(msg.clone()),
+            },
+            Err(msg),
+        );
+    }
+
+    (
+        RuntimeBundleState {
+            bundle_checked: true,
+            bundle_required: false,
+            bundle_ok: true,
+            error: None,
+        },
+        Ok(target.to_path_buf()),
+    )
+}
+
+pub fn ensure_bundled_runtime_tools() -> Result<PathBuf, String> {
     let target = bundled_runtime_dir();
     let expected_ver = env!("CARGO_PKG_VERSION");
-
-    if is_extracted_complete(&target, expected_ver) {
+    let external = find_external_archive();
+    let (state, result) = ensure_bundled_runtime_tools_in(
+        &target,
+        expected_ver,
+        EMBEDDED_BUNDLE,
+        external.as_deref(),
+    );
+    if let Ok(mut g) = runtime_bundle_lock().write() {
+        *g = state.clone();
+    }
+    if result.is_ok() && state.bundle_ok && is_extracted_complete(&target, expected_ver) {
         prepend_dir_to_path(&target);
-        return Some(target);
     }
-
-    if let Some(bytes) = EMBEDDED_BUNDLE {
-        if extract_tar_xz_bytes(Cursor::new(bytes), &target, expected_ver).is_ok() {
-            prepend_dir_to_path(&target);
-            return Some(target);
-        }
-    } else if let Some(ext_path) = find_external_archive() {
-        if let Ok(file) = File::open(&ext_path) {
-            if extract_tar_xz_bytes(file, &target, expected_ver).is_ok() {
-                prepend_dir_to_path(&target);
-                return Some(target);
-            }
-        }
-    }
-
-    if target.is_dir() && REQUIRED_EXECUTABLES.iter().all(|e| target.join(e).is_file()) {
-        prepend_dir_to_path(&target);
-        return Some(target);
-    }
-    None
+    result
 }
 
 fn find_in_path_or_bundle(exe_name: &str) -> Option<String> {
-    let bundled = bundled_runtime_dir().join(exe_name);
-    if bundled.is_file() {
-        return Some(bundled.to_string_lossy().to_string());
+    let bundled = bundled_runtime_dir();
+    let state = current_runtime_bundle_state();
+    let bundle_healthy = !(state.bundle_checked && state.bundle_required && !state.bundle_ok)
+        && !has_incomplete_bundle_dir(&bundled, env!("CARGO_PKG_VERSION"));
+    if bundle_healthy {
+        let cand = bundled.join(exe_name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().to_string());
+        }
     }
     if let Some(paths) = env::var_os("PATH") {
+        let bundled_low = bundled.to_string_lossy().to_ascii_lowercase();
         for dir in env::split_paths(&paths) {
+            if !bundle_healthy && dir.to_string_lossy().to_ascii_lowercase() == bundled_low {
+                continue;
+            }
             let candidate = dir.join(exe_name);
             if candidate.is_file() {
                 return Some(candidate.to_string_lossy().to_string());
@@ -312,9 +484,15 @@ pub fn find_ffprobe_bin() -> Option<String> {
 }
 
 pub fn find_js_runtime() -> Option<(String, String)> {
-    let qjs_bundled = bundled_runtime_dir().join("qjs.exe");
-    if qjs_bundled.is_file() {
-        return Some(("quickjs".into(), qjs_bundled.to_string_lossy().to_string()));
+    let bundled = bundled_runtime_dir();
+    let state = current_runtime_bundle_state();
+    let bundle_healthy = !(state.bundle_checked && state.bundle_required && !state.bundle_ok)
+        && !has_incomplete_bundle_dir(&bundled, env!("CARGO_PKG_VERSION"));
+    if bundle_healthy {
+        let qjs_bundled = bundled.join("qjs.exe");
+        if qjs_bundled.is_file() {
+            return Some(("quickjs".into(), qjs_bundled.to_string_lossy().to_string()));
+        }
     }
     let candidates: &[(&str, &str)] = &[
         ("quickjs", "qjs.exe"),
@@ -334,19 +512,59 @@ pub fn find_js_runtime() -> Option<(String, String)> {
     None
 }
 
-pub fn check_dependencies() -> DependencyStatus {
+fn check_dependencies_in(
+    bin_dir: &Path,
+    expected_ver: &str,
+    state: &RuntimeBundleState,
+) -> DependencyStatus {
+    if state.bundle_checked && state.bundle_required && !state.bundle_ok {
+        return DependencyStatus {
+            yt_dlp_path: None,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            js_runtime: None,
+            ok: false,
+            bundle_error: state
+                .error
+                .clone()
+                .or_else(|| Some("Не удалось восстановить комплект встроенных инструментов.".into())),
+        };
+    }
+    if has_incomplete_bundle_dir(bin_dir, expected_ver) {
+        return DependencyStatus {
+            yt_dlp_path: None,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            js_runtime: None,
+            ok: false,
+            bundle_error: Some("Комплект встроенных инструментов повреждён или неполный.".into()),
+        };
+    }
     let yt_dlp_path = find_in_path_or_bundle(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
     let ffmpeg_path = find_ffmpeg_bin();
     let ffprobe_path = find_ffprobe_bin();
     let js_runtime = find_js_runtime().map(|(k, _)| k);
-    let ok = yt_dlp_path.is_some() && ffmpeg_path.is_some();
+    let ok = yt_dlp_path.is_some() && ffmpeg_path.is_some() && ffprobe_path.is_some();
     DependencyStatus {
         yt_dlp_path,
         ffmpeg_path,
         ffprobe_path,
         js_runtime,
         ok,
+        bundle_error: if ok {
+            None
+        } else {
+            Some("Не найдены обязательные компоненты yt-dlp, ffmpeg или ffprobe.".into())
+        },
     }
+}
+
+pub fn check_dependencies() -> DependencyStatus {
+    check_dependencies_in(
+        &bundled_runtime_dir(),
+        env!("CARGO_PKG_VERSION"),
+        &current_runtime_bundle_state(),
+    )
 }
 
 #[allow(dead_code)]
@@ -490,7 +708,7 @@ mod tests {
         let mut raw_tar = Vec::new();
         {
             let mut tb = Builder::new(&mut raw_tar);
-            for fname in REQUIRED_EXECUTABLES.iter().copied().chain(std::iter::once(qjs_name)) {
+            for fname in REQUIRED_EXECUTABLES.iter().copied().chain([qjs_name, "test.dll"]) {
                 let data = b"stub";
                 let mut hdr = tar::Header::new_gnu();
                 hdr.set_size(data.len() as u64);
@@ -505,9 +723,46 @@ mod tests {
         let compressed = enc.finish().unwrap();
 
         let target = dir.join("bin");
-        extract_tar_xz_bytes(Cursor::new(compressed), &target, "3.0.0").unwrap();
+        extract_tar_xz_bytes(Cursor::new(&compressed), &target, "3.0.0").unwrap();
         assert!(is_extracted_complete(&target, "3.0.0"));
         assert!(target.join(qjs_name).is_file());
+        for name in [qjs_name, "test.dll"] {
+            fs::remove_file(target.join(name)).unwrap();
+            assert!(!is_extracted_complete(&target, "3.0.0"));
+            extract_tar_xz_bytes(Cursor::new(&compressed), &target, "3.0.0").unwrap();
+            assert!(is_extracted_complete(&target, "3.0.0"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_bundle_recovery_and_incomplete_dir_never_report_ok() {
+        let dir = env::temp_dir().join(format!("ytdl_rt_fail_{}", uuid::Uuid::new_v4()));
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let ytdlp = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+        let ffmpeg = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        fs::write(bin.join(ytdlp), b"partial").unwrap();
+        fs::write(bin.join(ffmpeg), b"partial").unwrap();
+
+        let (state, res) = ensure_bundled_runtime_tools_in(&bin, "3.0.0", Some(b"not-valid-xz"), None);
+        assert!(res.is_err());
+        assert!(!state.bundle_ok);
+        let deps = check_dependencies_in(&bin, "3.0.0", &state);
+        assert!(!deps.ok);
+        assert!(deps.bundle_error.is_some());
+
+        // Even with clean state (no archive), partial bundle dir must NOT report ok.
+        let clean = RuntimeBundleState {
+            bundle_checked: true,
+            bundle_required: false,
+            bundle_ok: true,
+            error: None,
+        };
+        let deps2 = check_dependencies_in(&bin, "3.0.0", &clean);
+        assert!(!deps2.ok);
+        assert!(deps2.bundle_error.is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

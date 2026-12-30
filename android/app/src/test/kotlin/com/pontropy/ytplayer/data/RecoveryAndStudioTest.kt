@@ -6,6 +6,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RecoveryAndStudioTest {
+    @Test fun failedExportRestoresOnlyPendingChaptersWithoutUrl() {
+        val root = java.nio.file.Files.createTempDirectory("export-queue").toFile()
+        try {
+            val item = QueueItem(id="e1", url="https://example.com/?token=private", title="Album",
+                quality=QualityPreset.AUDIO_MP3, audioCode="orig", savedInternally=true,
+                savedEntryIds=listOf("one", "two"), pendingExportEntryIds=listOf("two"),
+                status=QueueItemStatus.EXPORT_FAILED)
+            QueueRecovery(root).store(listOf(item))
+            val restored = QueueRecovery(root).load().single()
+            assertEquals(QueueItemStatus.EXPORT_FAILED, restored.status)
+            assertEquals(listOf("two"), restored.pendingExportEntryIds)
+            assertTrue(root.listFiles()!!.none { it.readText().contains("private") })
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun onlyRestartableJobsAreRestored() {
         val dir=Files.createTempDirectory("resume-").toFile()
         try {
